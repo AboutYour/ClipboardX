@@ -251,6 +251,7 @@ impl HoverPreviewPopupView {
         cx.notify();
     }
 
+    #[cfg(target_os = "windows")]
     pub fn set_opened_on_left(&mut self, on_left: bool, cx: &mut Context<'_, Self>) {
         if self.spec.opened_on_left != on_left {
             self.spec.opened_on_left = on_left;
