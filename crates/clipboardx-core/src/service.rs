@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::inspector::inspect_text;
 use crate::pinyin_index::build_pinyin_index;
-use crate::search::{filter_and_rank_summaries, parse_query};
+use crate::search::{filter_and_rank_candidates, parse_query};
 
 const INLINE_TEXT_LIMIT_BYTES: usize = 64 * 1024;
 const PREVIEW_TRUNCATE_CHARS: usize = 240;
@@ -234,10 +234,19 @@ impl ClipboardService {
             &parsed.free_text
         };
 
-        let candidates = self
-            .store
-            .query_summaries(effective_tab, group_id, sql_query, limit)?;
-        let ranked = filter_and_rank_summaries(candidates, &parsed);
+        let candidate_limit = if parsed.regex_pattern.is_some() || parsed.app_filter.is_some() {
+            (limit.saturating_mul(4)).clamp(160, 400)
+        } else {
+            (limit.saturating_mul(2)).max(limit)
+        };
+
+        let candidates = self.store.query_search_candidates(
+            effective_tab,
+            group_id,
+            sql_query,
+            candidate_limit,
+        )?;
+        let ranked = filter_and_rank_candidates(candidates, &parsed);
         Ok(ranked.into_iter().take(limit).collect())
     }
 

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +42,15 @@ pub enum UiEvent {
     HistoryUpdated,
     ConfigUpdated,
     UpdateStateChanged,
+    ActivateExistingInstance,
+}
+
+/// Identifies one of the three configurable global shortcut bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeySlot {
+    Toggle,
+    Compact,
+    Pause,
 }
 
 /// Runtime state machine for zero-telemetry background & manual software updates.
@@ -90,7 +99,9 @@ impl StorageBreakdown {
     }
 }
 
-const MAX_SHARED_IMAGE_CACHE: usize = 10;
+const MAX_SHARED_IMAGE_CACHE: usize = 24;
+
+type SharedImageLruCache = (HashMap<ClipItemId, CachedImageThumb>, VecDeque<ClipItemId>);
 
 /// Cached GPUI image handle plus original pixel dimensions shared across the list thumbnails,
 /// right preview pane, capsule quick-paste card, and immersive hover preview popup so GPUI's
@@ -117,16 +128,18 @@ pub struct AppRuntime {
     pub vault: VaultService,
     pub ocr_plugins: OcrPluginManager,
     ocr_tx: Sender<ClipItemId>,
+    ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
     update_status: Arc<Mutex<UpdateStatus>>,
     pub platform: Arc<DesktopPlatformBridge>,
+    capture_gate: CaptureGate,
     pub suppressor: SelfWriteSuppressor,
     pub paused: Arc<AtomicBool>,
     pub hotkey_service: Mutex<Option<HotkeyService>>,
     pub trigger_sm: Mutex<HotkeyTriggerStateMachine>,
     pub tray: Mutex<Option<TrayService>>,
     pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
-    image_cache: RefCell<HashMap<ClipItemId, CachedImageThumb>>,
+    image_cache: RefCell<SharedImageLruCache>,
     _watcher: Mutex<Option<ClipboardWatcherHandle>>,
     ui_rx: Mutex<Receiver<UiEvent>>,
     ui_tx: Sender<UiEvent>,
@@ -170,11 +183,13 @@ impl AppRuntime {
 
         let plugins_dir = paths.plugins_dir.clone();
         let ocr_plugins = OcrPluginManager::new(plugins_dir.clone());
+        let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
         let (ocr_tx, ocr_rx) = mpsc::channel::<ClipItemId>();
         spawn_background_ocr_worker(
             service.clone(),
             Arc::clone(&shared_config),
             plugins_dir.clone(),
+            Arc::clone(&ocr_in_flight),
             ocr_rx,
             ui_tx.clone(),
         );
@@ -185,8 +200,9 @@ impl AppRuntime {
             let paused_flag = Arc::clone(&paused);
             let tx = ui_tx.clone();
             let ocr_queue = ocr_tx.clone();
+            let in_flight = Arc::clone(&ocr_in_flight);
             match start_clipboard_watcher(
-                gate,
+                gate.clone(),
                 suppressor.clone(),
                 Box::new(move |event| {
                     if paused_flag.load(Ordering::Acquire) {
@@ -200,6 +216,9 @@ impl AppRuntime {
                     match service.ingest_event(event, &cfg_snap) {
                         Ok(Some(id)) => {
                             if is_image && cfg_snap.auto_ocr_native {
+                                if let Ok(mut set) = in_flight.lock() {
+                                    set.insert(id);
+                                }
                                 let _ = ocr_queue.send(id);
                             }
                             let _ = tx.send(UiEvent::HistoryUpdated);
@@ -260,6 +279,13 @@ impl AppRuntime {
             );
         }
 
+        spawn_background_maintenance(
+            service.clone(),
+            Arc::clone(&shared_config),
+            paths.data_dir.join("wakeup.signal"),
+            ui_tx.clone(),
+        );
+
         let thumbs_dir = paths.data_dir.join("thumbs");
         Ok(Rc::new(Self {
             data_dir: paths.data_dir,
@@ -274,16 +300,18 @@ impl AppRuntime {
             vault,
             ocr_plugins,
             ocr_tx,
+            ocr_in_flight,
             ocr_download_status,
             update_status,
             platform,
+            capture_gate: gate,
             suppressor,
             paused,
             hotkey_service: Mutex::new(hotkey_service),
             trigger_sm: Mutex::new(HotkeyTriggerStateMachine::new()),
             tray: Mutex::new(tray),
             last_foreground: Mutex::new(None),
-            image_cache: RefCell::new(HashMap::new()),
+            image_cache: RefCell::new((HashMap::new(), VecDeque::new())),
             _watcher: Mutex::new(watcher),
             ui_rx: Mutex::new(ui_rx),
             ui_tx,
@@ -294,16 +322,38 @@ impl AppRuntime {
         let _ = self.ui_tx.send(ev);
     }
 
-    /// Returns an already warmed image thumbnail from the shared UI-thread cache.
+    /// Returns an already warmed image thumbnail from the shared UI-thread LRU cache.
     pub fn cached_image_thumb(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.image_cache.borrow().get(&id).cloned()
+        let mut cache = self.image_cache.borrow_mut();
+        let hit = cache.0.get(&id).cloned()?;
+        if cache.1.back().copied() != Some(id) {
+            cache.1.retain(|&x| x != id);
+            cache.1.push_back(id);
+        }
+        Some(hit)
+    }
+
+    fn insert_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
+        let mut cache = self.image_cache.borrow_mut();
+        cache.1.retain(|&x| x != id);
+        while cache.0.len() >= MAX_SHARED_IMAGE_CACHE && !cache.0.contains_key(&id) {
+            if let Some(evicted) = cache.1.pop_front() {
+                cache.0.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        cache.0.insert(id, entry);
+        cache.1.push_back(id);
     }
 
     /// Evicts all cached thumbnail handles during idle standby and shrinks backing storage.
     pub fn drain_image_cache(&self) -> Vec<Arc<Image>> {
         let mut cache = self.image_cache.borrow_mut();
-        let drained = cache.drain().map(|(_, entry)| entry.image).collect();
-        cache.shrink_to_fit();
+        cache.1.clear();
+        cache.1.shrink_to_fit();
+        let drained = cache.0.drain().map(|(_, entry)| entry.image).collect();
+        cache.0.shrink_to_fit();
         drained
     }
 
@@ -343,11 +393,7 @@ impl AppRuntime {
             orig_w,
             orig_h,
         };
-        let mut cache = self.image_cache.borrow_mut();
-        if cache.len() >= MAX_SHARED_IMAGE_CACHE {
-            cache.clear();
-        }
-        cache.insert(summary.id, entry.clone());
+        self.insert_image_cache(summary.id, entry.clone());
         Some(entry)
     }
 
@@ -381,11 +427,7 @@ impl AppRuntime {
             orig_w,
             orig_h,
         };
-        let mut cache = self.image_cache.borrow_mut();
-        if cache.len() >= MAX_SHARED_IMAGE_CACHE {
-            cache.clear();
-        }
-        cache.insert(id, entry.clone());
+        self.insert_image_cache(id, entry.clone());
         Some(entry)
     }
 
@@ -448,6 +490,7 @@ impl AppRuntime {
         if snapshot.locale != prev_locale {
             rust_i18n::set_locale(snapshot.locale.code());
         }
+        self.capture_gate.update_from_config(&snapshot);
         self.notify_ui(UiEvent::ConfigUpdated);
 
         let store = self.config_store.clone();
@@ -533,6 +576,36 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Writes an ad-hoc plain-text string (such as extracted image OCR text on `Shift+Enter`)
+    /// to the OS clipboard and triggers focus restoration + paste when `AutoPaste` is enabled.
+    pub fn execute_raw_text_paste(&self, plain: String) {
+        let payload = clipboardx_model::ClipboardPayload::Text { plain };
+        if let Err(err) = self.platform.write_clipboard(&payload) {
+            tracing::warn!(error = %err, "write raw text payload failed");
+            return;
+        }
+        let cfg = self.snapshot_config();
+        let should_auto_paste =
+            cfg.paste_mode == PasteActionMode::AutoPaste && !self.platform.is_restricted_wayland();
+        if should_auto_paste {
+            let token = self
+                .last_foreground
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            let platform = Arc::clone(&self.platform);
+            thread::spawn(move || {
+                if let Some(target) = token {
+                    let _ = platform.restore_foreground_window(target);
+                }
+                thread::sleep(Duration::from_millis(65));
+                if let Err(err) = platform.simulate_paste() {
+                    tracing::warn!(error = %err, "raw text auto-paste simulation failed");
+                }
+            });
+        }
+    }
+
     /// Runs vault credential autofill (or single-field paste) off the GPUI render thread
     /// with RAII prior-clipboard snapshot restoration.
     pub fn execute_vault_autofill(&self, entry: VaultEntry, action: AutofillAction) {
@@ -583,6 +656,95 @@ impl AppRuntime {
         (ev, toggle_outcome)
     }
 
+    /// Dynamically validates, re-registers, and persists a modified global hotkey binding,
+    /// rolling back to the previous OS registration if the target shortcut is already claimed.
+    pub fn update_hotkey(&self, slot: HotkeySlot, new_spec: String) -> Result<(), String> {
+        clipboardx_platform::parse_hotkey(&new_spec).map_err(|err| err.to_string())?;
+        let prev = self.snapshot_config();
+        let (next_toggle, next_compact, next_pause) = match slot {
+            HotkeySlot::Toggle => (
+                new_spec,
+                prev.compact_hotkey.clone(),
+                prev.pause_hotkey.clone(),
+            ),
+            HotkeySlot::Compact => (
+                prev.toggle_hotkey.clone(),
+                new_spec,
+                prev.pause_hotkey.clone(),
+            ),
+            HotkeySlot::Pause => (
+                prev.toggle_hotkey.clone(),
+                prev.compact_hotkey.clone(),
+                new_spec,
+            ),
+        };
+
+        {
+            let mut guard = self
+                .hotkey_service
+                .lock()
+                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
+            // Release existing OS hotkey registrations before re-binding unchanged slots.
+            *guard = None;
+            match HotkeyService::register_strict(&next_toggle, &next_compact, &next_pause) {
+                Ok(svc) => {
+                    *guard = Some(svc);
+                }
+                Err(err) => {
+                    *guard = HotkeyService::register(
+                        &prev.toggle_hotkey,
+                        &prev.compact_hotkey,
+                        &prev.pause_hotkey,
+                    )
+                    .ok();
+                    return Err(err.to_string());
+                }
+            }
+        }
+
+        self.update_config(|c| {
+            c.toggle_hotkey = next_toggle;
+            c.compact_hotkey = next_compact;
+            c.pause_hotkey = next_pause;
+        });
+        Ok(())
+    }
+
+    /// Resets all three global hotkeys back to platform defaults and re-registers them.
+    pub fn reset_default_hotkeys(&self) -> Result<(), String> {
+        let defaults = AppConfig::default();
+        let prev = self.snapshot_config();
+        {
+            let mut guard = self
+                .hotkey_service
+                .lock()
+                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
+            *guard = None;
+            match HotkeyService::register(
+                &defaults.toggle_hotkey,
+                &defaults.compact_hotkey,
+                &defaults.pause_hotkey,
+            ) {
+                Ok(svc) => *guard = Some(svc),
+                Err(err) => {
+                    *guard = HotkeyService::register(
+                        &prev.toggle_hotkey,
+                        &prev.compact_hotkey,
+                        &prev.pause_hotkey,
+                    )
+                    .ok();
+                    return Err(err.to_string());
+                }
+            }
+        }
+        self.update_config(|c| {
+            c.toggle_hotkey = defaults.toggle_hotkey;
+            c.compact_hotkey = defaults.compact_hotkey;
+            c.pause_hotkey = defaults.pause_hotkey;
+        });
+        Ok(())
+    }
+
     /// Default directory under user data directory for `.cbx` offline backup dialogs.
     pub fn backup_dir(&self) -> PathBuf {
         let dir = self.data_dir.join("backups");
@@ -594,8 +756,18 @@ impl AppRuntime {
     pub fn storage_breakdown(&self) -> StorageBreakdown {
         let db_bytes =
             file_len(&self.history_db_path).saturating_add(file_len(&self.vault_db_path));
-        let blobs_bytes = dir_size(&self.blobs_dir);
-        let thumbs_bytes = dir_size(&self.thumbs_dir);
+        let all_blobs = dir_size(&self.blobs_dir);
+        let legacy_thumbs = dir_size(&self.thumbs_dir);
+        let cas_thumbs: u64 = self
+            .service
+            .store()
+            .distinct_thumb_refs()
+            .unwrap_or_default()
+            .iter()
+            .map(|h| self.service.store().blobs().blob_file_len(h))
+            .fold(0_u64, u64::saturating_add);
+        let thumbs_bytes = legacy_thumbs.saturating_add(cas_thumbs.min(all_blobs));
+        let blobs_bytes = all_blobs.saturating_sub(cas_thumbs);
         StorageBreakdown {
             db_bytes,
             blobs_bytes,
@@ -633,10 +805,21 @@ impl AppRuntime {
     }
 
     pub fn trigger_ocr_now(&self, id: ClipItemId) {
+        if let Ok(mut set) = self.ocr_in_flight.lock() {
+            set.insert(id);
+        }
+        self.notify_ui(UiEvent::HistoryUpdated);
         let _ = self.ocr_tx.send(id);
     }
 
-    /// Short label for the active native platform OCR engine (`WinRT` / `Vision` / `Native`).
+    pub fn is_ocr_running(&self, id: ClipItemId) -> bool {
+        self.ocr_in_flight
+            .lock()
+            .map(|set| set.contains(&id))
+            .unwrap_or(false)
+    }
+
+    /// Short label for the native platform OCR engine (`WinRT` / `Vision` / `Native`).
     pub fn native_ocr_short_name(&self) -> &'static str {
         let provider = native_provider();
         let full = provider.display_name();
@@ -647,6 +830,17 @@ impl AppRuntime {
         } else {
             "Native"
         }
+    }
+
+    /// Short label for whichever OCR engine is currently active (plugin or native).
+    pub fn active_ocr_short_name(&self) -> String {
+        if let Some(plugin_id) = self.snapshot_config().active_ocr_plugin {
+            if plugin_id.to_ascii_lowercase().contains("rapidocr") {
+                return "RapidOCR".to_owned();
+            }
+            return plugin_id;
+        }
+        self.native_ocr_short_name().to_owned()
     }
 
     pub fn list_ocr_plugins(&self) -> Vec<InstalledOcrPlugin> {
@@ -928,10 +1122,47 @@ fn spawn_startup_update_check(
         .ok();
 }
 
+fn spawn_background_maintenance(
+    service: ClipboardService,
+    config: Arc<Mutex<AppConfig>>,
+    wakeup_signal_path: PathBuf,
+    ui_tx: Sender<UiEvent>,
+) {
+    let _ = std::fs::remove_file(&wakeup_signal_path);
+    thread::Builder::new()
+        .name("clipboardx-maintenance".to_owned())
+        .spawn(move || {
+            let mut ticks: u64 = 0;
+            loop {
+                thread::sleep(Duration::from_millis(280));
+                ticks = ticks.wrapping_add(1);
+                if wakeup_signal_path.exists() {
+                    let _ = std::fs::remove_file(&wakeup_signal_path);
+                    let _ = ui_tx.send(UiEvent::ActivateExistingInstance);
+                }
+                // Run initial retention prune ~8s after startup, then every ~30 minutes.
+                if ticks == 30 || ticks.is_multiple_of(6400) {
+                    let policy = config
+                        .lock()
+                        .map(|c| c.retention.clone())
+                        .unwrap_or_default();
+                    if let Ok(pruned) = service.prune_retention(&policy)
+                        && pruned > 0
+                    {
+                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                    }
+                    clipboardx_platform::trim_process_working_set();
+                }
+            }
+        })
+        .ok();
+}
+
 fn spawn_background_ocr_worker(
     service: ClipboardService,
     config: Arc<Mutex<AppConfig>>,
     plugins_dir: PathBuf,
+    ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_rx: Receiver<ClipItemId>,
     ui_tx: Sender<UiEvent>,
 ) {
@@ -940,38 +1171,39 @@ fn spawn_background_ocr_worker(
         .spawn(move || {
             while let Ok(item_id) = ocr_rx.recv() {
                 {
-                    let Ok(ClipboardPayload::Image { png_bytes, .. }) =
+                    let recognized = if let Ok(ClipboardPayload::Image { png_bytes, .. }) =
                         service.load_payload_for_paste(item_id, false)
-                    else {
-                        continue;
-                    };
-
-                    let active_plugin =
-                        config.lock().ok().and_then(|c| c.active_ocr_plugin.clone());
-                    let recognized = if active_plugin.is_none() && cfg!(target_os = "windows") {
-                        run_isolated_native_ocr(&png_bytes)
-                    } else {
-                        let provider =
-                            resolve_active_provider(active_plugin.as_deref(), &plugins_dir);
-                        if provider.is_available() {
-                            provider
-                                .recognize_png(&png_bytes, None)
-                                .ok()
-                                .map(|out| out.full_text)
+                    {
+                        let active_plugin =
+                            config.lock().ok().and_then(|c| c.active_ocr_plugin.clone());
+                        if active_plugin.is_none() && cfg!(target_os = "windows") {
+                            run_isolated_native_ocr(&png_bytes)
                         } else {
-                            None
+                            let provider =
+                                resolve_active_provider(active_plugin.as_deref(), &plugins_dir);
+                            if provider.is_available() {
+                                provider
+                                    .recognize_png(&png_bytes, None)
+                                    .ok()
+                                    .map(|out| out.full_text)
+                            } else {
+                                None
+                            }
                         }
+                    } else {
+                        None
                     };
 
+                    if let Ok(mut set) = ocr_in_flight.lock() {
+                        set.remove(&item_id);
+                    }
                     if let Some(full_text) = recognized
                         && !full_text.trim().is_empty()
+                        && let Err(err) = service.update_ocr_text(item_id, &full_text)
                     {
-                        if let Err(err) = service.update_ocr_text(item_id, &full_text) {
-                            tracing::warn!(error = %err, "failed to store OCR text");
-                        } else {
-                            let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                        }
+                        tracing::warn!(error = %err, "failed to store OCR text");
                     }
+                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
                 }
                 clipboardx_platform::trim_process_working_set();
             }

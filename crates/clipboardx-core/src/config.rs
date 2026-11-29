@@ -73,4 +73,20 @@ mod tests {
         assert_eq!(reloaded.retention.max_items, 5000);
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn partial_toml_config_fills_missing_fields_from_defaults() {
+        let partial: AppConfig = toml::from_str(
+            r#"
+            locale = "en-US"
+            [retention]
+            max_days = 90
+            "#,
+        )
+        .unwrap_or_else(|_| AppConfig::default());
+        assert_eq!(partial.locale, clipboardx_model::Locale::EnUs);
+        assert_eq!(partial.retention.max_days, 90);
+        assert_eq!(partial.retention.max_items, 2000);
+        assert_eq!(partial.vault_timeout_minutes, 10);
+    }
 }

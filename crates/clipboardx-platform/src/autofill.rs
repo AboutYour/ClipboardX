@@ -21,13 +21,13 @@ pub enum AutofillAction {
     PasswordOnly,
 }
 
-/// RAII guard that snapshots the OS plain-text clipboard before credential autofill,
-/// silences self-capture during credential writes, and restores the prior clipboard
-/// on scope exit so secret strings never persist on the clipboard or enter `history.db`.
+/// RAII guard that snapshots the full OS clipboard (text, rich text, image, or files)
+/// before credential autofill, silences self-capture during credential writes, and restores
+/// the exact prior clipboard on scope exit so secret strings never persist or overwrite screenshots.
 pub struct ClipboardRestoreGuard<'a> {
     platform: &'a dyn PlatformBridge,
     suppressor: &'a SelfWriteSuppressor,
-    previous_text: Option<String>,
+    previous_payload: Option<ClipboardPayload>,
     restore_enabled: bool,
 }
 
@@ -37,8 +37,8 @@ impl<'a> ClipboardRestoreGuard<'a> {
         suppressor: &'a SelfWriteSuppressor,
         restore_enabled: bool,
     ) -> Self {
-        let previous_text = if restore_enabled {
-            platform.read_text_snapshot().ok().flatten()
+        let previous_payload = if restore_enabled {
+            platform.read_clipboard_snapshot().ok().flatten()
         } else {
             None
         };
@@ -46,7 +46,7 @@ impl<'a> ClipboardRestoreGuard<'a> {
         Self {
             platform,
             suppressor,
-            previous_text,
+            previous_payload,
             restore_enabled,
         }
     }
@@ -60,12 +60,9 @@ impl Drop for ClipboardRestoreGuard<'_> {
         // Wait for the target application to finish consuming the last simulated paste.
         thread::sleep(Duration::from_millis(150));
         self.suppressor.suppress_all_for(Duration::from_millis(600));
-        match &self.previous_text {
+        match &self.previous_payload {
             Some(prev) => {
-                let payload = ClipboardPayload::Text {
-                    plain: prev.clone(),
-                };
-                if let Err(err) = self.platform.write_clipboard(&payload) {
+                if let Err(err) = self.platform.write_clipboard(prev) {
                     tracing::warn!(error = %err, "failed to restore previous clipboard after autofill");
                 }
             }
@@ -154,31 +151,40 @@ mod tests {
     use super::*;
 
     struct FakeBridge {
-        clipboard: Mutex<Option<String>>,
+        clipboard: Mutex<Option<ClipboardPayload>>,
         ops: Mutex<Vec<String>>,
     }
 
     impl FakeBridge {
-        fn new(initial: Option<&str>) -> Self {
+        fn new(initial: Option<ClipboardPayload>) -> Self {
             Self {
-                clipboard: Mutex::new(initial.map(str::to_owned)),
+                clipboard: Mutex::new(initial),
                 ops: Mutex::new(Vec::new()),
             }
         }
     }
 
     impl PlatformBridge for FakeBridge {
-        fn read_text_snapshot(&self) -> Result<Option<String>, PlatformError> {
+        fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
             Ok(self.clipboard.lock().ok().and_then(|g| g.clone()))
         }
 
         fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
-            if let ClipboardPayload::Text { plain } = payload {
-                if let Ok(mut g) = self.clipboard.lock() {
-                    *g = Some(plain.clone());
-                }
-                if let Ok(mut ops) = self.ops.lock() {
-                    ops.push(format!("write:{plain}"));
+            if let Ok(mut g) = self.clipboard.lock() {
+                *g = Some(payload.clone());
+            }
+            if let Ok(mut ops) = self.ops.lock() {
+                match payload {
+                    ClipboardPayload::Text { plain } => ops.push(format!("write:{plain}")),
+                    ClipboardPayload::Image { width, height, .. } => {
+                        ops.push(format!("write:img:{width}x{height}"))
+                    }
+                    ClipboardPayload::RichText { plain, .. } => {
+                        ops.push(format!("write:rtf:{plain}"))
+                    }
+                    ClipboardPayload::Files { paths } => {
+                        ops.push(format!("write:files:{}", paths.len()))
+                    }
                 }
             }
             Ok(())
@@ -230,7 +236,9 @@ mod tests {
 
     #[test]
     fn autofill_runs_full_sequence_and_restores_prior_clipboard() {
-        let bridge = FakeBridge::new(Some("original clipboard text"));
+        let bridge = FakeBridge::new(Some(ClipboardPayload::Text {
+            plain: "original clipboard text".to_owned(),
+        }));
         let suppressor = SelfWriteSuppressor::new();
         let entry = VaultEntry {
             id: clipboardx_model::VaultEntryId(1),
@@ -255,8 +263,10 @@ mod tests {
 
         // Original clipboard text must be restored without password leakage.
         assert_eq!(
-            bridge.read_text_snapshot().ok().flatten().as_deref(),
-            Some("original clipboard text")
+            bridge.read_clipboard_snapshot().ok().flatten(),
+            Some(ClipboardPayload::Text {
+                plain: "original clipboard text".to_owned()
+            })
         );
         // Any self-write must remain suppressed right after drop.
         assert!(suppressor.should_ignore("arbitrary-hash"));
@@ -274,6 +284,41 @@ mod tests {
                 "key:Enter",
                 "write:original clipboard text",
             ]
+        );
+    }
+
+    #[test]
+    fn autofill_preserves_prior_image_screenshot_without_clearing() {
+        let orig_img = ClipboardPayload::Image {
+            png_bytes: vec![0x89, b'P', b'N', b'G'],
+            width: 800,
+            height: 600,
+        };
+        let bridge = FakeBridge::new(Some(orig_img.clone()));
+        let suppressor = SelfWriteSuppressor::new();
+        let entry = VaultEntry {
+            id: clipboardx_model::VaultEntryId(2),
+            title: "GitLab".to_owned(),
+            username: "alice".to_owned(),
+            password: "pw".to_owned(),
+            note: String::new(),
+            auto_submit: false,
+            pinyin_index: String::new(),
+            updated_at_ms: 0,
+        };
+
+        let res = execute_account_autofill(
+            &bridge,
+            &suppressor,
+            None,
+            &entry,
+            AutofillAction::PasswordOnly,
+            true,
+        );
+        assert!(res.is_ok());
+        assert_eq!(
+            bridge.read_clipboard_snapshot().ok().flatten(),
+            Some(orig_img)
         );
     }
 }

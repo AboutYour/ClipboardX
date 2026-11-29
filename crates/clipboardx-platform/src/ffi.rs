@@ -74,6 +74,20 @@ pub fn is_hotkey_modifier_held(hotkey_spec: &str) -> bool {
     }
 }
 
+/// Returns `true` if any physical modifier key (`Alt`, `Shift`, `Ctrl`, or `Win`) is currently
+/// pressed down, allowing `simulate_paste` to wait briefly so synthetic `Ctrl+V` never collides
+/// with held shortcut modifiers.
+pub fn are_any_modifiers_held() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::are_any_modifiers_held()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Detects whether the current desktop session is a restricted Wayland compositor.
 pub fn is_restricted_wayland() -> bool {
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -144,11 +158,11 @@ pub fn is_own_process_foreground() -> bool {
 
 /// Returns `Some(true/false)` indicating whether the OS cursor currently lies inside our
 /// floating window bounds (works reliably even when the window is unfocused), or `None`
-/// on platforms that rely on toolkit hover callbacks.
+/// when OS cursor queries are restricted (e.g. UIPI) or on platforms using toolkit hover events.
 pub fn is_cursor_over_own_window() -> Option<bool> {
     #[cfg(target_os = "windows")]
     {
-        Some(windows_impl::is_cursor_over_own_window())
+        windows_impl::is_cursor_over_own_window()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -165,6 +179,28 @@ pub fn set_own_window_topmost(topmost: bool) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = topmost;
+    }
+}
+
+/// Raises the main floating window to the visual front of the desktop (even when Windows
+/// ForegroundLock / UIPI prevents an unelevated process from stealing keyboard focus from an
+/// elevated terminal/IDE) and requests foreground activation.
+pub fn bring_own_window_to_front(keep_topmost: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::bring_own_window_to_front(keep_topmost);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = keep_topmost;
+    }
+}
+
+/// Clears the cached transient tray popup HWND when the tray menu closes.
+pub fn reset_transient_popup_hwnd() {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::reset_transient_popup_hwnd();
     }
 }
 
@@ -263,6 +299,19 @@ pub fn is_left_mouse_button_down() -> bool {
     }
 }
 
+/// Returns whether any physical mouse button (left, right, or middle) is currently held down,
+/// used to detect deliberate clicks outside an unfocused floating panel.
+pub fn is_any_mouse_button_down() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::is_any_mouse_button_down()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Moves the floating window's visual top-left corner directly to `(phys_visual_x, phys_visual_y)`
 /// without altering size, z-order, or focus (`SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE`),
 /// enabling 1:1 zero-latency blind dragging from any surface or item row.
@@ -278,16 +327,18 @@ pub fn move_own_window_visual_to(phys_visual_x: i32, phys_visual_y: i32) -> bool
     }
 }
 
-/// Inspects the current visual window bounds after a blind drag in capsule/peek mode,
-/// snapping to the left or right monitor work-area edge when within `snap_threshold_phys`,
-/// and returns the remembered capsule anchor `(edge_x, center_y, anchored_right)`.
-pub fn snap_or_read_capsule_anchor(
+/// Inspects the mini-capsule bounds after dragging: when `snap_threshold_phys > 0` and the
+/// capsule lies within `snap_threshold_phys` of a monitor work-area edge, magnetically snaps it
+/// to that edge; otherwise leaves it freely floating in place.
+/// Returns `(settled_vis_x, settled_vis_y, docked_right_opt)` where `docked_right_opt` is
+/// `Some(true)` when docked right, `Some(false)` when docked left, or `None` when floating freely.
+pub fn snap_capsule_after_drag(
     phys_margin: i32,
     snap_threshold_phys: i32,
-) -> Option<(i32, i32, bool)> {
+) -> Option<(i32, i32, Option<bool>)> {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::snap_or_read_capsule_anchor(phys_margin, snap_threshold_phys)
+        windows_impl::snap_capsule_after_drag(phys_margin, snap_threshold_phys)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -296,68 +347,122 @@ pub fn snap_or_read_capsule_anchor(
     }
 }
 
-/// Positions and resizes the capsule or quick-paste peek card around a remembered anchor
-/// `(edge_x, center_y, anchored_right)` (or docks flush right-center when `anchor` is `None`).
-/// Returns the resolved anchor `(edge_x, center_y, anchored_right)`.
-pub fn place_own_window_at_capsule_anchor(
-    phys_visual_width: i32,
-    phys_visual_height: i32,
-    phys_margin: i32,
-    anchor: Option<(i32, i32, bool)>,
-) -> Option<(i32, i32, bool)> {
+/// Returns the monitor work area `(left, top, right, bottom)` in physical screen pixels for the
+/// monitor currently hosting the main floating window.
+pub fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::place_own_window_at_capsule_anchor(
-            phys_visual_width,
-            phys_visual_height,
-            phys_margin,
-            anchor,
-        )
+        windows_impl::own_window_monitor_work_area()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (phys_visual_width, phys_visual_height, phys_margin, anchor);
         None
     }
 }
 
-/// Configures and positions the non-activating, click-through image hover preview popup window
-/// beside the main floating panel (`gap_phys = 8px` logical scaled, vertically centered on
-/// `phys_row_center_y`). Keeps the popup window at a constant `(phys_canvas_w, phys_canvas_h)`
-/// size so switching between aspect ratios never triggers DXGI `ResizeBuffers` or layout drift,
-/// while aligning the inner card flush to `main_l - gap` (left) or `main_r + gap` (right).
-/// Returns `true` if placed on the left, `false` if flipped right.
-pub fn position_hover_preview_popup(
-    phys_canvas_w: i32,
-    phys_canvas_h: i32,
-    phys_card_w: i32,
-    phys_shadow_margin: i32,
-    phys_row_center_y: i32,
-    gap_phys: i32,
+/// Atomically applies exact physical visual bounds `(phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h)`
+/// to the main floating window (accounting for outer transparent shadow margins and non-client delta)
+/// without stealing focus.
+pub fn apply_own_window_visual_bounds(
+    phys_vis_x: i32,
+    phys_vis_y: i32,
+    phys_vis_w: i32,
+    phys_vis_h: i32,
+    topmost: Option<bool>,
 ) -> bool {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::position_hover_preview_popup(
-            phys_canvas_w,
-            phys_canvas_h,
-            phys_card_w,
-            phys_shadow_margin,
-            phys_row_center_y,
-            gap_phys,
+        windows_impl::apply_own_window_visual_bounds(
+            phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h, topmost,
         )
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (
-            phys_canvas_w,
-            phys_canvas_h,
-            phys_card_w,
-            phys_shadow_margin,
-            phys_row_center_y,
-            gap_phys,
-        );
+        let _ = (phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h, topmost);
+        false
+    }
+}
+
+/// Geometry parameters for positioning and hit-testing the non-activating hover preview popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoverPopupPlacement {
+    pub phys_canvas_w: i32,
+    pub phys_canvas_h: i32,
+    pub phys_card_w: i32,
+    pub phys_card_h: i32,
+    pub phys_card_radius: i32,
+    pub phys_shadow_margin: i32,
+    pub phys_row_center_y: i32,
+    pub gap_phys: i32,
+}
+
+/// Configures and positions the non-activating interactive hover preview popup window
+/// beside the main floating panel (`gap_phys = 8px` logical scaled, vertically centered on
+/// `phys_row_center_y`). Keeps the popup window at a constant `(phys_canvas_w, phys_canvas_h)`
+/// size so switching between content types never triggers DXGI `ResizeBuffers` or layout drift,
+/// while aligning the inner card flush to `main_l - gap` (left) or `main_r + gap` (right) and
+/// passing through mouse hit-tests outside the active rounded card rectangle.
+/// Returns `true` if placed on the left, `false` if flipped right.
+pub fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::position_hover_preview_popup(placement)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = placement;
         true
     }
+}
+
+/// Returns `Some(true/false)` indicating whether the OS cursor currently lies inside the
+/// visible interactive card region of the hover preview popup window, or `None` when OS cursor
+/// queries are unavailable so callers fall back cleanly to toolkit hover state.
+pub fn is_cursor_over_hover_preview() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::is_cursor_over_hover_preview()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Returns the local timezone offset relative to UTC in seconds (e.g. `+28800` for `UTC+08:00`).
+pub fn local_utc_offset_seconds() -> i32 {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::local_utc_offset_seconds()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        unix_local_utc_offset_seconds()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn unix_local_utc_offset_seconds() -> i32 {
+    use std::sync::OnceLock;
+    static OFFSET_SECS: OnceLock<i32> = OnceLock::new();
+    *OFFSET_SECS.get_or_init(|| {
+        let Ok(out) = std::process::Command::new("date").arg("+%z").output() else {
+            return 0;
+        };
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let trimmed = raw.trim();
+        if trimmed.len() < 5 {
+            return 0;
+        }
+        let sign = match trimmed.as_bytes()[0] {
+            b'-' => -1,
+            b'+' => 1,
+            _ => return 0,
+        };
+        let hours = trimmed[1..3].parse::<i32>().unwrap_or(0);
+        let mins = trimmed[3..5].parse::<i32>().unwrap_or(0);
+        sign * (hours * 3600 + mins * 60)
+    })
 }
 
 /// Hides the cached hover preview popup window immediately (`SW_HIDE`) without destroying
@@ -386,6 +491,36 @@ pub fn own_window_visual_origin() -> Option<(i32, i32)> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        None
+    }
+}
+
+/// Predicts the settled visual top-left origin `(x, y)` that `resize_own_window_clamped` will
+/// choose without mutating the native HWND, allowing shell animations to lock the exact anchor
+/// edge (`left` vs `right`) before resizing and eliminate 1-frame horizontal jump flashes.
+pub fn predict_clamped_visual_origin(
+    phys_visual_width: i32,
+    phys_visual_height: i32,
+    preferred_visual_origin: Option<(i32, i32)>,
+    phys_edge_margin: i32,
+) -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::predict_clamped_visual_origin(
+            phys_visual_width,
+            phys_visual_height,
+            preferred_visual_origin,
+            phys_edge_margin,
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (
+            phys_visual_width,
+            phys_visual_height,
+            preferred_visual_origin,
+            phys_edge_margin,
+        );
         None
     }
 }
@@ -454,6 +589,33 @@ pub fn trim_process_working_set() {
     }
 }
 
+/// RAII OS-level single-instance mutex guard released automatically when the process exits.
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    raw_handle: isize,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        windows_impl::close_mutex_handle(self.raw_handle);
+    }
+}
+
+/// Attempts to claim the per-user ClipboardX single-instance lock.
+/// Returns `None` if another ClipboardX process is already running in this user session.
+pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::try_acquire_single_instance_mutex()
+            .map(|raw_handle| SingleInstanceGuard { raw_handle })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(SingleInstanceGuard {})
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
     #![allow(unsafe_code)]
@@ -478,9 +640,12 @@ mod windows_impl {
     use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 
     use clipboardx_model::{ForegroundWindowToken, PlatformError};
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
+        RECT, WPARAM,
+    };
     use windows::Win32::Graphics::Dwm::{
-        DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED,
+        DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
         DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
         DwmSetWindowAttribute,
     };
@@ -495,12 +660,13 @@ mod windows_impl {
         SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        CreateMutexW, GetCurrentProcess, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetActiveWindow, GetAsyncKeyState, ReleaseCapture, VK_CONTROL, VK_LBUTTON, VK_LWIN,
-        VK_MENU, VK_RWIN, VK_SHIFT,
+        VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, EnumWindows, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect,
@@ -508,19 +674,28 @@ mod windows_impl {
         GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
         HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST,
         ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE,
-        LR_SHARED, LoadImageW, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE,
-        SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        LR_SHARED, LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE,
+        SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCHITTEST,
+        WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT,
     };
     use windows::core::{BOOL, PCWSTR, PWSTR};
 
-    use super::{ActiveWindowInfo, WindowResizeEdge};
+    use super::{ActiveWindowInfo, HoverPopupPlacement, WindowResizeEdge};
 
     static OWN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+    static TRAY_POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
     static HOVER_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
     static CONFIGURED_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
+    static PREVIEW_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static PREVIEW_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static PREVIEW_CARD_REL_L: AtomicI32 = AtomicI32::new(0);
+    static PREVIEW_CARD_REL_T: AtomicI32 = AtomicI32::new(0);
+    static PREVIEW_CARD_REL_R: AtomicI32 = AtomicI32::new(0);
+    static PREVIEW_CARD_REL_B: AtomicI32 = AtomicI32::new(0);
+    static PREVIEW_CARD_RADIUS_PHYS: AtomicI32 = AtomicI32::new(10);
     static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
     static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static SHADOW_MARGIN_PHYS: AtomicI32 = AtomicI32::new(0);
@@ -750,7 +925,52 @@ mod windows_impl {
         (state as u16 & 0x8000) != 0
     }
 
+    pub fn are_any_modifiers_held() -> bool {
+        [
+            VK_MENU.0 as i32,
+            VK_SHIFT.0 as i32,
+            VK_CONTROL.0 as i32,
+            VK_LWIN.0 as i32,
+            VK_RWIN.0 as i32,
+        ]
+        .into_iter()
+        .any(is_vk_down)
+    }
+
+    fn is_substantial_visible_hwnd(hwnd: HWND) -> Option<i64> {
+        // SAFETY: `IsWindow`, `IsWindowVisible`, and `GetWindowRect` are read-only Win32 queries.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return None;
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w >= 30 && h >= 30 {
+                Some(i64::from(w) * i64::from(h))
+            } else {
+                None
+            }
+        }
+    }
+
     pub fn remember_own_window_hwnd() {
+        let cached = OWN_WINDOW_HWND.load(Ordering::Acquire);
+        if cached != 0 {
+            let cached_hwnd = HWND(cached as *mut core::ffi::c_void);
+            if is_substantial_visible_hwnd(cached_hwnd).is_some() {
+                return;
+            }
+            OWN_WINDOW_HWND.store(0, Ordering::Release);
+        }
+
+        let preview_raw = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
+        let tray_raw = TRAY_POPUP_HWND.load(Ordering::Acquire);
+        let self_pid = std::process::id();
+
         // SAFETY: Queries the active/foreground window of the current process and validates
         // process ownership via `GetWindowThreadProcessId` before caching the HWND.
         unsafe {
@@ -760,15 +980,67 @@ mod windows_impl {
             }
             if !hwnd.0.is_null() {
                 let raw = hwnd.0 as isize;
-                if raw == HOVER_PREVIEW_HWND.load(Ordering::Acquire) {
-                    return;
-                }
-                let mut pid: u32 = 0;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid == std::process::id() {
-                    OWN_WINDOW_HWND.store(raw, Ordering::Release);
+                if raw != preview_raw && raw != tray_raw {
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
+                        OWN_WINDOW_HWND.store(raw, Ordering::Release);
+                        return;
+                    }
                 }
             }
+        }
+
+        // Fallback when launched or woken behind an elevated window / Windows ForegroundLock:
+        // enumerate visible top-level windows of our own process and pick the main panel HWND.
+        struct MainFinder {
+            self_pid: u32,
+            exclude_a: isize,
+            exclude_b: isize,
+            best_hwnd: isize,
+            best_area: i64,
+        }
+
+        unsafe extern "system" fn enum_main(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to the stack-pinned `MainFinder` for the duration of `EnumWindows`.
+            let finder = unsafe { &mut *(lparam.0 as *mut MainFinder) };
+            let raw = hwnd.0 as isize;
+            if raw == finder.exclude_a || raw == finder.exclude_b {
+                return BOOL(1);
+            }
+            let mut pid: u32 = 0;
+            // SAFETY: `pid` is a valid stack mutable u32.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid != finder.self_pid {
+                return BOOL(1);
+            }
+            if let Some(area) = is_substantial_visible_hwnd(hwnd)
+                && area > finder.best_area
+            {
+                finder.best_area = area;
+                finder.best_hwnd = raw;
+            }
+            BOOL(1)
+        }
+
+        let mut finder = MainFinder {
+            self_pid,
+            exclude_a: preview_raw,
+            exclude_b: tray_raw,
+            best_hwnd: 0,
+            best_area: 0,
+        };
+        // SAFETY: `enum_main` executes synchronously while `finder` lives on the stack.
+        let _ = unsafe {
+            EnumWindows(
+                Some(enum_main),
+                LPARAM(&mut finder as *mut MainFinder as isize),
+            )
+        };
+        if finder.best_hwnd != 0 {
+            OWN_WINDOW_HWND.store(finder.best_hwnd, Ordering::Release);
         }
     }
 
@@ -784,7 +1056,10 @@ mod windows_impl {
             let is_own = pid == std::process::id();
             if is_own && OWN_WINDOW_HWND.load(Ordering::Acquire) == 0 {
                 let raw = hwnd.0 as isize;
-                if raw != HOVER_PREVIEW_HWND.load(Ordering::Acquire) {
+                if raw != HOVER_PREVIEW_HWND.load(Ordering::Acquire)
+                    && raw != TRAY_POPUP_HWND.load(Ordering::Acquire)
+                    && is_substantial_visible_hwnd(hwnd).is_some()
+                {
                     OWN_WINDOW_HWND.store(raw, Ordering::Release);
                 }
             }
@@ -897,21 +1172,14 @@ mod windows_impl {
         }
     }
 
-    pub fn configure_custom_shadow_window(phys_shadow_margin: i32, phys_corner_radius: i32) {
-        SHADOW_MARGIN_PHYS.store(phys_shadow_margin.max(0), Ordering::Release);
-        CORNER_RADIUS_PHYS.store(phys_corner_radius.max(0), Ordering::Release);
-        let Some(hwnd) = resolve_own_hwnd() else {
-            return;
-        };
-        let hwnd_raw = hwnd.0 as isize;
-        if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd_raw {
-            return;
-        }
-
-        // SAFETY: `hwnd` was validated by `IsWindow`; disables DWM non-client shadow and
-        // system 8px rounding, then chains `GWLP_WNDPROC` once per HWND for shadow hit-test passthrough.
+    /// Disables OS DWM non-client shadow, Win11 system 8px rounding, and Win11 1px rectangular
+    /// window border (`DWMWA_COLOR_NONE = 0xFFFFFFFE`) so custom diffused GPUI shadows fade to
+    /// pure zero-alpha with no rectangular outer box artifact.
+    unsafe fn suppress_dwm_frame_and_shadow(hwnd: HWND) {
+        const DWM_COLOR_NONE: u32 = 0xFFFF_FFFE;
+        let nc_policy: DWMNCRENDERINGPOLICY = DWMNCRP_DISABLED;
+        // SAFETY: `hwnd` is a live window of this process; stack attribute pointers match sizes.
         unsafe {
-            let nc_policy: DWMNCRENDERINGPOLICY = DWMNCRP_DISABLED;
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_NCRENDERING_POLICY,
@@ -925,6 +1193,30 @@ mod windows_impl {
                 (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
                 std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
             );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&DWM_COLOR_NONE as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    pub fn configure_custom_shadow_window(phys_shadow_margin: i32, phys_corner_radius: i32) {
+        SHADOW_MARGIN_PHYS.store(phys_shadow_margin.max(0), Ordering::Release);
+        CORNER_RADIUS_PHYS.store(phys_corner_radius.max(0), Ordering::Release);
+        let Some(hwnd) = resolve_own_hwnd() else {
+            return;
+        };
+        let hwnd_raw = hwnd.0 as isize;
+        if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd_raw {
+            return;
+        }
+
+        // SAFETY: `hwnd` was validated by `IsWindow`; disables DWM non-client shadow/border/rounding
+        // and chains `GWLP_WNDPROC` once per HWND for shadow hit-test passthrough.
+        unsafe {
+            suppress_dwm_frame_and_shadow(hwnd);
             let prev = SetWindowLongPtrW(
                 hwnd,
                 GWLP_WNDPROC,
@@ -963,6 +1255,10 @@ mod windows_impl {
         }
     }
 
+    pub fn reset_transient_popup_hwnd() {
+        TRAY_POPUP_HWND.store(0, Ordering::Release);
+    }
+
     pub fn configure_transient_popup_window(
         phys_anchor_x: i32,
         phys_anchor_y: i32,
@@ -970,34 +1266,66 @@ mod windows_impl {
         phys_visual_h: i32,
         phys_shadow_margin: i32,
     ) {
-        // SAFETY: Queries the freshly opened active popup HWND belonging to this process,
-        // disables DWM non-client frame/rounding so custom GPUI shadows render cleanly, and
-        // positions the popup beside `(phys_anchor_x, phys_anchor_y)` within the work area.
-        unsafe {
-            let hwnd = GetActiveWindow();
-            if hwnd.0.is_null() {
-                return;
-            }
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != std::process::id() {
-                return;
-            }
+        let self_pid = std::process::id();
+        let main_raw = OWN_WINDOW_HWND.load(Ordering::Acquire);
+        let preview_raw = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
 
-            let nc_policy: DWMNCRENDERINGPOLICY = DWMNCRP_DISABLED;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_NCRENDERING_POLICY,
-                (&nc_policy as *const DWMNCRENDERINGPOLICY).cast(),
-                std::mem::size_of::<DWMNCRENDERINGPOLICY>() as u32,
-            );
-            let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-            );
+        // SAFETY: Resolves the freshly opened popup HWND belonging to this process (via active
+        // window or `EnumWindows` fallback), disables DWM non-client frame/rounding so custom
+        // GPUI shadows render cleanly, and positions beside `(phys_anchor_x, phys_anchor_y)`.
+        unsafe {
+            let mut hwnd = GetActiveWindow();
+            let mut valid = false;
+            if !hwnd.0.is_null() {
+                let raw = hwnd.0 as isize;
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == self_pid && raw != main_raw && raw != preview_raw {
+                    valid = true;
+                }
+            }
+            if !valid {
+                struct PopupFinder {
+                    self_pid: u32,
+                    main_raw: isize,
+                    preview_raw: isize,
+                    found: isize,
+                }
+                unsafe extern "system" fn enum_popup(h: HWND, lp: LPARAM) -> BOOL {
+                    // SAFETY: `lp` points to stack-pinned `PopupFinder` during `EnumWindows`.
+                    let f = unsafe { &mut *(lp.0 as *mut PopupFinder) };
+                    let raw = h.0 as isize;
+                    if raw == f.main_raw || raw == f.preview_raw {
+                        return BOOL(1);
+                    }
+                    let mut pid: u32 = 0;
+                    // SAFETY: `pid` is a valid stack mutable u32.
+                    unsafe {
+                        GetWindowThreadProcessId(h, Some(&mut pid));
+                    }
+                    if pid == f.self_pid && is_substantial_visible_hwnd(h).is_some() {
+                        f.found = raw;
+                        return BOOL(0);
+                    }
+                    BOOL(1)
+                }
+                let mut finder = PopupFinder {
+                    self_pid,
+                    main_raw,
+                    preview_raw,
+                    found: 0,
+                };
+                let _ = EnumWindows(
+                    Some(enum_popup),
+                    LPARAM(&mut finder as *mut PopupFinder as isize),
+                );
+                if finder.found == 0 {
+                    return;
+                }
+                hwnd = HWND(finder.found as *mut core::ffi::c_void);
+            }
+            TRAY_POPUP_HWND.store(hwnd.0 as isize, Ordering::Release);
+            suppress_dwm_frame_and_shadow(hwnd);
 
             let shadow_pad = phys_shadow_margin.max(0);
             let (nc_w, nc_h) = non_client_size_delta(hwnd);
@@ -1049,19 +1377,18 @@ mod windows_impl {
         }
     }
 
-    pub fn is_cursor_over_own_window() -> bool {
-        let Some(hwnd) = resolve_own_hwnd() else {
-            return false;
-        };
+    pub fn is_cursor_over_own_window() -> Option<bool> {
+        let hwnd = resolve_own_hwnd()?;
         // SAFETY: `hwnd` was validated by `IsWindow`; `GetCursorPos` and `GetWindowRect`
-        // are read-only Win32 queries populating stack structs.
+        // are read-only Win32 queries populating stack structs. Returns `None` if `GetCursorPos`
+        // is blocked by UIPI so callers fall back to GPUI's native `WM_MOUSEMOVE` hover tracking.
         unsafe {
             let mut pt = POINT::default();
             let mut rect = RECT::default();
             if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
-                point_inside_visual_rounded_rect(&rect, pt.x, pt.y)
+                Some(point_inside_visual_rounded_rect(&rect, pt.x, pt.y))
             } else {
-                false
+                None
             }
         }
     }
@@ -1108,6 +1435,12 @@ mod windows_impl {
         is_vk_down(VK_LBUTTON.0 as i32)
     }
 
+    pub fn is_any_mouse_button_down() -> bool {
+        is_vk_down(VK_LBUTTON.0 as i32)
+            || is_vk_down(VK_RBUTTON.0 as i32)
+            || is_vk_down(VK_MBUTTON.0 as i32)
+    }
+
     pub fn move_own_window_visual_to(phys_visual_x: i32, phys_visual_y: i32) -> bool {
         let Some(hwnd) = resolve_own_hwnd() else {
             return false;
@@ -1129,18 +1462,18 @@ mod windows_impl {
         }
     }
 
-    pub fn snap_or_read_capsule_anchor(
+    pub fn snap_capsule_after_drag(
         phys_margin: i32,
         snap_threshold_phys: i32,
-    ) -> Option<(i32, i32, bool)> {
+    ) -> Option<(i32, i32, Option<bool>)> {
         let hwnd = resolve_own_hwnd()?;
         let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
         let (nc_w, nc_h) = non_client_size_delta(hwnd);
         let edge_margin = phys_margin.max(0);
         let threshold = snap_threshold_phys.max(0);
 
-        // SAFETY: `hwnd` was validated by `IsWindow`; queries current window rect and monitor work
-        // area, snapping to the left or right edge if within `threshold` without stealing focus.
+        // SAFETY: `hwnd` was validated by `IsWindow`; queries capsule rect and monitor work area,
+        // snapping to nearby edges only when within `threshold` and keeping free mid-screen positions intact.
         unsafe {
             let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_err() {
@@ -1157,7 +1490,7 @@ mod windows_impl {
                 ..Default::default()
             };
             if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return Some((cur_vis_x + vis_w, cur_vis_y + vis_h / 2, true));
+                return Some((cur_vis_x, cur_vis_y, None));
             }
             let work = info.rcWork;
             let min_x = work.left + edge_margin;
@@ -1165,114 +1498,105 @@ mod windows_impl {
             let min_y = work.top + edge_margin;
             let max_y = (work.bottom - vis_h - edge_margin).max(min_y);
 
-            let clamped_x = cur_vis_x.clamp(min_x, max_x);
-            let clamped_y = cur_vis_y.clamp(min_y, max_y);
-
-            let dist_left = (clamped_x - min_x).abs();
-            let dist_right = (max_x - clamped_x).abs();
-            let snapped_x = if dist_right <= threshold && dist_right <= dist_left {
-                max_x
-            } else if dist_left <= threshold {
-                min_x
+            let (snapped_x, snapped_y, docked_right) = if threshold > 0 {
+                let clamped_x = cur_vis_x.clamp(min_x, max_x);
+                let clamped_y = cur_vis_y.clamp(min_y, max_y);
+                let dist_left = (clamped_x - min_x).abs();
+                let dist_right = (max_x - clamped_x).abs();
+                let (sx, docked) = if dist_right <= threshold && dist_right <= dist_left {
+                    (max_x, Some(true))
+                } else if dist_left <= threshold {
+                    (min_x, Some(false))
+                } else {
+                    (clamped_x, None)
+                };
+                let dist_top = (clamped_y - min_y).abs();
+                let dist_bottom = (max_y - clamped_y).abs();
+                let sy = if dist_top <= threshold && dist_top <= dist_bottom {
+                    min_y
+                } else if dist_bottom <= threshold {
+                    max_y
+                } else {
+                    clamped_y
+                };
+                (sx, sy, docked)
             } else {
-                clamped_x
+                let safe_x = cur_vis_x.clamp(work.left, (work.right - vis_w).max(work.left));
+                let safe_y = cur_vis_y.clamp(work.top, (work.bottom - vis_h).max(work.top));
+                let docked = if (safe_x - max_x).abs() <= 3 {
+                    Some(true)
+                } else if (safe_x - min_x).abs() <= 3 {
+                    Some(false)
+                } else {
+                    None
+                };
+                (safe_x, safe_y, docked)
             };
 
-            if snapped_x != cur_vis_x || clamped_y != cur_vis_y {
+            if snapped_x != cur_vis_x || snapped_y != cur_vis_y {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
                     snapped_x - shadow_pad,
-                    clamped_y - shadow_pad,
+                    snapped_y - shadow_pad,
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
             }
-
-            let mid_work_x = work.left + (work.right - work.left) / 2;
-            let center_x = snapped_x + vis_w / 2;
-            let anchored_right = center_x >= mid_work_x;
-            let edge_x = if anchored_right {
-                snapped_x + vis_w
-            } else {
-                snapped_x
-            };
-            let center_y = clamped_y + vis_h / 2;
-            Some((edge_x, center_y, anchored_right))
+            Some((snapped_x, snapped_y, docked_right))
         }
     }
 
-    pub fn place_own_window_at_capsule_anchor(
-        phys_visual_width: i32,
-        phys_visual_height: i32,
-        phys_margin: i32,
-        anchor: Option<(i32, i32, bool)>,
-    ) -> Option<(i32, i32, bool)> {
+    pub fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
         let hwnd = resolve_own_hwnd()?;
-        let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
-        let (nc_w, nc_h) = non_client_size_delta(hwnd);
-        let vis_w = phys_visual_width.max(24);
-        let vis_h = phys_visual_height.max(24);
-        let total_w = vis_w + shadow_pad * 2 + nc_w;
-        let total_h = vis_h + shadow_pad * 2 + nc_h;
-        let edge_margin = phys_margin.max(0);
-
-        // SAFETY: `hwnd` was validated by `IsWindow`; queries monitor work area and positions
-        // the window around `anchor` (or flush right-center if `None`) with `SWP_NOACTIVATE`.
+        // SAFETY: Read-only Win32 monitor query for the validated `hwnd`.
         unsafe {
-            let monitor = if let Some((ax, ay, _)) = anchor {
-                MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST)
-            } else {
-                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-            };
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return anchor;
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let w = info.rcWork;
+                Some((w.left, w.top, w.right, w.bottom))
+            } else {
+                None
             }
-            let work = info.rcWork;
-            let work_h = (work.bottom - work.top).max(vis_h);
-            let min_x = work.left + edge_margin;
-            let max_x = (work.right - vis_w - edge_margin).max(min_x);
-            let min_y = work.top + edge_margin;
-            let max_y = (work.bottom - vis_h - edge_margin).max(min_y);
+        }
+    }
 
-            let (vis_x, vis_y, resolved_anchor) =
-                if let Some((edge_x, center_y, anchored_right)) = anchor {
-                    let raw_x = if anchored_right {
-                        edge_x - vis_w
-                    } else {
-                        edge_x
-                    };
-                    let raw_y = center_y - vis_h / 2;
-                    (
-                        raw_x.clamp(min_x, max_x),
-                        raw_y.clamp(min_y, max_y),
-                        (edge_x, center_y, anchored_right),
-                    )
-                } else {
-                    let default_x = max_x;
-                    let default_y = (work.top + (work_h - vis_h) / 2).clamp(min_y, max_y);
-                    (
-                        default_x,
-                        default_y,
-                        (default_x + vis_w, default_y + vis_h / 2, true),
-                    )
-                };
-
-            let _ = SetWindowPos(
+    pub fn apply_own_window_visual_bounds(
+        phys_vis_x: i32,
+        phys_vis_y: i32,
+        phys_vis_w: i32,
+        phys_vis_h: i32,
+        topmost: Option<bool>,
+    ) -> bool {
+        let Some(hwnd) = resolve_own_hwnd() else {
+            return false;
+        };
+        let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+        let (nc_w, nc_h) = non_client_size_delta(hwnd);
+        let total_w = phys_vis_w.max(24) + shadow_pad * 2 + nc_w;
+        let total_h = phys_vis_h.max(24) + shadow_pad * 2 + nc_h;
+        let z_order = topmost.map(|top| if top { HWND_TOPMOST } else { HWND_NOTOPMOST });
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS;
+        if z_order.is_none() {
+            flags |= SWP_NOZORDER;
+        }
+        // SAFETY: `hwnd` was validated by `IsWindow`; atomically updates outer window position and size.
+        unsafe {
+            SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
-                vis_x - shadow_pad,
-                vis_y - shadow_pad,
+                z_order,
+                phys_vis_x - shadow_pad,
+                phys_vis_y - shadow_pad,
                 total_w,
                 total_h,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
-            );
-            Some(resolved_anchor)
+                flags,
+            )
+            .is_ok()
         }
     }
 
@@ -1295,6 +1619,126 @@ mod windows_impl {
     pub fn reset_hover_preview_popup_hwnd() {
         HOVER_PREVIEW_HWND.store(0, Ordering::Release);
         CONFIGURED_PREVIEW_HWND.store(0, Ordering::Release);
+        PREVIEW_SUBCLASSED_HWND.store(0, Ordering::Release);
+    }
+
+    fn point_inside_preview_card_rect(rect: &RECT, screen_x: i32, screen_y: i32) -> bool {
+        let rel_l = PREVIEW_CARD_REL_L.load(Ordering::Acquire);
+        let rel_t = PREVIEW_CARD_REL_T.load(Ordering::Acquire);
+        let rel_r = PREVIEW_CARD_REL_R.load(Ordering::Acquire);
+        let rel_b = PREVIEW_CARD_REL_B.load(Ordering::Acquire);
+        let left = rect.left + rel_l;
+        let top = rect.top + rel_t;
+        let right = rect.left + rel_r;
+        let bottom = rect.top + rel_b;
+        if right <= left || bottom <= top {
+            return false;
+        }
+        if screen_x < left || screen_x >= right || screen_y < top || screen_y >= bottom {
+            return false;
+        }
+        let w = right - left;
+        let h = bottom - top;
+        let r = PREVIEW_CARD_RADIUS_PHYS
+            .load(Ordering::Acquire)
+            .clamp(0, (w / 2).min(h / 2));
+        if r <= 0 {
+            return true;
+        }
+        let lx = screen_x - left;
+        let ly = screen_y - top;
+        let dx = if lx < r {
+            r - lx
+        } else if lx >= w - r {
+            lx - (w - r) + 1
+        } else {
+            0
+        };
+        let dy = if ly < r {
+            r - ly
+        } else if ly >= h - r {
+            ly - (h - r) + 1
+        } else {
+            0
+        };
+        if dx == 0 || dy == 0 {
+            return true;
+        }
+        (i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy))
+            <= (i64::from(r) * i64::from(r))
+    }
+
+    unsafe extern "system" fn preview_passthrough_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+        if msg == WM_MOUSEACTIVATE {
+            // Never activate the hover preview window when clicking inline copy buttons or
+            // scrolling so external focus and the main panel's focus state remain untouched.
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        if msg == WM_NCHITTEST {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rect = RECT::default();
+            // SAFETY: `GetWindowRect` is a read-only Win32 query on the live preview `hwnd`.
+            if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() }
+                && !point_inside_preview_card_rect(&rect, sx, sy)
+            {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+        }
+        let orig_ptr = PREVIEW_ORIG_WNDPROC.load(Ordering::Acquire);
+        if orig_ptr != 0 {
+            // SAFETY: `orig_ptr` was returned by `SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ...)`
+            // for this preview window and remains valid for the window's lifetime.
+            let orig: WNDPROC = unsafe { std::mem::transmute(orig_ptr) };
+            unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+        } else {
+            // SAFETY: Fallback to standard Win32 default window procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+
+    pub fn is_cursor_over_hover_preview() -> Option<bool> {
+        let cached = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
+        if cached == 0 {
+            return Some(false);
+        }
+        let hwnd = HWND(cached as *mut core::ffi::c_void);
+        // SAFETY: Validates `hwnd` and visibility before querying cursor and window rects.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                return Some(false);
+            }
+            let mut pt = POINT::default();
+            let mut rect = RECT::default();
+            if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
+                Some(point_inside_preview_card_rect(&rect, pt.x, pt.y))
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn local_utc_offset_seconds() -> i32 {
+        let mut tzi = TIME_ZONE_INFORMATION::default();
+        // SAFETY: `GetTimeZoneInformation` writes into a valid stack `TIME_ZONE_INFORMATION`.
+        let mode = unsafe { GetTimeZoneInformation(&mut tzi) };
+        if mode == u32::MAX {
+            return 0;
+        }
+        let bias_minutes = match mode {
+            1 => tzi.Bias + tzi.StandardBias,
+            2 => tzi.Bias + tzi.DaylightBias,
+            _ => tzi.Bias,
+        };
+        -bias_minutes.saturating_mul(60)
     }
 
     fn resolve_hover_preview_hwnd() -> Option<HWND> {
@@ -1311,6 +1755,7 @@ mod windows_impl {
         struct Finder {
             self_pid: u32,
             main_hwnd: isize,
+            tray_hwnd: isize,
             found: isize,
         }
 
@@ -1318,11 +1763,7 @@ mod windows_impl {
             // SAFETY: `lparam` points to the stack-pinned `Finder` for the duration of `EnumWindows`.
             let finder = unsafe { &mut *(lparam.0 as *mut Finder) };
             let raw = hwnd.0 as isize;
-            if raw == finder.main_hwnd {
-                return BOOL(1);
-            }
-            // SAFETY: Read-only Win32 queries on `hwnd`.
-            if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            if raw == finder.main_hwnd || raw == finder.tray_hwnd {
                 return BOOL(1);
             }
             let mut pid: u32 = 0;
@@ -1330,7 +1771,7 @@ mod windows_impl {
             unsafe {
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
-            if pid == finder.self_pid {
+            if pid == finder.self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
                 finder.found = raw;
                 return BOOL(0);
             }
@@ -1340,6 +1781,7 @@ mod windows_impl {
         let mut finder = Finder {
             self_pid: std::process::id(),
             main_hwnd: OWN_WINDOW_HWND.load(Ordering::Acquire),
+            tray_hwnd: TRAY_POPUP_HWND.load(Ordering::Acquire),
             found: 0,
         };
         // SAFETY: `enum_find` runs synchronously while `finder` lives on the stack.
@@ -1353,55 +1795,50 @@ mod windows_impl {
         }
     }
 
-    pub fn position_hover_preview_popup(
-        phys_canvas_w: i32,
-        phys_canvas_h: i32,
-        phys_card_w: i32,
-        phys_shadow_margin: i32,
-        phys_row_center_y: i32,
-        gap_phys: i32,
-    ) -> bool {
+    pub fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
         let Some(preview_hwnd) = resolve_hover_preview_hwnd() else {
             return true;
         };
         let Some((main_l, main_t, main_r, main_b)) = own_window_visual_rect() else {
             return true;
         };
-        let shadow_pad = phys_shadow_margin.max(0);
+        let shadow_pad = placement.phys_shadow_margin.max(0);
         let (nc_w, nc_h) = non_client_size_delta(preview_hwnd);
-        let canvas_w = phys_canvas_w.max(24);
-        let canvas_h = phys_canvas_h.max(24);
-        let card_w = phys_card_w.clamp(24, canvas_w);
+        let canvas_w = placement.phys_canvas_w.max(24);
+        let canvas_h = placement.phys_canvas_h.max(24);
+        let card_w = placement.phys_card_w.clamp(24, canvas_w);
+        let card_h = placement.phys_card_h.clamp(24, canvas_h);
+        let card_radius = placement.phys_card_radius.max(0);
         let total_w = canvas_w + shadow_pad * 2 + nc_w;
         let total_h = canvas_h + shadow_pad * 2 + nc_h;
-        let gap = gap_phys.max(0);
+        let gap = placement.gap_phys.max(0);
 
         // SAFETY: `preview_hwnd` was validated by `IsWindow`; disables DWM frame once per HWND,
-        // applies non-activating click-through styles, and positions beside the main panel without focus steal.
+        // installs `preview_passthrough_wndproc` (`MA_NOACTIVATE` + card-exact `HTTRANSPARENT`),
+        // and positions beside the main panel without stealing focus.
         unsafe {
             let preview_raw = preview_hwnd.0 as isize;
             if CONFIGURED_PREVIEW_HWND.load(Ordering::Acquire) != preview_raw {
-                let nc_policy: DWMNCRENDERINGPOLICY = DWMNCRP_DISABLED;
-                let _ = DwmSetWindowAttribute(
-                    preview_hwnd,
-                    DWMWA_NCRENDERING_POLICY,
-                    (&nc_policy as *const DWMNCRENDERINGPOLICY).cast(),
-                    std::mem::size_of::<DWMNCRENDERINGPOLICY>() as u32,
-                );
-                let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
-                let _ = DwmSetWindowAttribute(
-                    preview_hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-                    std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-                );
+                suppress_dwm_frame_and_shadow(preview_hwnd);
                 let cur_ex = GetWindowLongPtrW(preview_hwnd, GWL_EXSTYLE);
-                let desired_ex = cur_ex
+                let desired_ex = (cur_ex & !(WS_EX_TRANSPARENT.0 as isize))
                     | (WS_EX_NOACTIVATE.0 as isize)
-                    | (WS_EX_TRANSPARENT.0 as isize)
                     | (WS_EX_TOOLWINDOW.0 as isize);
                 if desired_ex != cur_ex {
                     let _ = SetWindowLongPtrW(preview_hwnd, GWL_EXSTYLE, desired_ex);
+                }
+                if PREVIEW_SUBCLASSED_HWND.load(Ordering::Acquire) != preview_raw {
+                    let prev = SetWindowLongPtrW(
+                        preview_hwnd,
+                        GWLP_WNDPROC,
+                        preview_passthrough_wndproc as *const () as usize as isize,
+                    );
+                    if prev != 0
+                        && prev != (preview_passthrough_wndproc as *const () as usize as isize)
+                    {
+                        PREVIEW_ORIG_WNDPROC.store(prev, Ordering::Release);
+                        PREVIEW_SUBCLASSED_HWND.store(preview_raw, Ordering::Release);
+                    }
                 }
                 CONFIGURED_PREVIEW_HWND.store(preview_raw, Ordering::Release);
             }
@@ -1412,6 +1849,7 @@ mod windows_impl {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
+            let pad_y = (canvas_h - card_h).max(0) / 2;
             let (vis_x, vis_y, on_left) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
                 let work = info.rcWork;
                 let fits_left = main_l - gap - card_w >= work.left + 4;
@@ -1426,36 +1864,67 @@ mod windows_impl {
                     // canvas at `main_r + gap` pins the card's left edge at `main_r + gap`.
                     main_r + gap
                 };
-                let anchor_y = phys_row_center_y.clamp(main_t, main_b);
-                let min_y = work.top + 6;
-                let max_y = (work.bottom - canvas_h - 6).max(min_y);
-                let y = (anchor_y - canvas_h / 2).clamp(min_y, max_y);
+                let anchor_y = placement.phys_row_center_y.clamp(main_t, main_b);
+                let min_vis_y = work.top + 6 - pad_y;
+                let max_vis_y = (work.bottom - 6 - pad_y - card_h).max(min_vis_y);
+                let y = (anchor_y - canvas_h / 2).clamp(min_vis_y, max_vis_y);
                 (x, y, on_left)
             } else {
                 (
                     main_l - gap - canvas_w,
-                    phys_row_center_y - canvas_h / 2,
+                    placement.phys_row_center_y - canvas_h / 2,
                     true,
                 )
             };
 
+            let rel_l = if on_left {
+                shadow_pad + (canvas_w - card_w)
+            } else {
+                shadow_pad
+            };
+            let rel_t = shadow_pad + pad_y;
+            PREVIEW_CARD_REL_L.store(rel_l, Ordering::Release);
+            PREVIEW_CARD_REL_T.store(rel_t, Ordering::Release);
+            PREVIEW_CARD_REL_R.store(rel_l + card_w, Ordering::Release);
+            PREVIEW_CARD_REL_B.store(rel_t + card_h, Ordering::Release);
+            PREVIEW_CARD_RADIUS_PHYS.store(card_radius, Ordering::Release);
+
+            let target_x = vis_x - shadow_pad;
+            let target_y = vis_y - shadow_pad;
+            let already_visible = IsWindowVisible(preview_hwnd).as_bool();
             let mut cur_rect = RECT::default();
-            let same_size = GetWindowRect(preview_hwnd, &mut cur_rect).is_ok()
+            let got_rect = GetWindowRect(preview_hwnd, &mut cur_rect).is_ok();
+            let same_size = got_rect
                 && (cur_rect.right - cur_rect.left) == total_w
                 && (cur_rect.bottom - cur_rect.top) == total_h;
-            let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
-            if same_size {
-                flags |= SWP_NOSIZE;
+            let same_pos = got_rect && cur_rect.left == target_x && cur_rect.top == target_y;
+            if !(already_visible && same_size && same_pos) {
+                let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS;
+                if same_size {
+                    flags |= SWP_NOSIZE;
+                }
+                if same_pos {
+                    flags |= SWP_NOMOVE;
+                }
+                if already_visible {
+                    flags |= SWP_NOZORDER;
+                } else {
+                    flags |= SWP_SHOWWINDOW;
+                }
+                let _ = SetWindowPos(
+                    preview_hwnd,
+                    if already_visible {
+                        None
+                    } else {
+                        Some(HWND_TOPMOST)
+                    },
+                    target_x,
+                    target_y,
+                    total_w,
+                    total_h,
+                    flags,
+                );
             }
-            let _ = SetWindowPos(
-                preview_hwnd,
-                Some(HWND_TOPMOST),
-                vis_x - shadow_pad,
-                vis_y - shadow_pad,
-                total_w,
-                total_h,
-                flags,
-            );
             on_left
         }
     }
@@ -1486,6 +1955,46 @@ mod windows_impl {
             ((win_w - cli_w).max(0), (win_h - cli_h).max(0))
         } else {
             (0, 0)
+        }
+    }
+
+    pub fn predict_clamped_visual_origin(
+        phys_visual_width: i32,
+        phys_visual_height: i32,
+        preferred_visual_origin: Option<(i32, i32)>,
+        phys_edge_margin: i32,
+    ) -> Option<(i32, i32)> {
+        let hwnd = resolve_own_hwnd()?;
+        let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+        let vis_w = phys_visual_width.max(24);
+        let vis_h = phys_visual_height.max(24);
+        let edge_margin = phys_edge_margin.max(0);
+
+        // SAFETY: Read-only Win32 queries (`GetWindowRect`, `MonitorFromWindow`, `GetMonitorInfoW`).
+        unsafe {
+            let mut current_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut current_rect).is_err() {
+                return None;
+            }
+            let (base_x, base_y) = preferred_visual_origin.unwrap_or((
+                current_rect.left + shadow_pad,
+                current_rect.top + shadow_pad,
+            ));
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let work = info.rcWork;
+                let min_x = work.left + edge_margin;
+                let max_x = (work.right - vis_w - edge_margin).max(min_x);
+                let min_y = work.top + edge_margin;
+                let max_y = (work.bottom - vis_h - edge_margin).max(min_y);
+                Some((base_x.clamp(min_x, max_x), base_y.clamp(min_y, max_y)))
+            } else {
+                Some((base_x, base_y))
+            }
         }
     }
 
@@ -1565,6 +2074,42 @@ mod windows_impl {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
+        }
+    }
+
+    pub fn bring_own_window_to_front(keep_topmost: bool) {
+        let Some(hwnd) = resolve_own_hwnd() else {
+            return;
+        };
+        // SAFETY: `hwnd` was validated by `IsWindow`; restores/shows the window only when needed,
+        // promotes z-order without redundant `SetWindowPos` churn, and requests foreground focus.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            if !keep_topmost {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+            let _ = SetForegroundWindow(hwnd);
         }
     }
 
@@ -1658,6 +2203,33 @@ mod windows_impl {
                 usize::MAX,
                 SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
             );
+        }
+    }
+
+    pub fn try_acquire_single_instance_mutex() -> Option<isize> {
+        let mut name_utf16: Vec<u16> = "Local\\ClipboardX_SingleInstance_v1"
+            .encode_utf16()
+            .collect();
+        name_utf16.push(0);
+        // SAFETY: `name_utf16` is a valid null-terminated UTF-16 buffer alive across `CreateMutexW`;
+        // `GetLastError()` immediately inspects whether another process already owns the named mutex.
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(name_utf16.as_ptr())).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                None
+            } else {
+                Some(handle.0 as isize)
+            }
+        }
+    }
+
+    pub fn close_mutex_handle(raw_handle: isize) {
+        if raw_handle != 0 {
+            // SAFETY: `raw_handle` was returned by `CreateMutexW` and owned uniquely by `SingleInstanceGuard`.
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw_handle as *mut core::ffi::c_void));
+            }
         }
     }
 

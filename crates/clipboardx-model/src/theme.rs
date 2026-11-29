@@ -102,6 +102,7 @@ pub struct ThemeTokens {
     pub accent_purple: RgbHex,
     pub accent_purple_soft: RgbHex,
     pub accent_red: RgbHex,
+    pub accent_on_primary: RgbHex,
     pub shadow_primary_alpha: u8,
     pub shadow_tight_alpha: u8,
 }
@@ -127,22 +128,23 @@ pub const ONE_DARK_TOKENS: ThemeTokens = ThemeTokens {
     accent_purple: RgbHex(0xA78BFA),
     accent_purple_soft: RgbHex(0x261E42),
     accent_red: RgbHex(0xEF4444),
+    accent_on_primary: RgbHex(0xFFFFFF),
     shadow_primary_alpha: 102, // 0.40 * 255
     shadow_tight_alpha: 41,    // 0.16 * 255
 };
 
 /// Color tokens for the default light theme (`Minimal Light`).
 pub const MINIMAL_LIGHT_TOKENS: ThemeTokens = ThemeTokens {
-    bg_window: RgbHex(0xEFF2F6),
+    bg_window: RgbHex(0xFBFCFE),
     bg_surface: RgbHex(0xFFFFFF),
-    bg_elevated: RgbHex(0xE6EAF0),
-    bg_hover: RgbHex(0xDCE1EA),
-    bg_selected: RgbHex(0xDDEAFF),
-    bg_input: RgbHex(0xFFFFFF),
-    bg_code: RgbHex(0xF3F5F9),
+    bg_elevated: RgbHex(0xEAEFF6),
+    bg_hover: RgbHex(0xF1F5FB),
+    bg_selected: RgbHex(0xE6F0FF),
+    bg_input: RgbHex(0xF2F5FA),
+    bg_code: RgbHex(0xF6F8FC),
     text_primary: RgbHex(0x0F172A),
     text_secondary: RgbHex(0x475569),
-    text_muted: RgbHex(0x7C8A9E),
+    text_muted: RgbHex(0x738296),
     accent_blue: RgbHex(0x2563EB),
     accent_blue_soft: RgbHex(0xDBEAFE),
     accent_green: RgbHex(0x16A34A),
@@ -152,8 +154,9 @@ pub const MINIMAL_LIGHT_TOKENS: ThemeTokens = ThemeTokens {
     accent_purple: RgbHex(0x7C3AED),
     accent_purple_soft: RgbHex(0xEDE9FE),
     accent_red: RgbHex(0xDC2626),
+    accent_on_primary: RgbHex(0xFFFFFF),
     shadow_primary_alpha: 71, // 0.28 * 255
-    shadow_tight_alpha: 26,   // 0.10 * 255
+    shadow_tight_alpha: 34,   // 0.13 * 255
 };
 
 /// Soft dark theme: `Catppuccin Mocha`.
@@ -177,22 +180,23 @@ pub const CATPPUCCIN_MOCHA_TOKENS: ThemeTokens = ThemeTokens {
     accent_purple: RgbHex(0xCBA6F7),
     accent_purple_soft: RgbHex(0x352B49),
     accent_red: RgbHex(0xF38BA8),
+    accent_on_primary: RgbHex(0x11111B),
     shadow_primary_alpha: 102,
     shadow_tight_alpha: 41,
 };
 
 /// Warm light theme: `Catppuccin Latte`.
 pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
-    bg_window: RgbHex(0xEFF1F5),
+    bg_window: RgbHex(0xFCFCFE),
     bg_surface: RgbHex(0xFFFFFF),
-    bg_elevated: RgbHex(0xE6E9EF),
-    bg_hover: RgbHex(0xDCE0E8),
-    bg_selected: RgbHex(0xE4DDFB),
-    bg_input: RgbHex(0xFFFFFF),
-    bg_code: RgbHex(0xF2F4F8),
+    bg_elevated: RgbHex(0xEEF0F6),
+    bg_hover: RgbHex(0xF1F3F9),
+    bg_selected: RgbHex(0xEAE6FD),
+    bg_input: RgbHex(0xF3F4F8),
+    bg_code: RgbHex(0xF6F7FB),
     text_primary: RgbHex(0x4C4F69),
     text_secondary: RgbHex(0x5C5F77),
-    text_muted: RgbHex(0x8C8FA1),
+    text_muted: RgbHex(0x7E8296),
     accent_blue: RgbHex(0x1E66F5),
     accent_blue_soft: RgbHex(0xDCE6FD),
     accent_green: RgbHex(0x40A02B),
@@ -202,8 +206,9 @@ pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
     accent_purple: RgbHex(0x8839EF),
     accent_purple_soft: RgbHex(0xEDE0FD),
     accent_red: RgbHex(0xD20F39),
+    accent_on_primary: RgbHex(0xFFFFFF),
     shadow_primary_alpha: 71,
-    shadow_tight_alpha: 26,
+    shadow_tight_alpha: 34,
 };
 
 /// Shared pixel dimensions and timing constants for the desktop UI.
@@ -242,13 +247,35 @@ impl LayoutSpec {
 mod tests {
     use super::*;
 
+    fn rel_luminance(c: RgbHex) -> f64 {
+        let lin = |u: u8| {
+            let v = f64::from(u) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r_u8()) + 0.7152 * lin(c.g_u8()) + 0.0722 * lin(c.b_u8())
+    }
+
     #[test]
     fn all_themes_have_distinct_surface_hierarchy() {
         for id in ThemeId::ALL {
             let t = id.tokens();
             assert_ne!(t.bg_window, t.bg_surface);
+            assert_ne!(t.bg_window, t.bg_input);
             assert_ne!(t.bg_surface, t.bg_elevated);
+            assert_ne!(t.bg_surface, t.bg_code);
+            assert_ne!(t.bg_code, t.bg_elevated);
             assert_ne!(t.text_primary, t.bg_surface);
+            let l1 = rel_luminance(t.accent_blue);
+            let l2 = rel_luminance(t.accent_on_primary);
+            let ratio = (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05);
+            assert!(
+                ratio >= 3.6,
+                "primary CTA contrast too low for {id:?}: {ratio:.2}"
+            );
         }
     }
 }

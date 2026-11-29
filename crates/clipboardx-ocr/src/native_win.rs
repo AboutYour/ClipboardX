@@ -73,16 +73,89 @@ impl OcrProvider for WindowsNativeOcrProvider {
             .join()
             .map_err(|err| OcrError::Inference(format!("await RecognizeAsync failed: {err}")))?;
 
-        let text = result
-            .Text()
-            .map_err(|err| OcrError::Inference(format!("extract OCR text failed: {err}")))?
-            .to_string_lossy();
+        let text = extract_structured_ocr_lines(&result)?;
 
         Ok(OcrOutput {
-            full_text: text.trim().to_owned(),
+            full_text: text,
             provider_id: self.id().to_owned(),
         })
     }
+}
+
+fn extract_structured_ocr_lines(
+    result: &windows::Media::Ocr::OcrResult,
+) -> Result<String, OcrError> {
+    let Ok(lines) = result.Lines() else {
+        let fallback = result
+            .Text()
+            .map_err(|err| OcrError::Inference(format!("extract OCR text failed: {err}")))?;
+        return Ok(fallback.to_string_lossy().trim().to_owned());
+    };
+
+    let count = lines.Size().unwrap_or(0);
+    let mut formatted_lines = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let Ok(line) = lines.GetAt(idx) else {
+            continue;
+        };
+        let line_str = if let Ok(words) = line.Words() {
+            let wcount = words.Size().unwrap_or(0);
+            let mut tokens = Vec::with_capacity(wcount as usize);
+            for widx in 0..wcount {
+                if let Ok(word) = words.GetAt(widx)
+                    && let Ok(t) = word.Text()
+                {
+                    let s = t.to_string_lossy();
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        tokens.push(trimmed.to_owned());
+                    }
+                }
+            }
+            join_ocr_words(&tokens)
+        } else if let Ok(t) = line.Text() {
+            t.to_string_lossy().trim().to_owned()
+        } else {
+            String::new()
+        };
+        if !line_str.is_empty() {
+            formatted_lines.push(line_str);
+        }
+    }
+
+    Ok(formatted_lines.join("\n"))
+}
+
+fn is_cjk_or_fullwidth(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xFF00..=0xFFEF
+    )
+}
+
+/// Joins WinRT OCR word tokens without injecting spurious spaces between adjacent CJK characters,
+/// while preserving standard spaces between Latin/ASCII words and numbers.
+fn join_ocr_words(words: &[String]) -> String {
+    let mut out = String::new();
+    let mut prev_last: Option<char> = None;
+    for word in words {
+        let Some(first) = word.chars().next() else {
+            continue;
+        };
+        if let Some(prev) = prev_last
+            && !(is_cjk_or_fullwidth(prev) && is_cjk_or_fullwidth(first))
+        {
+            out.push(' ');
+        }
+        out.push_str(word);
+        prev_last = word.chars().last();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -93,7 +166,28 @@ mod tests {
     fn winrt_ocr_provider_initializes_without_panic_on_windows() {
         let provider = WindowsNativeOcrProvider::new();
         assert_eq!(provider.id(), "native.windows.winrt");
-        // Engine availability depends on installed Windows language packs; either true/false is valid.
         let _available = provider.is_available();
+    }
+
+    #[test]
+    fn joins_cjk_words_tightly_while_keeping_latin_spaces() {
+        let cjk = vec![
+            "跨".to_owned(),
+            "平".to_owned(),
+            "台".to_owned(),
+            "Rust".to_owned(),
+            "剪".to_owned(),
+            "贴".to_owned(),
+            "板".to_owned(),
+        ];
+        assert_eq!(join_ocr_words(&cjk), "跨平台 Rust 剪贴板");
+
+        let code = vec![
+            "pub".to_owned(),
+            "fn".to_owned(),
+            "main()".to_owned(),
+            "{".to_owned(),
+        ];
+        assert_eq!(join_ocr_words(&code), "pub fn main() {");
     }
 }

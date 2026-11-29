@@ -1,24 +1,25 @@
 pub mod capsule;
-pub mod image_preview_popup;
+pub mod hover_preview_popup;
 pub mod tray_menu;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use clipboardx_model::{
-    ClipItemId, HotkeyEventKind, LayoutSpec, PlatformBridge, ThemeId, WindowBlurBehavior,
+    CapsuleExpandTrigger, HotkeyEventKind, LayoutSpec, PlatformBridge, ThemeId, WindowBlurBehavior,
 };
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
-    TrayAction, WindowResizeEdge, configure_custom_shadow_window, configure_transient_popup_window,
-    cursor_screen_y, is_cursor_over_own_window, is_left_mouse_button_down,
-    own_window_visual_origin, own_window_visual_rect, place_own_window_at_capsule_anchor,
-    position_hover_preview_popup, remember_own_window_hwnd, reset_hover_preview_popup_hwnd,
-    resize_own_window_clamped, set_own_window_topmost, snap_or_read_capsule_anchor,
-    trim_process_working_set,
+    HoverPopupPlacement, TrayAction, WindowResizeEdge, apply_own_window_visual_bounds,
+    bring_own_window_to_front, configure_custom_shadow_window, configure_transient_popup_window,
+    cursor_screen_y, is_any_mouse_button_down, is_cursor_over_hover_preview,
+    is_cursor_over_own_window, is_left_mouse_button_down, move_own_window_visual_to,
+    own_window_monitor_work_area, own_window_visual_origin, own_window_visual_rect,
+    position_hover_preview_popup, predict_clamped_visual_origin, remember_own_window_hwnd,
+    reset_hover_preview_popup_hwnd, reset_transient_popup_hwnd, resize_own_window_clamped,
+    set_own_window_topmost, snap_capsule_after_drag, trim_process_working_set,
 };
 #[cfg(target_os = "windows")]
 use clipboardx_platform::{
@@ -31,16 +32,16 @@ use gpui_kit::{
     WindowKind, WindowOptions, div, point, px, size,
 };
 
-use crate::history::{HistoryPanel, PanelRequest};
+use crate::history::{HistoryPanel, HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 use crate::icons::{BlindDragTracker, is_blind_dragging};
 use crate::settings::SettingsView;
 use crate::shell::capsule::{
     CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH, CAPSULE_PULSE_MS, capsule_liquid_glass_style,
     render_idle_mini_capsule,
 };
-use crate::shell::image_preview_popup::{
-    HOVER_CARD_GAP, HOVER_IMG_MAX_HEIGHT, HOVER_IMG_MAX_WIDTH, HoverImageSpec,
-    ImageHoverPreviewView, compute_hover_card_geometry,
+use crate::shell::hover_preview_popup::{
+    HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
+    HoverPreviewPopupView, HoverPreviewSpec, compute_spec_geometry,
 };
 use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuView};
 use crate::state::{AppRuntime, UiEvent};
@@ -51,15 +52,20 @@ use crate::theme::{
 
 const DOCK_MARGIN_LOGICAL: f32 = 12.0;
 const CAPSULE_DOCK_MARGIN_LOGICAL: f32 = 10.0;
-const CAPSULE_SNAP_THRESHOLD_LOGICAL: f32 = 24.0;
+const CAPSULE_SNAP_THRESHOLD_LOGICAL: f32 = 42.0;
+const CAPSULE_OVERHANG_ALLOWANCE_LOGICAL: f32 = 16.0;
 const CAPSULE_IDLE_RADIUS: f32 = CAPSULE_IDLE_WIDTH * 0.5;
 const CAPSULE_LEAVE_COLLAPSE_MS: u64 = 650;
+const HOVER_OPEN_DEBOUNCE_MS: u64 = 110;
+const HOVER_SCRUB_COALESCE_MS: u64 = 20;
+const HOVER_BRIDGE_GRACE_MS: u64 = 140;
 
-/// Outer transparent margin reserved around the visual rounded surface on Windows so
-/// anti-aliased custom shadows render cleanly without DWM non-client square shadows,
-/// paired with `WM_NCHITTEST -> HTTRANSPARENT` pass-through for all exterior pixels.
+/// Generous `52px` outer transparent margin around the visual rounded surface on Windows so
+/// multi-layer diffused ambient shadows decay completely to `0.0` alpha well before reaching the
+/// native HWND edge (preventing any square/rectangular shadow cutoff box), paired with
+/// `WM_NCHITTEST -> HTTRANSPARENT` pass-through for all exterior pixels.
 #[cfg(target_os = "windows")]
-pub const WINDOW_SHADOW_MARGIN: f32 = 22.0;
+pub const WINDOW_SHADOW_MARGIN: f32 = 52.0;
 #[cfg(not(target_os = "windows"))]
 pub const WINDOW_SHADOW_MARGIN: f32 = 0.0;
 
@@ -75,38 +81,59 @@ enum FloatingStage {
     MiniCapsuleIdle,
 }
 
+/// Placement state of the `38x58` floating mini-capsule.
+/// Magnetic edge snapping applies exclusively when dragging the mini-capsule; dragging the
+/// expanded panel leaves it freely positioned in place without snapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapsulePlacement {
+    /// Magnetically docked against the left or right monitor work-area edge.
+    Docked { right: bool, center_y: Option<i32> },
+    /// Freely floating inside the monitor work area away from snapped edges.
+    Free { vis_x: i32, vis_y: i32 },
+}
+
 /// Deferred native HWND action executed atomically when a closing `ShellMorphAnim` reaches `1.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum MorphCompletion {
     None,
-    /// Shrinks the native HWND to `38x58` and plays the landing settle bounce after collapsing to capsule.
-    ShrinkToCapsuleIdle,
+    /// Shrinks the native HWND to `38x58` at `target_vis_origin` and plays the landing settle bounce.
+    ShrinkToCapsuleIdle {
+        target_vis_origin: Option<(i32, i32)>,
+    },
     /// Switches `HistoryPanel` to slim mode (`if apply_slim`) and shrinks the native HWND to `328px`
-    /// after a zero-reflow `680 -> 328` GPU shell morph.
+    /// at `target_origin` after a zero-reflow `680 -> 328` GPU shell morph.
     ShrinkToSlimPanel {
-        restore_origin: Option<(i32, i32)>,
+        target_origin: Option<(i32, i32)>,
         target_height: f32,
         apply_slim: bool,
     },
 }
 
-/// Unified zero-reflow pure-GPU morph transition (`width`, `height`, `radius`, `opacity`)
+/// Unified zero-reflow pure-GPU morph transition (`x`, `y`, `width`, `height`, `radius`, `opacity`)
 /// shared across all window transitions:
 /// - Capsule (`38x58`) <-> Full slim (`328x420`) / dual-pane (`680x420`) panel (`220ms`)
 /// - Slim <-> Dual-pane drawer toggle (`328x420 <-> 680x420`, `180ms`)
 /// - Slim <-> Settings width transition (`328x420 <-> 680x420`, `180ms`)
+///
+/// Interpolating exact local `(from_x, from_y) -> (to_x, to_y)` offsets guarantees `0.0px` physical
+/// screen-coordinate discontinuity whether the capsule or panel is docked at a screen edge, partially
+/// clamped near a boundary, or floating freely in the middle of the desktop.
 #[derive(Debug, Clone, Copy)]
 struct ShellMorphAnim {
+    from_x: f32,
+    from_y: f32,
     from_w: f32,
     from_h: f32,
     from_r: f32,
+    to_x: f32,
+    to_y: f32,
     to_w: f32,
     to_h: f32,
     to_r: f32,
     inner_w: f32,
     inner_h: f32,
-    align_right: bool,
     fade_content: bool,
+    glide_window: Option<((i32, i32), (i32, i32))>,
     completion: MorphCompletion,
     started_at: Instant,
     duration_ms: f32,
@@ -119,13 +146,15 @@ impl ShellMorphAnim {
     }
 
     fn is_closing_to_idle(&self) -> bool {
-        matches!(self.completion, MorphCompletion::ShrinkToCapsuleIdle)
+        matches!(self.completion, MorphCompletion::ShrinkToCapsuleIdle { .. })
     }
 
-    fn sample(&self, now: Instant) -> (f32, f32, f32, f32, bool) {
+    fn sample(&self, now: Instant) -> (f32, f32, f32, f32, f32, f32, bool) {
         let raw = self.raw_progress(now);
         let p = ease_out_expo_cubic(raw);
         (
+            lerp_f32(self.from_x, self.to_x, p),
+            lerp_f32(self.from_y, self.to_y, p),
             lerp_f32(self.from_w, self.to_w, p),
             lerp_f32(self.from_h, self.to_h, p),
             lerp_f32(self.from_r, self.to_r, p),
@@ -133,6 +162,204 @@ impl ShellMorphAnim {
             raw >= 1.0,
         )
     }
+}
+
+/// Computes exact physical panel visual origin `(panel_x, panel_y)` when expanding from the
+/// `38x58` mini-capsule `cap_rect = (l, t, r, b)` within `work_area = (wl, wt, wr, wb)`, ensuring
+/// free mid-screen capsules stay completely enclosed inside the target panel so the initial morph
+/// frame lands at the exact physical capsule pixel coordinates with zero jump.
+fn compute_panel_bounds_from_capsule(
+    cap_rect: (i32, i32, i32, i32),
+    work_area: (i32, i32, i32, i32),
+    placement: CapsulePlacement,
+    saved_free_offset: Option<(i32, i32)>,
+    phys_panel_w: i32,
+    phys_panel_h: i32,
+    phys_panel_margin: i32,
+) -> (i32, i32, Option<(i32, i32)>) {
+    let (wl, wt, wr, wb) = work_area;
+    let (cap_l, cap_t, cap_r, cap_b) = cap_rect;
+    let cap_cx = (cap_l + cap_r) / 2;
+    let cap_cy = (cap_t + cap_b) / 2;
+    let margin = phys_panel_margin.max(0);
+    let min_x = wl + margin;
+    let max_x = (wr - phys_panel_w - margin).max(min_x);
+    let min_y = wt + margin;
+    let max_y = (wb - phys_panel_h - margin).max(min_y);
+
+    match placement {
+        CapsulePlacement::Docked { right, center_y } => {
+            let px_x = if right { max_x } else { min_x };
+            let cy = center_y.unwrap_or(cap_cy);
+            let px_y = (cy - phys_panel_h / 2).clamp(min_y, max_y);
+            (px_x, px_y, None)
+        }
+        CapsulePlacement::Free { .. } => {
+            let (raw_x, raw_y) = if let Some((ox, oy)) = saved_free_offset {
+                (cap_l - ox, cap_t - oy)
+            } else {
+                (cap_cx - phys_panel_w / 2, cap_cy - phys_panel_h / 2)
+            };
+            let mut px_x = raw_x.clamp(min_x, max_x);
+            let mut px_y = raw_y.clamp(min_y, max_y);
+
+            let contain_min_x = cap_r - phys_panel_w;
+            let contain_max_x = cap_l;
+            if contain_min_x <= contain_max_x {
+                px_x = px_x.clamp(contain_min_x, contain_max_x);
+            }
+            let contain_min_y = cap_b - phys_panel_h;
+            let contain_max_y = cap_t;
+            if contain_min_y <= contain_max_y {
+                px_y = px_y.clamp(contain_min_y, contain_max_y);
+            }
+
+            px_x = px_x.clamp(wl, (wr - phys_panel_w).max(wl));
+            px_y = px_y.clamp(wt, (wb - phys_panel_h).max(wt));
+            (px_x, px_y, Some((cap_l - px_x, cap_t - px_y)))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CapsuleCollapsePlan {
+    cap_x: i32,
+    cap_y: i32,
+    to_local_x: f32,
+    to_local_y: f32,
+    glide_window: Option<((i32, i32), (i32, i32))>,
+    updated_placement: CapsulePlacement,
+}
+
+/// Computes the exact collapse trajectory from `panel_rect = (pl, pt, pr, pb)` into the `38x58`
+/// mini-capsule: collapses purely in-place (`glide_window = None`) whenever the target capsule lies
+/// inside the panel bounds, or glides the OS window smoothly (`SWP_NOSIZE`) when folding a distant
+/// mid-screen panel into a docked edge capsule so the transition finishes with `0.0px` teleportation.
+fn compute_capsule_collapse_plan(
+    panel_rect: (i32, i32, i32, i32),
+    work_area: (i32, i32, i32, i32),
+    placement: CapsulePlacement,
+    cap_metrics: (i32, i32, i32, i32),
+    scale: f32,
+) -> CapsuleCollapsePlan {
+    let (phys_cap_w, phys_cap_h, phys_cap_margin, phys_overhang_allowance) = cap_metrics;
+    let (wl, wt, wr, wb) = work_area;
+    let (pl, pt, pr, pb) = panel_rect;
+    let pw = (pr - pl).max(phys_cap_w);
+    let ph = (pb - pt).max(phys_cap_h);
+    let margin = phys_cap_margin.max(0);
+
+    let (cap_x, cap_y, updated_placement) = match placement {
+        CapsulePlacement::Docked { right, center_y } => {
+            let min_x = wl + margin;
+            let max_x = (wr - phys_cap_w - margin).max(min_x);
+            let min_y = wt + margin;
+            let max_y = (wb - phys_cap_h - margin).max(min_y);
+            let cx = if right { max_x } else { min_x };
+            let cy_mid = center_y.unwrap_or(wt + (wb - wt) / 2);
+            let cy = (cy_mid - phys_cap_h / 2).clamp(min_y, max_y);
+            (
+                cx,
+                cy,
+                CapsulePlacement::Docked {
+                    right,
+                    center_y: Some(cy + phys_cap_h / 2),
+                },
+            )
+        }
+        CapsulePlacement::Free { vis_x, vis_y } => {
+            let cx = vis_x.clamp(wl, (wr - phys_cap_w).max(wl));
+            let cy = vis_y.clamp(wt, (wb - phys_cap_h).max(wt));
+            (
+                cx,
+                cy,
+                CapsulePlacement::Free {
+                    vis_x: cx,
+                    vis_y: cy,
+                },
+            )
+        }
+    };
+
+    let allow = phys_overhang_allowance.max(0);
+    let inside_x = cap_x >= pl - allow && cap_x + phys_cap_w <= pr + allow;
+    let inside_y = cap_y >= pt - allow && cap_y + phys_cap_h <= pb + allow;
+    let inv_scale = 1.0 / scale.max(0.5);
+
+    if inside_x && inside_y {
+        let to_local_x = (cap_x - pl) as f32 * inv_scale;
+        let to_local_y = (cap_y - pt) as f32 * inv_scale;
+        CapsuleCollapsePlan {
+            cap_x,
+            cap_y,
+            to_local_x,
+            to_local_y,
+            glide_window: None,
+            updated_placement,
+        }
+    } else {
+        let local_px_x = (cap_x - pl).clamp(0, (pw - phys_cap_w).max(0));
+        let local_px_y = (cap_y - pt).clamp(0, (ph - phys_cap_h).max(0));
+        let end_win_x = cap_x - local_px_x;
+        let end_win_y = cap_y - local_px_y;
+        let to_local_x = local_px_x as f32 * inv_scale;
+        let to_local_y = local_px_y as f32 * inv_scale;
+        CapsuleCollapsePlan {
+            cap_x,
+            cap_y,
+            to_local_x,
+            to_local_y,
+            glide_window: Some(((pl, pt), (end_win_x, end_win_y))),
+            updated_placement,
+        }
+    }
+}
+
+/// Computes the exact target origin `(target_x, target_y)` and local morph offset `(to_x, to_y)`
+/// when collapsing a `680px` dual-pane / settings panel down to a `328px` slim panel.
+fn compute_slim_collapse_target(
+    cur_origin: (i32, i32),
+    settled_expand_origin: Option<(i32, i32)>,
+    pre_expand_origin: Option<(i32, i32)>,
+    work_area: Option<(i32, i32, i32, i32)>,
+    panel_metrics: (i32, i32, i32, i32),
+    scale: f32,
+) -> (i32, i32, f32, f32) {
+    let (phys_dual_w, phys_slim_w, phys_h, phys_margin) = panel_metrics;
+    let (cur_x, cur_y) = cur_origin;
+    let unmoved = settled_expand_origin
+        .is_some_and(|(sx, sy)| (cur_x - sx).abs() <= 4 && (cur_y - sy).abs() <= 4);
+    let (mut tx, mut ty) = match pre_expand_origin {
+        Some((px_x, px_y)) if unmoved => (px_x, px_y),
+        _ => {
+            let near_right = work_area
+                .is_some_and(|(_, _, wr, _)| wr - (cur_x + phys_dual_w) <= phys_margin + 8);
+            if near_right {
+                (cur_x + (phys_dual_w - phys_slim_w).max(0), cur_y)
+            } else {
+                (cur_x, cur_y)
+            }
+        }
+    };
+
+    if let Some((wl, wt, wr, wb)) = work_area {
+        let margin = phys_margin.max(0);
+        let min_x = wl + margin;
+        let max_x = (wr - phys_slim_w - margin).max(min_x);
+        let min_y = wt + margin;
+        let max_y = (wb - phys_h - margin).max(min_y);
+        tx = tx.clamp(min_x, max_x);
+        ty = ty.clamp(min_y, max_y);
+    }
+
+    let max_span_x = (phys_dual_w - phys_slim_w).max(0);
+    tx = tx.clamp(cur_x, cur_x + max_span_x);
+    ty = ty.clamp(cur_y - 16, cur_y + 16);
+
+    let inv_scale = 1.0 / scale.max(0.5);
+    let to_local_x = (tx - cur_x) as f32 * inv_scale;
+    let to_local_y = (ty - cur_y) as f32 * inv_scale;
+    (tx, ty, to_local_x, to_local_y)
 }
 
 /// Bidirectional main-panel <-> settings page transition (`220ms`).
@@ -199,9 +426,11 @@ pub struct AppWorkspaceView {
     on_action: Rc<dyn Fn(ShellAction)>,
     page: ActivePage,
     stage: FloatingStage,
+    capsule_expand_trigger: CapsuleExpandTrigger,
     window_pinned: bool,
     hover_expanded_panel: bool,
-    capsule_anchor: Option<(i32, i32, bool)>,
+    capsule_placement: CapsulePlacement,
+    free_capsule_panel_offset: Option<(i32, i32)>,
     history_snapshot_dirty: bool,
     was_slim_before_settings: bool,
     pre_settings_origin: Option<(i32, i32)>,
@@ -219,8 +448,7 @@ pub struct AppWorkspaceView {
 
     window_geom_task: Option<Task<()>>,
     pending_stage_transition: bool,
-    locked_shell_size: Option<(f32, f32)>,
-    locked_align_right: bool,
+    locked_shell_rect: Option<(f32, f32, f32, f32)>,
     frame_scheduled: bool,
 
     shell_morph: Option<ShellMorphAnim>,
@@ -263,9 +491,14 @@ impl AppWorkspaceView {
             on_action,
             page: ActivePage::History,
             stage: FloatingStage::FullPanel,
+            capsule_expand_trigger: cfg.capsule_expand_trigger,
             window_pinned: false,
             hover_expanded_panel: false,
-            capsule_anchor: None,
+            capsule_placement: CapsulePlacement::Docked {
+                right: true,
+                center_y: None,
+            },
+            free_capsule_panel_offset: None,
             history_snapshot_dirty: false,
             was_slim_before_settings: false,
             pre_settings_origin: None,
@@ -282,8 +515,7 @@ impl AppWorkspaceView {
             drag: BlindDragTracker::default(),
             window_geom_task: None,
             pending_stage_transition: false,
-            locked_shell_size: None,
-            locked_align_right: true,
+            locked_shell_rect: None,
             frame_scheduled: false,
             shell_morph: None,
             capsule_hover_pop_start: None,
@@ -304,9 +536,13 @@ impl AppWorkspaceView {
         self.window_pinned
     }
 
+    pub fn is_editing_inline_form(&self, cx: &App) -> bool {
+        !self.is_on_settings() && self.history.read(cx).is_editing_inline_form()
+    }
+
     pub fn is_morphing_or_locked(&self) -> bool {
         self.shell_morph.is_some()
-            || self.locked_shell_size.is_some()
+            || self.locked_shell_rect.is_some()
             || self.pending_stage_transition
     }
 
@@ -330,24 +566,63 @@ impl AppWorkspaceView {
             self.hover_entered_at = None;
             self.hover_left_at = None;
             let scale = window.scale_factor();
-            let margin_logical = if self.stage == FloatingStage::MiniCapsuleIdle {
-                CAPSULE_DOCK_MARGIN_LOGICAL
-            } else {
-                DOCK_MARGIN_LOGICAL
-            };
-            let phys_margin = (margin_logical * scale).round() as i32;
-            let snap_phys = (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32;
-            if let Some(anchor) = snap_or_read_capsule_anchor(phys_margin, snap_phys) {
-                self.capsule_anchor = Some(anchor);
+            if self.stage == FloatingStage::MiniCapsuleIdle {
+                let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
+                let auto_snap = self.runtime.snapshot_config().auto_edge_snap;
+                let snap_phys = if auto_snap {
+                    (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32
+                } else {
+                    0
+                };
+                let cap_h_phys = (CAPSULE_IDLE_HEIGHT * scale).round() as i32;
+                if let Some((sx, sy, docked_opt)) = snap_capsule_after_drag(phys_margin, snap_phys)
+                {
+                    self.free_capsule_panel_offset = None;
+                    self.capsule_placement = match docked_opt {
+                        Some(right) => CapsulePlacement::Docked {
+                            right,
+                            center_y: Some(sy + cap_h_phys / 2),
+                        },
+                        None => CapsulePlacement::Free {
+                            vis_x: sx,
+                            vis_y: sy,
+                        },
+                    };
+                }
+            } else if let Some((pl, pt, pr, pb)) = own_window_visual_rect() {
+                // FullPanel drag release: keep the panel freely in place without magnetic edge
+                // snapping, while updating the capsule placement so subsequent collapse stays natural.
+                let pw = (pr - pl).max(1);
+                let ph = (pb - pt).max(1);
+                let cap_w = (CAPSULE_IDLE_WIDTH * scale).round() as i32;
+                let cap_h = (CAPSULE_IDLE_HEIGHT * scale).round() as i32;
+                match self.capsule_placement {
+                    CapsulePlacement::Docked {
+                        right: prev_right, ..
+                    } => {
+                        let right = own_window_monitor_work_area()
+                            .map_or(prev_right, |(wl, _, wr, _)| (pl + pr) / 2 >= (wl + wr) / 2);
+                        self.capsule_placement = CapsulePlacement::Docked {
+                            right,
+                            center_y: Some((pt + pb) / 2),
+                        };
+                    }
+                    CapsulePlacement::Free { .. } => {
+                        let (ox, oy) = self
+                            .free_capsule_panel_offset
+                            .unwrap_or(((pw - cap_w) / 2, (ph - cap_h) / 2));
+                        let clamped_ox = ox.clamp(0, (pw - cap_w).max(0));
+                        let clamped_oy = oy.clamp(0, (ph - cap_h).max(0));
+                        self.free_capsule_panel_offset = Some((clamped_ox, clamped_oy));
+                        self.capsule_placement = CapsulePlacement::Free {
+                            vis_x: pl + clamped_ox,
+                            vis_y: pt + clamped_oy,
+                        };
+                    }
+                }
             }
         }
         was_dragging
-    }
-
-    fn capsule_anchor_is_right(&self) -> bool {
-        self.capsule_anchor
-            .map(|(_, _, right)| right)
-            .unwrap_or(true)
     }
 
     fn has_active_animations(&self) -> bool {
@@ -401,106 +676,123 @@ impl AppWorkspaceView {
         }
 
         // 2. Unified zero-reflow GPU shell morph.
-        if let Some(morph) = self.shell_morph
-            && morph.raw_progress(now) >= 1.0
-        {
-            self.shell_morph = None;
-            match morph.completion {
-                MorphCompletion::None => {}
-                MorphCompletion::ShrinkToCapsuleIdle => {
-                    self.stage = FloatingStage::MiniCapsuleIdle;
-                    self.hover_expanded_panel = false;
-                    self.is_focused = false;
-                    self.locked_shell_size = Some((CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_HEIGHT));
-                    self.locked_align_right = self.capsule_anchor_is_right();
-                    self.capsule_hover_pop_start = None;
-                    self.capsule_settle_bounce_start = Some(now);
-                    if self.page == ActivePage::Settings {
-                        self.page = ActivePage::History;
-                    }
-                    let scale = window.scale_factor();
-                    let win_handle = window.window_handle();
-                    let phys_w = (CAPSULE_IDLE_WIDTH * scale).round() as i32;
-                    let phys_h = (CAPSULE_IDLE_HEIGHT * scale).round() as i32;
-                    let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
-                    let anchor = self.capsule_anchor;
-                    self.window_geom_task = Some(cx.spawn(async move |this, cx| {
-                        sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
-                        let resolved =
-                            place_own_window_at_capsule_anchor(phys_w, phys_h, phys_margin, anchor);
-                        if resolved.is_none() {
-                            let _ = win_handle.update(cx, |_, window, _| {
-                                resize_visual_window(
-                                    window,
-                                    CAPSULE_IDLE_WIDTH,
-                                    CAPSULE_IDLE_HEIGHT,
-                                );
-                            });
-                        }
-                        let _ = win_handle.update(cx, |_, window, cx| {
-                            if let Some(a) = resolved {
+        if let Some(morph) = self.shell_morph {
+            let (_, _, _, _, _, p, done) = morph.sample(now);
+            if !done {
+                if let Some(((sx, sy), (ex, ey))) = morph.glide_window {
+                    let gx = (sx as f32 + (ex - sx) as f32 * p).round() as i32;
+                    let gy = (sy as f32 + (ey - sy) as f32 * p).round() as i32;
+                    let _ = move_own_window_visual_to(gx, gy);
+                }
+            } else {
+                self.shell_morph = None;
+                match morph.completion {
+                    MorphCompletion::None => {}
+                    MorphCompletion::ShrinkToCapsuleIdle { target_vis_origin } => {
+                        // Lock shell at the exact final local coordinates until the microtask
+                        // pre-commits `MiniCapsuleIdle` immediately prior to `SetWindowPos`,
+                        // preventing synchronous `WM_SIZE` from ever rendering an offset frame.
+                        self.hover_expanded_panel = false;
+                        self.is_focused = false;
+                        self.locked_shell_rect =
+                            Some((morph.to_x, morph.to_y, morph.to_w, morph.to_h));
+                        self.capsule_hover_pop_start = None;
+                        let scale = window.scale_factor();
+                        let win_handle = window.window_handle();
+                        let phys_w = (CAPSULE_IDLE_WIDTH * scale).round() as i32;
+                        let phys_h = (CAPSULE_IDLE_HEIGHT * scale).round() as i32;
+                        self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+                            let _ = win_handle.update(cx, |_, _, cx| {
                                 let _ = this.update(cx, |ws, _| {
-                                    ws.capsule_anchor = Some(a);
+                                    if ws.page == ActivePage::Settings {
+                                        ws.page = ActivePage::History;
+                                    }
+                                    ws.stage = FloatingStage::MiniCapsuleIdle;
+                                    ws.locked_shell_rect = None;
+                                    ws.capsule_settle_bounce_start = Some(Instant::now());
+                                });
+                            });
+                            sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
+                            let placed = target_vis_origin.is_some_and(|(tx, ty)| {
+                                apply_own_window_visual_bounds(tx, ty, phys_w, phys_h, Some(true))
+                            });
+                            if !placed {
+                                let _ = win_handle.update(cx, |_, window, _| {
+                                    resize_visual_window(
+                                        window,
+                                        CAPSULE_IDLE_WIDTH,
+                                        CAPSULE_IDLE_HEIGHT,
+                                    );
                                 });
                             }
-                            window.refresh();
-                            let weak = this.clone();
-                            window.on_next_frame(move |window, cx| {
-                                let _ = weak.update(cx, |ws, cx| {
-                                    ws.locked_shell_size = None;
+                            let cursor_still_on_capsule =
+                                is_cursor_over_own_window().unwrap_or(false);
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |ws, cx| {
+                                    ws.is_pointer_over = cursor_still_on_capsule;
+                                    ws.suppress_hover_until_leave = cursor_still_on_capsule;
+                                    if !cursor_still_on_capsule {
+                                        ws.hover_entered_at = None;
+                                    }
                                     ws.schedule_animation_frame(window, cx);
                                     cx.notify();
                                 });
+                                window.refresh();
                             });
-                        });
-                    }));
-                }
-                MorphCompletion::ShrinkToSlimPanel {
-                    restore_origin,
-                    target_height,
-                    apply_slim,
-                } => {
-                    self.locked_shell_size = Some((LayoutSpec::WINDOW_SLIM_WIDTH, target_height));
-                    self.locked_align_right = morph.align_right;
-                    if apply_slim {
-                        self.history.update(cx, |h, cx| {
-                            h.apply_slim_mode(true, window, cx);
-                        });
+                        }));
                     }
-                    let scale = window.scale_factor();
-                    let win_handle = window.window_handle();
-                    let phys_w = (LayoutSpec::WINDOW_SLIM_WIDTH * scale).round() as i32;
-                    let phys_h = (target_height * scale).round() as i32;
-                    let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-                    self.window_geom_task = Some(cx.spawn(async move |this, cx| {
-                        sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
-                        let settled = resize_own_window_clamped(
-                            phys_w,
-                            phys_h,
-                            restore_origin,
-                            edge_margin_phys,
-                        );
-                        if settled.is_none() {
-                            let _ = win_handle.update(cx, |_, window, _| {
-                                resize_visual_window(
-                                    window,
-                                    LayoutSpec::WINDOW_SLIM_WIDTH,
-                                    target_height,
-                                );
+                    MorphCompletion::ShrinkToSlimPanel {
+                        target_origin,
+                        target_height,
+                        apply_slim,
+                    } => {
+                        self.locked_shell_rect = Some((
+                            morph.to_x,
+                            morph.to_y,
+                            LayoutSpec::WINDOW_SLIM_WIDTH,
+                            target_height,
+                        ));
+                        let scale = window.scale_factor();
+                        let win_handle = window.window_handle();
+                        let phys_w = (LayoutSpec::WINDOW_SLIM_WIDTH * scale).round() as i32;
+                        let phys_h = (target_height * scale).round() as i32;
+                        let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+                        self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |ws, cx| {
+                                    if apply_slim {
+                                        ws.history.update(cx, |h, cx| {
+                                            h.apply_slim_mode(true, window, cx);
+                                        });
+                                    }
+                                    ws.locked_shell_rect = None;
+                                });
                             });
-                        }
-                        let _ = win_handle.update(cx, |_, window, _| {
-                            window.refresh();
-                            let weak = this.clone();
-                            window.on_next_frame(move |window, cx| {
-                                let _ = weak.update(cx, |ws, cx| {
-                                    ws.locked_shell_size = None;
+                            sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
+                            let placed = if let Some((tx, ty)) = target_origin {
+                                apply_own_window_visual_bounds(tx, ty, phys_w, phys_h, None)
+                            } else {
+                                resize_own_window_clamped(phys_w, phys_h, None, edge_margin_phys)
+                                    .is_some()
+                            };
+                            if !placed {
+                                let _ = win_handle.update(cx, |_, window, _| {
+                                    resize_visual_window(
+                                        window,
+                                        LayoutSpec::WINDOW_SLIM_WIDTH,
+                                        target_height,
+                                    );
+                                });
+                            }
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |ws, cx| {
                                     ws.schedule_animation_frame(window, cx);
                                     cx.notify();
                                 });
+                                window.refresh();
                             });
-                        });
-                    }));
+                        }));
+                    }
                 }
             }
         }
@@ -571,8 +863,8 @@ impl AppWorkspaceView {
     }
 
     /// Performs a zero-reflow pure-GPU `ShellMorphAnim` drawer toggle between `328px` slim and
-    /// `680px` dual-pane modes (`180ms`), using the zero-reflow
-    /// GPU clipping architecture of `Alt+V` (`restore_full_panel`).
+    /// `680px` dual-pane modes (`180ms`), interpolating exact local `(from_x, from_y)` coordinates
+    /// so partial boundary clamping never produces a 1-frame jump.
     pub fn toggle_compact_animated(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.page != ActivePage::History || self.stage != FloatingStage::FullPanel {
             return;
@@ -580,88 +872,104 @@ impl AppWorkspaceView {
         let target_slim = !self.history.read(cx).is_slim();
         let cfg = self.runtime.snapshot_config();
         let cur_h = self.current_visual_height(window);
-        let scale = window.scale_factor();
+        let scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
         let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
 
         self.shell_morph = None;
-        self.locked_shell_size = None;
+        self.locked_shell_rect = None;
 
         if !target_slim {
-            // Slim (328) -> Dual (680): lock shell at 328px before HWND resize, switch HistoryPanel
-            // once to 680px dual layout, and morph the outer GPU clipping shell from 328 -> 680.
+            // Slim (328) -> Dual (680): pre-calculate clamped physical target origin `(sx, sy)` and
+            // pre-commit `shell_morph` at `from_x = (pre_x - sx) / scale` before `SetWindowPos` so
+            // the synchronous `WM_SIZE` repaint lands at `0.0px` physical error.
             let pre_origin = own_window_visual_origin();
             self.pre_expand_origin = pre_origin;
             self.expanded_settled_origin = None;
             let phys_w = (LayoutSpec::WINDOW_DUAL_WIDTH * scale).round() as i32;
             let phys_h = (cur_h * scale).round() as i32;
             let animate = cfg.smooth_collapse_animation;
-
-            self.locked_shell_size = Some((LayoutSpec::WINDOW_SLIM_WIDTH, cur_h));
-            self.locked_align_right = false;
-            cx.notify();
+            let predicted =
+                predict_clamped_visual_origin(phys_w, phys_h, pre_origin, edge_margin_phys);
+            let (from_x, from_y) = match (pre_origin, predicted) {
+                (Some((px_x, px_y)), Some((sx, sy))) => {
+                    ((px_x - sx) as f32 / scale, (px_y - sy) as f32 / scale)
+                }
+                _ => (0.0, 0.0),
+            };
 
             self.window_geom_task = Some(cx.spawn(async move |this, cx| {
-                sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
-                let settled =
-                    resize_own_window_clamped(phys_w, phys_h, pre_origin, edge_margin_phys);
-                if settled.is_none() {
-                    let _ = win_handle.update(cx, |_, window, _| {
-                        resize_visual_window(window, LayoutSpec::WINDOW_DUAL_WIDTH, cur_h);
-                    });
-                }
-
-                let align_right = match (pre_origin, settled) {
-                    (Some((px_x, _)), Some((sx, _))) => px_x - sx > 12,
-                    _ => false,
-                };
-
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
-                        ws.locked_shell_size = None;
-                        ws.expanded_settled_origin = settled;
+                        ws.locked_shell_rect = None;
+                        ws.expanded_settled_origin = predicted;
                         ws.history.update(cx, |h, cx| {
                             h.apply_slim_mode(false, window, cx);
                         });
                         if animate {
                             ws.shell_morph = Some(ShellMorphAnim {
+                                from_x,
+                                from_y,
                                 from_w: LayoutSpec::WINDOW_SLIM_WIDTH,
                                 from_h: cur_h,
                                 from_r: LayoutSpec::WINDOW_RADIUS,
+                                to_x: 0.0,
+                                to_y: 0.0,
                                 to_w: LayoutSpec::WINDOW_DUAL_WIDTH,
                                 to_h: cur_h,
                                 to_r: LayoutSpec::WINDOW_RADIUS,
                                 inner_w: LayoutSpec::WINDOW_DUAL_WIDTH,
                                 inner_h: cur_h,
-                                align_right,
                                 fade_content: false,
+                                glide_window: None,
                                 completion: MorphCompletion::None,
                                 started_at: Instant::now(),
                                 duration_ms: MotionSpec::DRAWER_EXPAND_MS,
                             });
-                            ws.schedule_animation_frame(window, cx);
                         }
+                    });
+                });
+
+                sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
+                let placed = if let Some((sx, sy)) = predicted {
+                    apply_own_window_visual_bounds(sx, sy, phys_w, phys_h, None)
+                } else {
+                    resize_own_window_clamped(phys_w, phys_h, pre_origin, edge_margin_phys)
+                        .is_some()
+                };
+                if !placed {
+                    let _ = win_handle.update(cx, |_, window, _| {
+                        resize_visual_window(window, LayoutSpec::WINDOW_DUAL_WIDTH, cur_h);
+                    });
+                }
+
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.schedule_animation_frame(window, cx);
                         cx.notify();
                     });
+                    window.refresh();
                 });
             }));
         } else {
-            // Dual (680) -> Slim (328): keep HistoryPanel static at 680px with zero per-frame
-            // updates while the outer GPU shell morphs 680 -> 328 over 180ms, then shrink HWND.
-            let unchanged = match (own_window_visual_origin(), self.expanded_settled_origin) {
-                (Some((cx_pos, cy_pos)), Some((sx, sy))) => {
-                    (cx_pos - sx).abs() <= 4 && (cy_pos - sy).abs() <= 4
-                }
-                _ => false,
-            };
-            let restore_origin = if unchanged {
-                self.pre_expand_origin
+            // Dual (680) -> Slim (328): keep HistoryPanel static at 680px while the outer GPU shell
+            // morphs `(0, 0, 680) -> (to_x, to_y, 328)` over 180ms, then shrink HWND atomically.
+            let phys_dual_w = (LayoutSpec::WINDOW_DUAL_WIDTH * scale).round() as i32;
+            let phys_slim_w = (LayoutSpec::WINDOW_SLIM_WIDTH * scale).round() as i32;
+            let phys_h = (cur_h * scale).round() as i32;
+            let work_area = own_window_monitor_work_area();
+            let (target_origin, to_x, to_y) = if let Some(cur_origin) = own_window_visual_origin() {
+                let (tx, ty, lx, ly) = compute_slim_collapse_target(
+                    cur_origin,
+                    self.expanded_settled_origin,
+                    self.pre_expand_origin,
+                    work_area,
+                    (phys_dual_w, phys_slim_w, phys_h, edge_margin_phys),
+                    scale,
+                );
+                (Some((tx, ty)), lx, ly)
             } else {
-                None
-            };
-            let align_right = match (restore_origin, self.expanded_settled_origin) {
-                (Some((rx, _)), Some((sx, _))) => rx - sx > 12,
-                _ => false,
+                (None, 0.0, 0.0)
             };
             self.pre_expand_origin = None;
             self.expanded_settled_origin = None;
@@ -673,7 +981,7 @@ impl AppWorkspaceView {
                 self.schedule_clamped_resize(
                     LayoutSpec::WINDOW_SLIM_WIDTH,
                     cur_h,
-                    restore_origin,
+                    target_origin,
                     false,
                     window,
                     cx,
@@ -682,18 +990,22 @@ impl AppWorkspaceView {
             }
 
             self.shell_morph = Some(ShellMorphAnim {
+                from_x: 0.0,
+                from_y: 0.0,
                 from_w: LayoutSpec::WINDOW_DUAL_WIDTH,
                 from_h: cur_h,
                 from_r: LayoutSpec::WINDOW_RADIUS,
+                to_x,
+                to_y,
                 to_w: LayoutSpec::WINDOW_SLIM_WIDTH,
                 to_h: cur_h,
                 to_r: LayoutSpec::WINDOW_RADIUS,
                 inner_w: LayoutSpec::WINDOW_DUAL_WIDTH,
                 inner_h: cur_h,
-                align_right,
                 fade_content: false,
+                glide_window: None,
                 completion: MorphCompletion::ShrinkToSlimPanel {
-                    restore_origin,
+                    target_origin,
                     target_height: cur_h,
                     apply_slim: true,
                 },
@@ -770,6 +1082,23 @@ impl AppWorkspaceView {
         created
     }
 
+    fn prepare_settings_for_capsule_expand(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.was_slim_before_settings = self.history.read(cx).is_slim();
+        self.pre_settings_origin = None;
+        self.settings_settled_origin = None;
+        let rendered_palette = self.rendered_palette.clone();
+        let settings_view = self.ensure_settings_view(window, cx);
+        settings_view.update(cx, |s, cx| {
+            s.refresh_active_tab_metrics();
+            s.set_animated_palette(rendered_palette, cx);
+        });
+        self.page = ActivePage::Settings;
+    }
+
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.page == ActivePage::Settings {
             return;
@@ -779,7 +1108,7 @@ impl AppWorkspaceView {
         self.is_focused = true;
         self.stage = FloatingStage::FullPanel;
         self.pending_stage_transition = false;
-        self.locked_shell_size = None;
+        self.locked_shell_rect = None;
         self.shell_morph = None;
 
         let cur_h = self.current_visual_height(window);
@@ -796,51 +1125,65 @@ impl AppWorkspaceView {
             let origin = own_window_visual_origin();
             self.pre_settings_origin = origin;
             self.settings_settled_origin = None;
-            let scale = window.scale_factor();
+            let scale = window.scale_factor().max(0.5);
             let win_handle = window.window_handle();
             let phys_w = (LayoutSpec::WINDOW_DUAL_WIDTH * scale).round() as i32;
             let phys_h = (cur_h * scale).round() as i32;
             let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-
-            self.locked_shell_size = Some((LayoutSpec::WINDOW_SLIM_WIDTH, cur_h));
-            self.locked_align_right = false;
-            self.page = ActivePage::Settings;
-            cx.notify();
+            let predicted = predict_clamped_visual_origin(phys_w, phys_h, origin, phys_margin);
+            let (from_x, from_y) = match (origin, predicted) {
+                (Some((px_x, px_y)), Some((sx, sy))) => {
+                    ((px_x - sx) as f32 / scale, (px_y - sy) as f32 / scale)
+                }
+                _ => (0.0, 0.0),
+            };
 
             self.window_geom_task = Some(cx.spawn(async move |this, cx| {
-                sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
-                let settled = resize_own_window_clamped(phys_w, phys_h, origin, phys_margin);
-                if settled.is_none() {
-                    let _ = win_handle.update(cx, |_, window, _| {
-                        resize_visual_window(window, LayoutSpec::WINDOW_DUAL_WIDTH, cur_h);
-                    });
-                }
-                let align_right = match (origin, settled) {
-                    (Some((px_x, _)), Some((sx, _))) => px_x - sx > 12,
-                    _ => false,
-                };
-                let _ = win_handle.update(cx, |_, window, cx| {
-                    let _ = this.update(cx, |ws, cx| {
-                        ws.locked_shell_size = None;
-                        ws.settings_settled_origin = settled;
+                let _ = win_handle.update(cx, |_, _, cx| {
+                    let _ = this.update(cx, |ws, _| {
+                        ws.locked_shell_rect = None;
+                        ws.page = ActivePage::Settings;
+                        ws.settings_settled_origin = predicted;
                         ws.shell_morph = Some(ShellMorphAnim {
+                            from_x,
+                            from_y,
                             from_w: LayoutSpec::WINDOW_SLIM_WIDTH,
                             from_h: cur_h,
                             from_r: LayoutSpec::WINDOW_RADIUS,
+                            to_x: 0.0,
+                            to_y: 0.0,
                             to_w: LayoutSpec::WINDOW_DUAL_WIDTH,
                             to_h: cur_h,
                             to_r: LayoutSpec::WINDOW_RADIUS,
                             inner_w: LayoutSpec::WINDOW_DUAL_WIDTH,
                             inner_h: cur_h,
-                            align_right,
                             fade_content: true,
+                            glide_window: None,
                             completion: MorphCompletion::None,
                             started_at: Instant::now(),
                             duration_ms: MotionSpec::DRAWER_EXPAND_MS,
                         });
+                    });
+                });
+
+                sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
+                let placed = if let Some((sx, sy)) = predicted {
+                    apply_own_window_visual_bounds(sx, sy, phys_w, phys_h, None)
+                } else {
+                    resize_own_window_clamped(phys_w, phys_h, origin, phys_margin).is_some()
+                };
+                if !placed {
+                    let _ = win_handle.update(cx, |_, window, _| {
+                        resize_visual_window(window, LayoutSpec::WINDOW_DUAL_WIDTH, cur_h);
+                    });
+                }
+
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |ws, cx| {
                         ws.schedule_animation_frame(window, cx);
                         cx.notify();
                     });
+                    window.refresh();
                 });
             }));
         } else {
@@ -875,38 +1218,46 @@ impl AppWorkspaceView {
         });
 
         if self.was_slim_before_settings || slim_restore {
-            let unchanged_pos = match (own_window_visual_origin(), self.settings_settled_origin) {
-                (Some((cx_pos, cy_pos)), Some((sx, sy))) => {
-                    (cx_pos - sx).abs() <= 4 && (cy_pos - sy).abs() <= 4
-                }
-                _ => false,
-            };
-            let restore_origin = if unchanged_pos {
-                self.pre_settings_origin
+            let scale = window.scale_factor().max(0.5);
+            let phys_dual_w = (LayoutSpec::WINDOW_DUAL_WIDTH * scale).round() as i32;
+            let phys_slim_w = (LayoutSpec::WINDOW_SLIM_WIDTH * scale).round() as i32;
+            let phys_h = (cur_h * scale).round() as i32;
+            let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+            let work_area = own_window_monitor_work_area();
+            let (target_origin, to_x, to_y) = if let Some(cur_origin) = own_window_visual_origin() {
+                let (tx, ty, lx, ly) = compute_slim_collapse_target(
+                    cur_origin,
+                    self.settings_settled_origin,
+                    self.pre_settings_origin,
+                    work_area,
+                    (phys_dual_w, phys_slim_w, phys_h, phys_margin),
+                    scale,
+                );
+                (Some((tx, ty)), lx, ly)
             } else {
-                None
-            };
-            let align_right = match (restore_origin, self.settings_settled_origin) {
-                (Some((rx, _)), Some((sx, _))) => rx - sx > 12,
-                _ => false,
+                (None, 0.0, 0.0)
             };
             self.was_slim_before_settings = false;
             self.pre_settings_origin = None;
             self.settings_settled_origin = None;
 
             self.shell_morph = Some(ShellMorphAnim {
+                from_x: 0.0,
+                from_y: 0.0,
                 from_w: LayoutSpec::WINDOW_DUAL_WIDTH,
                 from_h: cur_h,
                 from_r: LayoutSpec::WINDOW_RADIUS,
+                to_x,
+                to_y,
                 to_w: LayoutSpec::WINDOW_SLIM_WIDTH,
                 to_h: cur_h,
                 to_r: LayoutSpec::WINDOW_RADIUS,
                 inner_w: LayoutSpec::WINDOW_SLIM_WIDTH,
                 inner_h: cur_h,
-                align_right,
                 fade_content: false,
+                glide_window: None,
                 completion: MorphCompletion::ShrinkToSlimPanel {
-                    restore_origin,
+                    target_origin,
                     target_height: cur_h,
                     apply_slim: false,
                 },
@@ -926,7 +1277,8 @@ impl AppWorkspaceView {
     }
 
     /// Smoothly morphs the active floating panel (`328x420` slim or `680x420` dual) directly
-    /// into the `38x58` vertical oval mini-capsule (`220ms` zero-reflow GPU morph + landing bounce).
+    /// into the `38x58` vertical oval mini-capsule (`220ms` zero-reflow GPU morph + landing bounce),
+    /// converging to the exact physical capsule coordinates without any end-of-animation jump.
     pub fn enter_mini_capsule_idle(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.stage == FloatingStage::MiniCapsuleIdle {
             return;
@@ -937,38 +1289,74 @@ impl AppWorkspaceView {
         self.is_focused = false;
         self.hover_entered_at = None;
         self.hover_left_at = None;
-        self.suppress_hover_until_leave = true;
+        self.suppress_hover_until_leave = self.is_pointer_over;
         self.capsule_hover_pop_start = None;
         self.pending_stage_transition = false;
-        self.locked_shell_size = None;
+        self.locked_shell_rect = None;
         self.page_transition = None;
 
         let now = Instant::now();
+        let scale = window.scale_factor().max(0.5);
         let cur_h = self.current_visual_height(window);
         let cur_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
             LayoutSpec::WINDOW_DUAL_WIDTH
         } else {
             LayoutSpec::WINDOW_SLIM_WIDTH
         };
-        let (from_w, from_h, from_r) = if let Some(m) = self.shell_morph {
-            let (cw, ch, cr, _, _) = m.sample(now);
-            (cw, ch, cr)
+        let (from_x, from_y, from_w, from_h, from_r) = if let Some(m) = self.shell_morph {
+            let (cx_loc, cy_loc, cw, ch, cr, _, _) = m.sample(now);
+            (cx_loc, cy_loc, cw, ch, cr)
         } else {
-            (cur_w, cur_h, LayoutSpec::WINDOW_RADIUS)
+            (0.0, 0.0, cur_w, cur_h, LayoutSpec::WINDOW_RADIUS)
+        };
+
+        let phys_cap_w = (CAPSULE_IDLE_WIDTH * scale).round() as i32;
+        let phys_cap_h = (CAPSULE_IDLE_HEIGHT * scale).round() as i32;
+        let phys_cap_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
+        let phys_overhang = (CAPSULE_OVERHANG_ALLOWANCE_LOGICAL * scale).round() as i32;
+
+        let (target_vis_origin, to_x, to_y, glide_window) = if let (Some(panel_rect), Some(work)) =
+            (own_window_visual_rect(), own_window_monitor_work_area())
+        {
+            let plan = compute_capsule_collapse_plan(
+                panel_rect,
+                work,
+                self.capsule_placement,
+                (phys_cap_w, phys_cap_h, phys_cap_margin, phys_overhang),
+                scale,
+            );
+            self.capsule_placement = plan.updated_placement;
+            (
+                Some((plan.cap_x, plan.cap_y)),
+                plan.to_local_x,
+                plan.to_local_y,
+                plan.glide_window,
+            )
+        } else {
+            (
+                None,
+                cur_w - CAPSULE_IDLE_WIDTH,
+                (cur_h - CAPSULE_IDLE_HEIGHT) * 0.5,
+                None,
+            )
         };
 
         self.shell_morph = Some(ShellMorphAnim {
+            from_x,
+            from_y,
             from_w,
             from_h,
             from_r,
+            to_x,
+            to_y,
             to_w: CAPSULE_IDLE_WIDTH,
             to_h: CAPSULE_IDLE_HEIGHT,
             to_r: CAPSULE_IDLE_RADIUS,
             inner_w: cur_w,
             inner_h: cur_h,
-            align_right: self.capsule_anchor_is_right(),
             fade_content: true,
-            completion: MorphCompletion::ShrinkToCapsuleIdle,
+            glide_window,
+            completion: MorphCompletion::ShrinkToCapsuleIdle { target_vis_origin },
             started_at: now,
             duration_ms: MotionSpec::CAPSULE_COLLAPSE_MS,
         });
@@ -995,9 +1383,8 @@ impl AppWorkspaceView {
     }
 
     /// Expands cleanly from the `38x58` mini-capsule directly into the full slim (`328x420`)
-    /// or dual-pane (`680x420`) floating panel using the unified zero-reflow `Alt+V` GPU morph.
-    /// When `from_hover` is `true`, keeps the panel hover-managed (auto-collapses after leaving
-    /// unless focused, edited, or pinned).
+    /// or dual-pane (`680x420`) floating panel using exact local `(from_x, from_y) -> (0, 0)`
+    /// coordinates pre-committed prior to `SetWindowPos`, eliminating any first-frame flash.
     pub fn restore_full_panel(
         &mut self,
         allow_expand: bool,
@@ -1015,15 +1402,14 @@ impl AppWorkspaceView {
         self.capsule_hover_pop_start = None;
         self.capsule_settle_bounce_start = None;
 
-        // If currently morphing back down to the mini-capsule, reverse seamlessly only when
-        // expansion is actually allowed (e.g. explicit hotkey / hover, never stale OS focus).
+        // If currently morphing back down to the mini-capsule, reverse seamlessly in place.
         if allow_expand
             && self.stage == FloatingStage::FullPanel
             && let Some(m) = self.shell_morph
             && m.is_closing_to_idle()
         {
             self.suppress_hover_until_leave = false;
-            let (cw, ch, cr, _, _) = m.sample(now);
+            let (cx_loc, cy_loc, cw, ch, cr, _, _) = m.sample(now);
             let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim()
             {
                 LayoutSpec::WINDOW_DUAL_WIDTH
@@ -1035,16 +1421,20 @@ impl AppWorkspaceView {
                 self.hover_expanded_panel = true;
             }
             self.shell_morph = Some(ShellMorphAnim {
+                from_x: cx_loc,
+                from_y: cy_loc,
                 from_w: cw,
                 from_h: ch,
                 from_r: cr,
+                to_x: 0.0,
+                to_y: 0.0,
                 to_w: target_w,
                 to_h: target_h,
                 to_r: LayoutSpec::WINDOW_RADIUS,
                 inner_w: target_w,
                 inner_h: target_h,
-                align_right: self.capsule_anchor_is_right(),
                 fade_content: true,
+                glide_window: None,
                 completion: MorphCompletion::None,
                 started_at: now,
                 duration_ms: MotionSpec::FULL_EXPAND_MS,
@@ -1061,42 +1451,85 @@ impl AppWorkspaceView {
         }
 
         self.shell_morph = None;
-
-        if self.page != ActivePage::History {
-            self.pending_stage_transition = false;
-            self.locked_shell_size = None;
-            self.stage = FloatingStage::FullPanel;
-            cx.notify();
-            return;
-        }
+        self.pending_stage_transition = true;
+        self.hover_expanded_panel = from_hover;
 
         let (start_w, start_h, start_r) =
             (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_RADIUS);
 
-        self.pending_stage_transition = true;
-        self.hover_expanded_panel = from_hover;
-        self.locked_shell_size = Some((start_w, start_h));
-        self.locked_align_right = self.capsule_anchor_is_right();
-        cx.notify();
-
-        let prefer_slim = self.history.read(cx).is_slim();
-        let target_w = if prefer_slim {
-            LayoutSpec::WINDOW_SLIM_WIDTH
-        } else {
+        let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
             LayoutSpec::WINDOW_DUAL_WIDTH
+        } else {
+            LayoutSpec::WINDOW_SLIM_WIDTH
         };
         let target_h = LayoutSpec::WINDOW_HEIGHT;
-        let scale = window.scale_factor();
+        let scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
         let phys_w = (target_w * scale).round() as i32;
         let phys_h = (target_h * scale).round() as i32;
         let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-        let anchor = self.capsule_anchor;
+
+        let (target_panel_origin, from_x, from_y) = if let (Some(cap_rect), Some(work)) =
+            (own_window_visual_rect(), own_window_monitor_work_area())
+        {
+            let (px_x, px_y, new_free_offset) = compute_panel_bounds_from_capsule(
+                cap_rect,
+                work,
+                self.capsule_placement,
+                self.free_capsule_panel_offset,
+                phys_w,
+                phys_h,
+                phys_margin,
+            );
+            if new_free_offset.is_some() {
+                self.free_capsule_panel_offset = new_free_offset;
+            }
+            let lx = (cap_rect.0 - px_x) as f32 / scale;
+            let ly = (cap_rect.1 - px_y) as f32 / scale;
+            (Some((px_x, px_y)), lx, ly)
+        } else {
+            (None, 0.0, 0.0)
+        };
 
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+            // Step 1: Pre-commit FullPanel stage and exact `(from_x, from_y)` morph into memory
+            // before calling `SetWindowPos`, so the synchronous Win32 `WM_SIZE` repaint renders
+            // the capsule silhouette at the exact physical screen coordinates with 0.0px shift.
+            let _ = win_handle.update(cx, |_, _, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.pending_stage_transition = false;
+                    ws.locked_shell_rect = None;
+                    ws.stage = FloatingStage::FullPanel;
+                    if ws.page == ActivePage::History && ws.history_snapshot_dirty {
+                        ws.history_snapshot_dirty = false;
+                        ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                    }
+                    ws.shell_morph = Some(ShellMorphAnim {
+                        from_x,
+                        from_y,
+                        from_w: start_w,
+                        from_h: start_h,
+                        from_r: start_r,
+                        to_x: 0.0,
+                        to_y: 0.0,
+                        to_w: target_w,
+                        to_h: target_h,
+                        to_r: LayoutSpec::WINDOW_RADIUS,
+                        inner_w: target_w,
+                        inner_h: target_h,
+                        fade_content: true,
+                        glide_window: None,
+                        completion: MorphCompletion::None,
+                        started_at: Instant::now(),
+                        duration_ms: MotionSpec::FULL_EXPAND_MS,
+                    });
+                });
+            });
+
+            // Step 2: Atomically relocate and resize the native HWND in one `SetWindowPos` call.
             sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
-            let placed = if anchor.is_some() {
-                place_own_window_at_capsule_anchor(phys_w, phys_h, phys_margin, anchor).is_some()
+            let placed = if let Some((px_x, px_y)) = target_panel_origin {
+                apply_own_window_visual_bounds(px_x, px_y, phys_w, phys_h, None)
             } else {
                 resize_own_window_clamped(phys_w, phys_h, None, phys_margin).is_some()
             };
@@ -1106,39 +1539,25 @@ impl AppWorkspaceView {
                 });
             }
 
+            // Step 3: Activate focus (when non-hover) and kick off VSync animation frames.
             let _ = win_handle.update(cx, |_, window, cx| {
+                if !from_hover {
+                    window.activate_window();
+                }
                 let _ = this.update(cx, |ws, cx| {
-                    ws.pending_stage_transition = false;
-                    ws.locked_shell_size = None;
-                    ws.stage = FloatingStage::FullPanel;
-                    let need_refresh = ws.history_snapshot_dirty;
-                    ws.history_snapshot_dirty = false;
-                    ws.history.update(cx, |h, cx| {
-                        if need_refresh {
-                            h.refresh_items(cx);
+                    if !from_hover {
+                        if ws.page == ActivePage::Settings {
+                            if let Some(settings) = &ws.settings {
+                                settings.update(cx, |s, cx| s.focus_self(window, cx));
+                            }
+                        } else {
+                            ws.history.update(cx, |h, cx| h.focus_search(window, cx));
                         }
-                        if !from_hover {
-                            h.focus_search(window, cx);
-                        }
-                    });
-                    ws.shell_morph = Some(ShellMorphAnim {
-                        from_w: start_w,
-                        from_h: start_h,
-                        from_r: start_r,
-                        to_w: target_w,
-                        to_h: target_h,
-                        to_r: LayoutSpec::WINDOW_RADIUS,
-                        inner_w: target_w,
-                        inner_h: target_h,
-                        align_right: ws.capsule_anchor_is_right(),
-                        fade_content: true,
-                        completion: MorphCompletion::None,
-                        started_at: Instant::now(),
-                        duration_ms: MotionSpec::FULL_EXPAND_MS,
-                    });
+                    }
                     ws.schedule_animation_frame(window, cx);
                     cx.notify();
                 });
+                window.refresh();
             });
         }));
     }
@@ -1146,6 +1565,7 @@ impl AppWorkspaceView {
     pub fn tick_capsule_hover(
         &mut self,
         now: Instant,
+        effective_over: Option<bool>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
@@ -1153,7 +1573,7 @@ impl AppWorkspaceView {
             return false;
         }
         let mut left_window = false;
-        if let Some(over) = is_cursor_over_own_window()
+        if let Some(over) = effective_over
             && self.is_pointer_over != over
         {
             self.is_pointer_over = over;
@@ -1168,6 +1588,7 @@ impl AppWorkspaceView {
                         self.capsule_settle_bounce_start = None;
                         self.schedule_animation_frame(window, cx);
                     } else if self.stage == FloatingStage::FullPanel
+                        && self.capsule_expand_trigger == CapsuleExpandTrigger::Hover
                         && self.shell_morph.is_some_and(|m| m.is_closing_to_idle())
                     {
                         self.restore_full_panel(true, true, window, cx);
@@ -1191,7 +1612,8 @@ impl AppWorkspaceView {
 
         match self.stage {
             FloatingStage::MiniCapsuleIdle => {
-                if self.is_pointer_over
+                if self.capsule_expand_trigger == CapsuleExpandTrigger::Hover
+                    && self.is_pointer_over
                     && !self.suppress_hover_until_leave
                     && let Some(entered) = self.hover_entered_at
                     && now.duration_since(entered)
@@ -1228,6 +1650,7 @@ impl AppWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if config_changed {
+            self.capsule_expand_trigger = self.runtime.snapshot_config().capsule_expand_trigger;
             self.sync_theme_transition(window, cx);
             self.history.update(cx, |view, cx| {
                 view.refresh_locale_placeholders(window, cx);
@@ -1270,10 +1693,12 @@ impl AppWorkspaceView {
 impl Render for AppWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let now = Instant::now();
-        let cfg = self.runtime.snapshot_config();
-        let resolved = resolve_theme_id(&cfg, window.appearance());
-        if resolved != self.active_theme_id && self.theme_transition.is_none() {
-            self.sync_theme_transition(window, cx);
+        if !self.has_active_animations() {
+            let cfg = self.runtime.snapshot_config();
+            let resolved = resolve_theme_id(&cfg, window.appearance());
+            if resolved != self.active_theme_id && self.theme_transition.is_none() {
+                self.sync_theme_transition(window, cx);
+            }
         }
 
         self.schedule_animation_frame(window, cx);
@@ -1282,7 +1707,7 @@ impl Render for AppWorkspaceView {
         let is_capsule_mode = self.stage == FloatingStage::MiniCapsuleIdle;
 
         let morph_sample = self.shell_morph.map(|m| (m, m.sample(now)));
-        let locked_size = self.locked_shell_size;
+        let locked_rect = self.locked_shell_rect;
 
         let capsule_scale = if self.stage == FloatingStage::MiniCapsuleIdle {
             if let Some(pop_start) = self.capsule_hover_pop_start {
@@ -1313,11 +1738,11 @@ impl Render for AppWorkspaceView {
         };
 
         let morph_content_opacity = match morph_sample {
-            Some((m, (_, _, _, p, _))) if m.fade_content => {
+            Some((m, (_, _, _, _, _, p, _))) if m.fade_content => {
                 if m.is_closing_to_idle() {
                     (1.0 - p * 1.35).clamp(0.0, 1.0)
                 } else {
-                    ((p - 0.08) / 0.92).clamp(0.0, 1.0)
+                    (0.22 + p * 0.78).clamp(0.0, 1.0)
                 }
             }
             _ => 1.0,
@@ -1388,7 +1813,7 @@ impl Render for AppWorkspaceView {
             }
         };
 
-        let shell_radius = if let Some((_, (_, _, r, _, _))) = morph_sample {
+        let shell_radius = if let Some((_, (_, _, _, _, r, _, _))) = morph_sample {
             r
         } else {
             match self.stage {
@@ -1414,7 +1839,6 @@ impl Render for AppWorkspaceView {
 
         let mut shell_el = div()
             .id("clipboardx-window-shell")
-            .relative()
             .font_family(crate::theme::ui_font_family())
             .rounded(px(shell_radius))
             .bg(if let Some(glass) = capsule_glass {
@@ -1446,57 +1870,98 @@ impl Render for AppWorkspaceView {
                     .child(body),
             )
             .when(
-                !is_capsule_mode && locked_size.is_none() && morph_sample.is_none(),
+                !is_capsule_mode && locked_rect.is_none() && morph_sample.is_none(),
                 |el| el.children(window_resize_handles()),
             );
 
-        #[cfg(not(target_os = "windows"))]
-        {
-            shell_el = shell_el.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if this.is_pointer_over != *hovered {
-                    this.is_pointer_over = *hovered;
-                    if *hovered {
-                        this.hover_entered_at = Some(Instant::now());
+        // Direct native WM_MOUSEMOVE / toolkit hover listener: wakes capsule expansion with 0ms
+        // latency instead of waiting for the 60ms background poll (and remains 100% immune to
+        // Windows UIPI `GetCursorPos` restrictions when an elevated app holds foreground focus).
+        shell_el = shell_el.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+            let now = Instant::now();
+            if *hovered {
+                if this.stage == FloatingStage::MiniCapsuleIdle {
+                    this.is_pointer_over = true;
+                    if !this.suppress_hover_until_leave
+                        && !this.pending_stage_transition
+                        && !is_blind_dragging()
+                    {
+                        this.hover_entered_at = Some(now);
                         this.hover_left_at = None;
-                    } else {
-                        this.hover_left_at = Some(Instant::now());
-                        this.hover_entered_at = None;
+                        this.capsule_hover_pop_start = Some(now);
+                        this.capsule_settle_bounce_start = None;
+                        this.schedule_animation_frame(window, cx);
+                        if this.capsule_expand_trigger == CapsuleExpandTrigger::Hover {
+                            let win_handle = window.window_handle();
+                            cx.spawn(async move |weak, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(MotionSpec::CAPSULE_HOVER_OPEN_MS))
+                                    .await;
+                                let _ = win_handle.update(cx, |_, window, cx| {
+                                    let _ = weak.update(cx, |ws, cx| {
+                                        if ws.stage == FloatingStage::MiniCapsuleIdle
+                                            && ws.is_pointer_over
+                                            && !ws.suppress_hover_until_leave
+                                            && !ws.pending_stage_transition
+                                            && !is_blind_dragging()
+                                            && ws.capsule_expand_trigger
+                                                == CapsuleExpandTrigger::Hover
+                                        {
+                                            ws.restore_full_panel(true, true, window, cx);
+                                        }
+                                    });
+                                });
+                            })
+                            .detach();
+                        }
+                        cx.notify();
                     }
+                } else if !this.is_pointer_over {
+                    this.is_pointer_over = true;
+                    this.hover_entered_at = Some(now);
+                    this.hover_left_at = None;
                     cx.notify();
                 }
-            }));
-        }
+            } else if this.stage == FloatingStage::MiniCapsuleIdle {
+                this.is_pointer_over = false;
+                this.suppress_hover_until_leave = false;
+                this.hover_left_at = Some(now);
+                this.hover_entered_at = None;
+                this.capsule_hover_pop_start = None;
+                cx.notify();
+            } else {
+                #[cfg(not(target_os = "windows"))]
+                if this.is_pointer_over {
+                    this.is_pointer_over = false;
+                    this.suppress_hover_until_leave = false;
+                    this.hover_left_at = Some(now);
+                    this.hover_entered_at = None;
+                    cx.notify();
+                }
+            }
+        }));
 
-        let idle_bounce_size = if self.stage == FloatingStage::MiniCapsuleIdle
-            && locked_size.is_none()
-            && self.capsule_settle_bounce_start.is_some()
-        {
-            let body_scale = lerp_f32(1.0, capsule_scale, 0.45);
-            Some((
-                (CAPSULE_IDLE_WIDTH * body_scale).round(),
-                (CAPSULE_IDLE_HEIGHT * body_scale).round(),
-            ))
+        if let Some((lx, ly, lw, lh)) = locked_rect {
+            shell_el = shell_el
+                .absolute()
+                .left(px(WINDOW_SHADOW_MARGIN + lx))
+                .top(px(WINDOW_SHADOW_MARGIN + ly))
+                .w(px(lw))
+                .h(px(lh));
+        } else if let Some((_, (mx, my, mw, mh, _, _, _))) = morph_sample {
+            shell_el = shell_el
+                .absolute()
+                .left(px(WINDOW_SHADOW_MARGIN + mx))
+                .top(px(WINDOW_SHADOW_MARGIN + my))
+                .w(px(mw))
+                .h(px(mh));
         } else {
-            None
-        };
-
-        if let Some((lw, lh)) = locked_size {
-            shell_el = shell_el.w(px(lw)).h(px(lh)).flex_shrink_0();
-        } else if let Some((_, (mw, mh, _, _, _))) = morph_sample {
-            shell_el = shell_el.w(px(mw)).h(px(mh)).flex_shrink_0();
-        } else if let Some((bw, bh)) = idle_bounce_size {
-            shell_el = shell_el.w(px(bw)).h(px(bh)).flex_shrink_0();
-        } else {
-            shell_el = shell_el.size_full();
+            shell_el = shell_el.relative().size_full();
         }
-
-        let locked_right = self.locked_align_right;
-        let morph_right = morph_sample
-            .map(|(m, _)| m.align_right)
-            .unwrap_or_else(|| self.capsule_anchor_is_right());
 
         div()
             .id("clipboardx-shadow-host")
+            .relative()
             .size_full()
             .p(px(WINDOW_SHADOW_MARGIN))
             .bg(gpui_kit::transparent_black())
@@ -1508,22 +1973,6 @@ impl Render for AppWorkspaceView {
                 cx.listener(|this, _, window, _| {
                     this.finish_blind_drag(window);
                 }),
-            )
-            .when(locked_size.is_some(), |el| {
-                el.flex()
-                    .items_center()
-                    .when(locked_right, |d| d.justify_end())
-                    .when(!locked_right, |d| d.justify_start())
-            })
-            .when(locked_size.is_none() && morph_sample.is_some(), |el| {
-                el.flex()
-                    .items_center()
-                    .when(morph_right, |d| d.justify_end())
-                    .when(!morph_right, |d| d.justify_start())
-            })
-            .when(
-                locked_size.is_none() && morph_sample.is_none() && idle_bounce_size.is_some(),
-                |el| el.flex().items_center().justify_center(),
             )
             .child(shell_el)
     }
@@ -1619,20 +2068,27 @@ fn resize_handle(
 
 /// Coordinates the single resident borderless floating window, custom shadow passthrough,
 /// docked oval capsule hover/expand lifecycle, non-activating
-/// reusable image hover preview popup, custom GPUI tray context menu, dual-mode hotkeys, and live UI sync.
+/// reusable smart hover preview popup, custom GPUI tray context menu, dual-mode hotkeys, and live UI sync.
 pub struct ShellController {
     runtime: Rc<AppRuntime>,
     active_window: Option<(AnyWindowHandle, Entity<AppWorkspaceView>)>,
     tray_menu_window: Option<(AnyWindowHandle, Instant)>,
-    hover_preview_window: Option<(AnyWindowHandle, Entity<ImageHoverPreviewView>)>,
+    hover_preview_window: Option<(AnyWindowHandle, Entity<HoverPreviewPopupView>)>,
     hover_preview_visible: bool,
-    hover_preview_active_id: Option<ClipItemId>,
+    hover_preview_active_target: Option<HoverPreviewTarget>,
+    hover_preview_last_req: Option<HoverPreviewRequest>,
+    hover_preview_last_shown_at: Option<Instant>,
+    hover_preview_pending: Option<(HoverPreviewRequest, Instant)>,
+    hover_preview_leave_at: Option<Instant>,
+    hover_preview_keyboard_pinned: bool,
     action_rx: mpsc::Receiver<ShellAction>,
     action_tx: mpsc::Sender<ShellAction>,
     tray_menu_rx: mpsc::Receiver<TrayAction>,
     tray_menu_tx: mpsc::Sender<TrayAction>,
     wake_drain: Rc<dyn Fn()>,
     last_window_focused: bool,
+    awaiting_initial_focus: bool,
+    panel_opened_at: Option<Instant>,
     blur_started_at: Option<Instant>,
     suppress_focus_expand_until: Option<Instant>,
     suppress_blur_until: Option<Instant>,
@@ -1642,8 +2098,9 @@ pub struct ShellController {
 }
 
 impl ShellController {
-    /// Launches the background OS event pump and displays the initial popup window.
-    pub fn start(runtime: Rc<AppRuntime>, cx: &mut App) {
+    /// Launches the background OS event pump and displays the initial popup window
+    /// (or parks silently in capsule/tray standby when `--minimized` is passed at OS login).
+    pub fn start(runtime: Rc<AppRuntime>, start_minimized: bool, cx: &mut App) {
         let (action_tx, action_rx) = mpsc::channel();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let controller = Rc::new(RefCell::new(Self {
@@ -1652,13 +2109,20 @@ impl ShellController {
             tray_menu_window: None,
             hover_preview_window: None,
             hover_preview_visible: false,
-            hover_preview_active_id: None,
+            hover_preview_active_target: None,
+            hover_preview_last_req: None,
+            hover_preview_last_shown_at: None,
+            hover_preview_pending: None,
+            hover_preview_leave_at: None,
+            hover_preview_keyboard_pinned: false,
             action_rx,
             action_tx,
             tray_menu_rx,
             tray_menu_tx,
             wake_drain: Rc::new(|| {}),
-            last_window_focused: true,
+            last_window_focused: false,
+            awaiting_initial_focus: false,
+            panel_opened_at: None,
             blur_started_at: None,
             suppress_focus_expand_until: None,
             suppress_blur_until: Some(Instant::now() + Duration::from_millis(400)),
@@ -1689,7 +2153,20 @@ impl ShellController {
         });
         controller.borrow_mut().wake_drain = wake_drain;
 
-        controller.borrow_mut().show_panel(cx);
+        if start_minimized {
+            let blur_mode = controller.borrow().runtime.snapshot_config().blur_behavior;
+            if blur_mode == WindowBlurBehavior::DockRightCapsule {
+                controller.borrow_mut().show_panel(cx);
+                controller.borrow_mut().last_window_focused = false;
+                controller.borrow_mut().awaiting_initial_focus = false;
+                controller.borrow_mut().panel_opened_at = None;
+                controller.borrow_mut().suppress_focus_expand_until =
+                    Some(Instant::now() + Duration::from_millis(800));
+                controller.borrow_mut().enter_standby_for_config(cx);
+            }
+        } else {
+            controller.borrow_mut().show_panel(cx);
+        }
 
         let pump_ctrl = Rc::clone(&controller);
         cx.spawn(async move |cx| {
@@ -1706,7 +2183,11 @@ impl ShellController {
     }
 
     fn is_quiet_standby(&self, cx: &App) -> bool {
-        if self.tray_menu_window.is_some() || self.hover_preview_visible || is_blind_dragging() {
+        if self.tray_menu_window.is_some()
+            || self.hover_preview_visible
+            || self.hover_preview_pending.is_some()
+            || is_blind_dragging()
+        {
             return false;
         }
         let needs_hotkey_poll = self
@@ -1726,9 +2207,14 @@ impl ShellController {
 
     fn recommended_poll_interval(&self, cx: &App) -> Duration {
         if self.is_quiet_standby(cx) {
-            Duration::from_millis(50)
-        } else {
+            Duration::from_millis(60)
+        } else if self.hover_preview_pending.is_some()
+            || self.hover_preview_leave_at.is_some()
+            || is_blind_dragging()
+        {
             Duration::from_millis(16)
+        } else {
+            Duration::from_millis(32)
         }
     }
 
@@ -1738,12 +2224,35 @@ impl ShellController {
                 window.remove_window();
             });
         }
+        reset_transient_popup_hwnd();
+    }
+
+    fn is_pointer_over_hover_preview(&self, cx: &App) -> bool {
+        if !self.hover_preview_visible {
+            return false;
+        }
+        if let Some(over) = is_cursor_over_hover_preview() {
+            return over;
+        }
+        self.hover_preview_window
+            .as_ref()
+            .is_some_and(|(_, view)| view.read(cx).is_pointer_inside())
     }
 
     /// Hides the hover preview popup without destroying its OS window or GPU swapchain
-    /// on Windows so hovering the next image item displays instantaneously (< 1ms).
+    /// on Windows so hovering the next item displays instantaneously (< 1ms).
     fn close_hover_preview(&mut self, cx: &mut App) {
-        self.hover_preview_active_id = None;
+        self.hover_preview_active_target = None;
+        self.hover_preview_last_req = None;
+        self.hover_preview_pending = None;
+        self.hover_preview_leave_at = None;
+        self.hover_preview_keyboard_pinned = false;
+        if let Some((handle, view)) = &self.hover_preview_window {
+            let view = view.clone();
+            let _ = handle.update(cx, |_, _, cx| {
+                view.update(cx, |v, _| v.clear_pointer_inside());
+            });
+        }
         if !self.hover_preview_visible {
             return;
         }
@@ -1764,9 +2273,13 @@ impl ShellController {
         }
     }
 
-    /// Permanently tears down the cached hover preview popup window on application quit.
+    /// Permanently tears down the cached hover preview popup window on application quit or standby.
     fn destroy_hover_preview(&mut self, cx: &mut App) {
-        self.hover_preview_active_id = None;
+        self.hover_preview_active_target = None;
+        self.hover_preview_last_req = None;
+        self.hover_preview_pending = None;
+        self.hover_preview_leave_at = None;
+        self.hover_preview_keyboard_pinned = false;
         self.hover_preview_visible = false;
         if let Some((handle, _)) = self.hover_preview_window.take() {
             let _ = handle.update(cx, |_, window, _| {
@@ -1776,79 +2289,195 @@ impl ShellController {
         reset_hover_preview_popup_hwnd();
     }
 
-    fn request_hover_preview(&mut self, item_id: Option<ClipItemId>, cx: &mut App) {
-        match item_id {
-            Some(id) => {
-                if self.hover_preview_visible && self.hover_preview_active_id == Some(id) {
+    fn request_hover_preview(&mut self, req_opt: Option<HoverPreviewRequest>, cx: &mut App) {
+        match req_opt {
+            Some(req) => {
+                self.hover_preview_leave_at = None;
+                self.hover_preview_keyboard_pinned = req.immediate;
+                if self.hover_preview_visible
+                    && self.hover_preview_active_target == Some(req.target)
+                    && self.hover_preview_last_req.is_some_and(|prev| {
+                        (prev.row_visual_center_y - req.row_visual_center_y).abs() < 1.0
+                    })
+                {
                     return;
                 }
-                self.show_hover_preview_now(id, cx);
+                if req.immediate {
+                    self.hover_preview_pending = None;
+                    self.show_hover_preview_now(req, cx);
+                } else if self.hover_preview_visible {
+                    let now = Instant::now();
+                    let cooled_down = self.hover_preview_last_shown_at.is_none_or(|last| {
+                        now.saturating_duration_since(last)
+                            >= Duration::from_millis(HOVER_SCRUB_COALESCE_MS)
+                    });
+                    if cooled_down {
+                        self.hover_preview_pending = None;
+                        self.show_hover_preview_now(req, cx);
+                    } else {
+                        self.hover_preview_pending = Some((req, now));
+                    }
+                } else {
+                    self.hover_preview_pending = Some((req, Instant::now()));
+                }
             }
             None => {
+                self.hover_preview_pending = None;
+                if self.hover_preview_visible && !self.is_pointer_over_hover_preview(cx) {
+                    self.hover_preview_keyboard_pinned = false;
+                    self.hover_preview_leave_at = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn poll_hover_preview_lifecycle(&mut self, now: Instant, cx: &mut App) {
+        if is_blind_dragging() {
+            self.close_hover_preview(cx);
+            return;
+        }
+        let pending_delay_ms = if self.hover_preview_visible {
+            HOVER_SCRUB_COALESCE_MS
+        } else {
+            HOVER_OPEN_DEBOUNCE_MS
+        };
+        if let Some((req, queued_at)) = self.hover_preview_pending
+            && now.saturating_duration_since(queued_at) >= Duration::from_millis(pending_delay_ms)
+        {
+            self.hover_preview_pending = None;
+            self.show_hover_preview_now(req, cx);
+            return;
+        }
+        if !self.hover_preview_visible {
+            return;
+        }
+        let over_preview = self.is_pointer_over_hover_preview(cx);
+        if over_preview {
+            self.hover_preview_leave_at = None;
+            self.hover_preview_keyboard_pinned = false;
+            return;
+        }
+        let action = next_hover_bridge_action(
+            self.hover_preview_leave_at,
+            self.hover_preview_keyboard_pinned,
+            over_preview,
+            is_cursor_over_own_window().unwrap_or(true),
+            now,
+        );
+        match action {
+            HoverBridgeAction::KeepOpen => {}
+            HoverBridgeAction::ArmGraceTimer(at) => {
+                self.hover_preview_leave_at = Some(at);
+            }
+            HoverBridgeAction::CloseNow => {
                 self.close_hover_preview(cx);
             }
         }
     }
 
-    fn show_hover_preview_now(&mut self, id: ClipItemId, cx: &mut App) {
+    fn show_hover_preview_now(&mut self, req: HoverPreviewRequest, cx: &mut App) {
         if self.tray_menu_window.is_some() {
             return;
         }
-        let is_morphing = self
-            .active_window
-            .as_ref()
-            .is_some_and(|(_, view)| view.read(cx).is_morphing_or_locked());
-        if is_morphing {
-            self.close_hover_preview(cx);
-            return;
-        }
-        let Some(cached) = self.runtime.get_or_load_image_thumb(id) else {
+        let Some((main_handle, ws_entity)) = self.active_window.as_ref().cloned() else {
             self.close_hover_preview(cx);
             return;
         };
-        let geom = compute_hover_card_geometry(cached.orig_w, cached.orig_h);
-        let row_center_y = cursor_screen_y().unwrap_or(300);
 
-        let scale = self
-            .active_window
-            .as_ref()
-            .and_then(|(h, _)| {
-                let mut s = 1.0_f32;
-                h.update(cx, |_, win, _| s = win.scale_factor()).ok()?;
-                Some(s)
+        let mut scale = 1.0_f32;
+        let mut main_bounds_opt: Option<Bounds<gpui_kit::Pixels>> = None;
+        let mut content_opt = None;
+        let mut blocked = false;
+        let ok = main_handle
+            .update(cx, |_, win, cx| {
+                scale = win.scale_factor();
+                main_bounds_opt = Some(win.bounds());
+                ws_entity.update(cx, |ws, cx| {
+                    if ws.is_morphing_or_locked()
+                        || ws.is_on_settings()
+                        || ws.stage != FloatingStage::FullPanel
+                        || !ws.history.read(cx).is_slim()
+                    {
+                        blocked = true;
+                        return;
+                    }
+                    content_opt = ws
+                        .history
+                        .update(cx, |h, _| h.resolve_hover_preview_content(req.target));
+                });
             })
-            .unwrap_or(1.0);
+            .is_ok();
+        if !ok || blocked {
+            self.close_hover_preview(cx);
+            return;
+        }
+        let Some(content) = content_opt else {
+            self.close_hover_preview(cx);
+            return;
+        };
 
-        let phys_canvas_w = (HOVER_IMG_MAX_WIDTH * scale).round() as i32;
-        let phys_canvas_h = (HOVER_IMG_MAX_HEIGHT * scale).round() as i32;
-        let phys_card_w = (geom.card_w * scale).round() as i32;
-        let phys_margin = (WINDOW_SHADOW_MARGIN * scale).round() as i32;
-        let phys_gap = (HOVER_CARD_GAP * scale).round() as i32;
+        let geom = compute_spec_geometry(&content);
+        let row_center_y = if let Some((_, main_t, _, main_b)) = own_window_visual_rect() {
+            let computed = main_t + (req.row_visual_center_y * scale).round() as i32;
+            computed.clamp(main_t + 20, (main_b - 20).max(main_t + 20))
+        } else {
+            cursor_screen_y().unwrap_or(300)
+        };
+
+        let placement = HoverPopupPlacement {
+            phys_canvas_w: (HOVER_POPUP_CANVAS_WIDTH * scale).round() as i32,
+            phys_canvas_h: (HOVER_POPUP_CANVAS_HEIGHT * scale).round() as i32,
+            phys_card_w: (geom.card_w * scale).round() as i32,
+            phys_card_h: (geom.card_h * scale).round() as i32,
+            phys_card_radius: (HOVER_CARD_RADIUS * scale).round() as i32,
+            phys_shadow_margin: (WINDOW_SHADOW_MARGIN * scale).round() as i32,
+            phys_row_center_y: row_center_y,
+            gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
+        };
+
+        let pad = WINDOW_SHADOW_MARGIN * 2.0;
+        let total_w = HOVER_POPUP_CANVAS_WIDTH + pad;
+        let total_h = HOVER_POPUP_CANVAS_HEIGHT + pad;
 
         if let Some((handle, view)) = &self.hover_preview_window {
             let view = view.clone();
             let animate_entrance = !self.hover_preview_visible;
-            let on_left = position_hover_preview_popup(
-                phys_canvas_w,
-                phys_canvas_h,
-                phys_card_w,
-                phys_margin,
-                row_center_y,
-                phys_gap,
-            );
-            let spec = HoverImageSpec {
-                image: Arc::clone(&cached.image),
+            let on_left = position_hover_preview_popup(placement);
+            let spec = HoverPreviewSpec {
+                content: content.clone(),
                 geometry: geom,
                 opened_on_left: on_left,
             };
+            #[cfg(not(target_os = "windows"))]
+            let non_win_bounds = main_bounds_opt.map(|mb| {
+                compute_logical_popup_bounds(
+                    mb,
+                    req.row_visual_center_y,
+                    geom.card_w,
+                    total_w,
+                    total_h,
+                )
+            });
             let ok = handle
-                .update(cx, |_, _, cx| {
-                    view.update(cx, |v, cx| v.update_spec(spec, animate_entrance, cx));
+                .update(cx, |_, win, cx| {
+                    #[cfg(not(target_os = "windows"))]
+                    if let Some((b, left_side)) = non_win_bounds {
+                        view.update(cx, |v, cx| {
+                            let mut adjusted = spec.clone();
+                            adjusted.opened_on_left = left_side;
+                            v.update_spec(adjusted, animate_entrance, win, cx);
+                        });
+                        let _ = b;
+                        return;
+                    }
+                    view.update(cx, |v, cx| v.update_spec(spec, animate_entrance, win, cx));
                 })
                 .is_ok();
             if ok {
                 self.hover_preview_visible = true;
-                self.hover_preview_active_id = Some(id);
+                self.hover_preview_active_target = Some(req.target);
+                self.hover_preview_last_req = Some(req);
+                self.hover_preview_last_shown_at = Some(Instant::now());
                 return;
             }
             self.hover_preview_window = None;
@@ -1856,23 +2485,20 @@ impl ShellController {
             reset_hover_preview_popup_hwnd();
         }
 
-        let pad = WINDOW_SHADOW_MARGIN * 2.0;
-        let total_w = HOVER_IMG_MAX_WIDTH + pad;
-        let total_h = HOVER_IMG_MAX_HEIGHT + pad;
         let (bounds, initial_on_left) =
             if let Some((main_l, main_t, main_r, main_b)) = own_window_visual_rect() {
                 let inv_scale = 1.0 / scale.max(0.5);
                 let fits_left = main_l as f32 * inv_scale - HOVER_CARD_GAP - geom.card_w >= 4.0;
                 let (vis_x, on_left) = if fits_left {
                     (
-                        main_l as f32 * inv_scale - HOVER_CARD_GAP - HOVER_IMG_MAX_WIDTH,
+                        main_l as f32 * inv_scale - HOVER_CARD_GAP - HOVER_POPUP_CANVAS_WIDTH,
                         true,
                     )
                 } else {
                     (main_r as f32 * inv_scale + HOVER_CARD_GAP, false)
                 };
                 let anchor_y = row_center_y.clamp(main_t, main_b) as f32 * inv_scale;
-                let vis_y = (anchor_y - HOVER_IMG_MAX_HEIGHT * 0.5).max(4.0);
+                let vis_y = (anchor_y - HOVER_POPUP_CANVAS_HEIGHT * 0.5).max(4.0);
                 (
                     WindowBounds::Windowed(Bounds::new(
                         point(
@@ -1883,6 +2509,15 @@ impl ShellController {
                     )),
                     on_left,
                 )
+            } else if let Some(mb) = main_bounds_opt {
+                let (b, on_left) = compute_logical_popup_bounds(
+                    mb,
+                    req.row_visual_center_y,
+                    geom.card_w,
+                    total_w,
+                    total_h,
+                );
+                (WindowBounds::Windowed(b), on_left)
             } else {
                 (
                     WindowBounds::centered(size(px(total_w), px(total_h)), cx),
@@ -1899,22 +2534,20 @@ impl ShellController {
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
-            // Disable GPUI's default 30fps inactive-window throttle so unfocused hover image
-            // popups animate at the display's native refresh rate.
             inactive_frame_interval: None,
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
 
         let runtime = Rc::clone(&self.runtime);
-        let mut built_view: Option<Entity<ImageHoverPreviewView>> = None;
-        let initial_spec = HoverImageSpec {
-            image: cached.image,
+        let mut built_view: Option<Entity<HoverPreviewPopupView>> = None;
+        let initial_spec = HoverPreviewSpec {
+            content,
             geometry: geom,
             opened_on_left: initial_on_left,
         };
         let opened = cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| ImageHoverPreviewView::new(runtime, initial_spec, cx));
+            let view = cx.new(|cx| HoverPreviewPopupView::new(runtime, initial_spec, window, cx));
             built_view = Some(view.clone());
             cx.new(|cx| {
                 gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
@@ -1922,22 +2555,20 @@ impl ShellController {
         });
 
         if let (Ok(handle), Some(view)) = (opened, built_view) {
-            let on_left = position_hover_preview_popup(
-                phys_canvas_w,
-                phys_canvas_h,
-                phys_card_w,
-                phys_margin,
-                row_center_y,
-                phys_gap,
-            );
-            if on_left != initial_on_left {
-                let _ = handle.update(cx, |_, _, cx| {
-                    view.update(cx, |v, cx| v.set_opened_on_left(on_left, cx));
-                });
+            #[cfg(target_os = "windows")]
+            {
+                let on_left = position_hover_preview_popup(placement);
+                if on_left != initial_on_left {
+                    let _ = handle.update(cx, |_, _, cx| {
+                        view.update(cx, |v, cx| v.set_opened_on_left(on_left, cx));
+                    });
+                }
             }
             self.hover_preview_window = Some((handle.into(), view));
             self.hover_preview_visible = true;
-            self.hover_preview_active_id = Some(id);
+            self.hover_preview_active_target = Some(req.target);
+            self.hover_preview_last_req = Some(req);
+            self.hover_preview_last_shown_at = Some(Instant::now());
         }
     }
 
@@ -2010,24 +2641,52 @@ impl ShellController {
         self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(380));
         self.blur_started_at = None;
 
+        let cfg = self.runtime.snapshot_config();
+
         if let Some((handle, view)) = &self.active_window {
             let view = view.clone();
+            let mut is_pinned = false;
+            let mut was_capsule_standby = false;
             let res = handle.update(cx, |_, window, cx| {
                 view.update(cx, |ws, cx| {
-                    ws.restore_full_panel(true, false, window, cx);
-                    if open_settings_immediately {
-                        ws.open_settings(window, cx);
-                    } else if ws.history_snapshot_dirty {
-                        ws.history_snapshot_dirty = false;
-                        ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                    is_pinned = ws.is_window_pinned();
+                    was_capsule_standby = ws.stage != FloatingStage::FullPanel;
+                    if was_capsule_standby && open_settings_immediately {
+                        ws.prepare_settings_for_capsule_expand(window, cx);
+                        ws.restore_full_panel(true, false, window, cx);
+                    } else {
+                        ws.restore_full_panel(true, false, window, cx);
+                        if open_settings_immediately {
+                            ws.open_settings(window, cx);
+                        } else if ws.history_snapshot_dirty && !was_capsule_standby {
+                            ws.history_snapshot_dirty = false;
+                            ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                        }
                     }
                 });
-                window.activate_window();
                 remember_own_window_hwnd();
-                sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+                if !was_capsule_standby {
+                    window.activate_window();
+                    sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+                }
             });
             if res.is_ok() {
-                self.last_window_focused = true;
+                let keep_topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                if !was_capsule_standby {
+                    bring_own_window_to_front(keep_topmost);
+                } else {
+                    set_own_window_topmost(keep_topmost);
+                }
+                #[cfg(target_os = "windows")]
+                let focused_now = is_own_process_foreground();
+                #[cfg(not(target_os = "windows"))]
+                let focused_now = true;
+                self.last_window_focused = focused_now;
+                self.awaiting_initial_focus = !focused_now;
+                self.panel_opened_at = Some(Instant::now());
+                if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                    sm.mark_shown();
+                }
                 return;
             }
             self.active_window = None;
@@ -2035,7 +2694,6 @@ impl ShellController {
 
         self.runtime.remember_foreground_window();
 
-        let cfg = self.runtime.snapshot_config();
         let visual_w = if open_settings_immediately || !cfg.is_compact_mode {
             LayoutSpec::WINDOW_DUAL_WIDTH
         } else {
@@ -2100,10 +2758,23 @@ impl ShellController {
 
         match (opened, built_view) {
             (Ok(handle), Some(view)) => {
-                self.active_window = Some((handle.into(), view));
-                self.last_window_focused = true;
-                if cfg.blur_behavior != WindowBlurBehavior::AutoHide {
-                    set_own_window_topmost(true);
+                let any_handle: AnyWindowHandle = handle.into();
+                remember_own_window_hwnd();
+                let _ = any_handle.update(cx, |_, window, _| {
+                    sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+                });
+                let keep_topmost = cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                bring_own_window_to_front(keep_topmost);
+                #[cfg(target_os = "windows")]
+                let focused_now = is_own_process_foreground();
+                #[cfg(not(target_os = "windows"))]
+                let focused_now = true;
+                self.active_window = Some((any_handle, view));
+                self.last_window_focused = focused_now;
+                self.awaiting_initial_focus = !focused_now;
+                self.panel_opened_at = Some(Instant::now());
+                if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                    sm.mark_shown();
                 }
             }
             (Err(err), _) => {
@@ -2131,6 +2802,8 @@ impl ShellController {
             });
         }
         self.last_window_focused = false;
+        self.awaiting_initial_focus = false;
+        self.panel_opened_at = None;
         self.blur_started_at = None;
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
@@ -2141,6 +2814,10 @@ impl ShellController {
 
     fn enter_standby_for_config(&mut self, cx: &mut App) {
         self.destroy_hover_preview(cx);
+        self.last_window_focused = false;
+        self.awaiting_initial_focus = false;
+        self.panel_opened_at = None;
+        self.blur_started_at = None;
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
         }
@@ -2213,12 +2890,12 @@ impl ShellController {
         match action {
             TrayAction::ShowOrHide => {
                 self.close_tray_menu(cx);
-                let is_full_visible_and_focused = self.last_window_focused
-                    && self
-                        .active_window
-                        .as_ref()
-                        .is_some_and(|(_, view)| view.read(cx).stage == FloatingStage::FullPanel);
-                if is_full_visible_and_focused {
+                let is_full_visible_and_active =
+                    (self.last_window_focused || self.awaiting_initial_focus)
+                        && self.active_window.as_ref().is_some_and(|(_, view)| {
+                            view.read(cx).stage == FloatingStage::FullPanel
+                        });
+                if is_full_visible_and_active {
                     let blur_mode = self.runtime.snapshot_config().blur_behavior;
                     if blur_mode == WindowBlurBehavior::AutoHide {
                         self.hide_panel(cx);
@@ -2315,6 +2992,7 @@ impl ShellController {
             ws_hover_expanded,
             on_settings,
             window_pinned,
+            editing_form,
         ) = {
             let ws = view.read(cx);
             (
@@ -2325,11 +3003,14 @@ impl ShellController {
                 ws.hover_expanded_panel,
                 ws.is_on_settings(),
                 ws.is_window_pinned(),
+                ws.is_editing_inline_form(cx),
             )
         };
 
         let in_capsule = ws_stage == FloatingStage::MiniCapsuleIdle;
-        let cursor_over_opt = is_cursor_over_own_window();
+        let over_preview = self.is_pointer_over_hover_preview(cx);
+        let cursor_over_opt =
+            is_cursor_over_own_window().map(|over_main| over_main || over_preview);
         let hover_state_changed = cursor_over_opt.is_some_and(|over| over != ws_pointer_over);
         let capsule_timer_pending = (in_capsule && ws_pointer_over && ws_hover_entered.is_some())
             || (ws_stage == FloatingStage::FullPanel
@@ -2348,7 +3029,7 @@ impl ShellController {
                 let ok = handle
                     .update(cx, |_, window, cx| {
                         view.update(cx, |ws, cx| {
-                            left_window = ws.tick_capsule_hover(now, window, cx);
+                            left_window = ws.tick_capsule_hover(now, cursor_over_opt, window, cx);
                         });
                     })
                     .is_ok();
@@ -2369,7 +3050,7 @@ impl ShellController {
                     active = window.is_window_active();
                     if hover_state_changed || capsule_timer_pending {
                         view.update(cx, |ws, cx| {
-                            left_window = ws.tick_capsule_hover(now, window, cx);
+                            left_window = ws.tick_capsule_hover(now, cursor_over_opt, window, cx);
                         });
                     }
                 })
@@ -2382,12 +3063,14 @@ impl ShellController {
             active
         };
 
-        if left_window {
-            self.close_hover_preview(cx);
+        if left_window && self.hover_preview_visible && !over_preview {
+            self.hover_preview_keyboard_pinned = false;
+            self.hover_preview_leave_at.get_or_insert(now);
         }
 
         if now_focused {
             self.blur_started_at = None;
+            self.awaiting_initial_focus = false;
             if !self.last_window_focused {
                 self.last_window_focused = true;
                 let allow_expand = !in_capsule
@@ -2401,7 +3084,7 @@ impl ShellController {
                 });
             }
         } else {
-            if window_pinned {
+            if window_pinned || editing_form {
                 self.blur_started_at = None;
                 self.last_window_focused = false;
                 return;
@@ -2409,18 +3092,39 @@ impl ShellController {
             if self.suppress_blur_until.is_some_and(|until| now < until) {
                 return;
             }
-            let blur_since = *self.blur_started_at.get_or_insert(now);
-            if now.duration_since(blur_since) < Duration::from_millis(120) {
-                return;
-            }
             if self.last_window_focused {
+                let blur_since = *self.blur_started_at.get_or_insert(now);
+                if now.duration_since(blur_since) < Duration::from_millis(120) {
+                    return;
+                }
                 self.last_window_focused = false;
+                self.awaiting_initial_focus = false;
                 if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
                     if !on_settings {
                         self.hide_panel(cx);
                     }
                 } else if !in_capsule {
                     self.enter_standby_for_config(cx);
+                }
+            } else if self.awaiting_initial_focus && !in_capsule {
+                // When launched or woken while an elevated terminal/IDE holds Windows foreground
+                // lock, keep the panel visibly open instead of auto-collapsing after 500ms; only
+                // dismiss if the user deliberately clicks outside the panel after a brief grace window.
+                let grace_elapsed = self
+                    .panel_opened_at
+                    .is_none_or(|opened| now.duration_since(opened) >= Duration::from_millis(600));
+                let clicked_outside =
+                    cursor_over_opt == Some(false) && !over_preview && is_any_mouse_button_down();
+                if grace_elapsed && clicked_outside {
+                    self.awaiting_initial_focus = false;
+                    self.panel_opened_at = None;
+                    if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
+                        if !on_settings {
+                            self.hide_panel(cx);
+                        }
+                    } else {
+                        self.enter_standby_for_config(cx);
+                    }
                 }
             }
         }
@@ -2491,8 +3195,8 @@ impl ShellController {
                         );
                     }
                 }
-                ShellAction::Panel(PanelRequest::HoverImagePreview(item_id)) => {
-                    self.request_hover_preview(item_id, cx);
+                ShellAction::Panel(PanelRequest::HoverPreview(req)) => {
+                    self.request_hover_preview(req, cx);
                 }
                 ShellAction::CapsuleExpandFull => {
                     self.close_hover_preview(cx);
@@ -2505,6 +3209,7 @@ impl ShellController {
     fn tick(&mut self, cx: &mut App) {
         self.poll_tray_menu_focus(cx);
         self.drain_pending_actions(cx);
+        self.poll_hover_preview_lifecycle(Instant::now(), cx);
 
         self.poll_focus_and_docking(cx);
 
@@ -2587,6 +3292,9 @@ impl ShellController {
 
         let updates = self.runtime.drain_ui_events();
         if !updates.is_empty() {
+            if updates.contains(&UiEvent::ActivateExistingInstance) {
+                self.show_panel(cx);
+            }
             let config_changed = updates.contains(&UiEvent::ConfigUpdated);
             let history_changed = updates.contains(&UiEvent::HistoryUpdated);
             if config_changed {
@@ -2611,6 +3319,11 @@ impl ShellController {
             if history_changed {
                 self.quiet_idle_since = None;
                 self.idle_reclaimed = false;
+                if self.hover_preview_visible
+                    && let Some(req) = self.hover_preview_last_req
+                {
+                    self.show_hover_preview_now(req, cx);
+                }
             }
         }
 
@@ -2640,43 +3353,168 @@ impl ShellController {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoverBridgeAction {
+    KeepOpen,
+    ArmGraceTimer(Instant),
+    CloseNow,
+}
+
+/// Evaluates the 140ms cross-gap bridge state machine between the slim list and the external
+/// hover preview card so moving across the `8px` gap keeps the popup alive, while leaving both
+/// windows dismisses it cleanly.
+fn next_hover_bridge_action(
+    leave_at: Option<Instant>,
+    keyboard_pinned: bool,
+    over_preview: bool,
+    over_main_window: bool,
+    now: Instant,
+) -> HoverBridgeAction {
+    if over_preview || keyboard_pinned {
+        return HoverBridgeAction::KeepOpen;
+    }
+    if let Some(left) = leave_at {
+        if now.saturating_duration_since(left) >= Duration::from_millis(HOVER_BRIDGE_GRACE_MS) {
+            HoverBridgeAction::CloseNow
+        } else {
+            HoverBridgeAction::KeepOpen
+        }
+    } else if !over_main_window {
+        HoverBridgeAction::ArmGraceTimer(now)
+    } else {
+        HoverBridgeAction::KeepOpen
+    }
+}
+
+/// Computes logical popup bounds beside the main window on non-Windows platforms.
+fn compute_logical_popup_bounds(
+    main_bounds: Bounds<gpui_kit::Pixels>,
+    row_visual_center_y: f32,
+    card_w: f32,
+    total_w: f32,
+    total_h: f32,
+) -> (Bounds<gpui_kit::Pixels>, bool) {
+    let main_vis_x = f32::from(main_bounds.origin.x) + WINDOW_SHADOW_MARGIN;
+    let main_vis_y = f32::from(main_bounds.origin.y) + WINDOW_SHADOW_MARGIN;
+    let main_vis_r =
+        f32::from(main_bounds.origin.x + main_bounds.size.width) - WINDOW_SHADOW_MARGIN;
+    let fits_left = main_vis_x - HOVER_CARD_GAP - card_w >= 4.0;
+    let (vis_x, on_left) = if fits_left {
+        (main_vis_x - HOVER_CARD_GAP - HOVER_POPUP_CANVAS_WIDTH, true)
+    } else {
+        (main_vis_r + HOVER_CARD_GAP, false)
+    };
+    let anchor_y = main_vis_y + row_visual_center_y;
+    let vis_y = (anchor_y - HOVER_POPUP_CANVAS_HEIGHT * 0.5).max(4.0);
+    (
+        Bounds::new(
+            point(
+                px(vis_x - WINDOW_SHADOW_MARGIN),
+                px(vis_y - WINDOW_SHADOW_MARGIN),
+            ),
+            size(px(total_w), px(total_h)),
+        ),
+        on_left,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn shell_morph_interpolates_dimensions_and_radius_smoothly() {
+    fn hover_bridge_keeps_popup_alive_across_gap_and_closes_after_grace() {
+        let t0 = Instant::now();
+        // Pointer leaves row: grace timer armed at t0 -> stays open at +80ms across the 8px gap
+        assert_eq!(
+            next_hover_bridge_action(
+                Some(t0),
+                false,
+                false,
+                false,
+                t0 + Duration::from_millis(80)
+            ),
+            HoverBridgeAction::KeepOpen
+        );
+        // Pointer enters preview card -> stays open indefinitely
+        assert_eq!(
+            next_hover_bridge_action(
+                Some(t0),
+                false,
+                true,
+                false,
+                t0 + Duration::from_millis(500)
+            ),
+            HoverBridgeAction::KeepOpen
+        );
+        // Grace timer expires without entering preview card -> closes
+        assert_eq!(
+            next_hover_bridge_action(
+                Some(t0),
+                false,
+                false,
+                false,
+                t0 + Duration::from_millis(HOVER_BRIDGE_GRACE_MS + 5)
+            ),
+            HoverBridgeAction::CloseNow
+        );
+        // Keyboard-pinned preview stays open even when mouse rests outside both windows
+        assert_eq!(
+            next_hover_bridge_action(None, true, false, false, t0 + Duration::from_secs(5)),
+            HoverBridgeAction::KeepOpen
+        );
+        // Leaving preview directly into desktop arms the grace timer
+        let t_leave = t0 + Duration::from_secs(2);
+        assert_eq!(
+            next_hover_bridge_action(None, false, false, false, t_leave),
+            HoverBridgeAction::ArmGraceTimer(t_leave)
+        );
+    }
+
+    #[test]
+    fn shell_morph_interpolates_offsets_dimensions_and_radius_smoothly() {
         let start = Instant::now();
         let morph = ShellMorphAnim {
+            from_x: 145.0,
+            from_y: 181.0,
             from_w: CAPSULE_IDLE_WIDTH,
             from_h: CAPSULE_IDLE_HEIGHT,
             from_r: CAPSULE_IDLE_RADIUS,
+            to_x: 0.0,
+            to_y: 0.0,
             to_w: LayoutSpec::WINDOW_SLIM_WIDTH,
             to_h: LayoutSpec::WINDOW_HEIGHT,
             to_r: LayoutSpec::WINDOW_RADIUS,
             inner_w: LayoutSpec::WINDOW_SLIM_WIDTH,
             inner_h: LayoutSpec::WINDOW_HEIGHT,
-            align_right: true,
             fade_content: true,
+            glide_window: None,
             completion: MorphCompletion::None,
             started_at: start,
             duration_ms: MotionSpec::FULL_EXPAND_MS,
         };
 
-        let (w0, h0, r0, p0, done0) = morph.sample(start);
-        assert_eq!((w0, h0, r0, p0, done0), (38.0, 58.0, 19.0, 0.0, false));
+        let (x0, y0, w0, h0, r0, p0, done0) = morph.sample(start);
+        assert_eq!(
+            (x0, y0, w0, h0, r0, p0, done0),
+            (145.0, 181.0, 38.0, 58.0, 19.0, 0.0, false)
+        );
 
-        let (wm, hm, rm, pm, donem) = morph.sample(start + Duration::from_millis(110));
+        let (xm, ym, wm, hm, rm, pm, donem) = morph.sample(start + Duration::from_millis(90));
+        assert!(xm > 0.0 && xm < 145.0);
+        assert!(ym > 0.0 && ym < 181.0);
         assert!(wm > CAPSULE_IDLE_WIDTH && wm < LayoutSpec::WINDOW_SLIM_WIDTH);
         assert!(hm > CAPSULE_IDLE_HEIGHT && hm < LayoutSpec::WINDOW_HEIGHT);
         assert!(rm < CAPSULE_IDLE_RADIUS && rm > LayoutSpec::WINDOW_RADIUS);
         assert!(pm > 0.85 && pm < 1.0);
         assert!(!donem);
 
-        let (w1, h1, r1, p1, done1) = morph.sample(start + Duration::from_millis(240));
+        let (x1, y1, w1, h1, r1, p1, done1) = morph.sample(start + Duration::from_millis(240));
         assert_eq!(
-            (w1, h1, r1, p1, done1),
+            (x1, y1, w1, h1, r1, p1, done1),
             (
+                0.0,
+                0.0,
                 LayoutSpec::WINDOW_SLIM_WIDTH,
                 LayoutSpec::WINDOW_HEIGHT,
                 LayoutSpec::WINDOW_RADIUS,
@@ -2684,5 +3522,72 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[test]
+    fn free_mid_screen_capsule_expand_and_collapse_preserve_exact_pixel_continuity() {
+        let work = (0, 0, 1920, 1040);
+        // Free capsule parked near top-right (62px from right edge, outside snap threshold)
+        let cap_rect = (1820, 60, 1858, 118);
+        let placement = CapsulePlacement::Free {
+            vis_x: 1820,
+            vis_y: 60,
+        };
+        let (px_x, px_y, offset) =
+            compute_panel_bounds_from_capsule(cap_rect, work, placement, None, 680, 420, 12);
+        // Dual panel is clamped inside work area at (1228, 12), completely enclosing (1820..1858, 60..118)
+        assert_eq!((px_x, px_y), (1228, 12));
+        assert_eq!(offset, Some((592, 48)));
+        // Initial expand frame renders at px_x + 592 == 1820, px_y + 48 == 60 (0px jump)
+        assert_eq!(px_x + 592, cap_rect.0);
+        assert_eq!(px_y + 48, cap_rect.1);
+
+        // Collapsing back from (1228, 12, 1908, 432) converges purely in-place with no window glide
+        let plan = compute_capsule_collapse_plan(
+            (1228, 12, 1908, 432),
+            work,
+            placement,
+            (38, 58, 10, 16),
+            1.0,
+        );
+        assert_eq!((plan.cap_x, plan.cap_y), (1820, 60));
+        assert_eq!((plan.to_local_x, plan.to_local_y), (592.0, 48.0));
+        assert!(plan.glide_window.is_none());
+    }
+
+    #[test]
+    fn distant_panel_glides_smoothly_into_docked_capsule_with_zero_end_jump() {
+        let work = (0, 0, 1920, 1040);
+        let centered_panel = (796, 310, 1124, 730);
+        let placement = CapsulePlacement::Docked {
+            right: true,
+            center_y: None,
+        };
+        let plan =
+            compute_capsule_collapse_plan(centered_panel, work, placement, (38, 58, 10, 16), 1.0);
+        assert_eq!(plan.cap_x, 1920 - 38 - 10);
+        assert!(plan.glide_window.is_some());
+        if let Some(((sx, sy), (ex, ey))) = plan.glide_window {
+            assert_eq!((sx, sy), (796, 310));
+            // At p = 1.0, glided window origin + local shell offset matches exact capsule coordinates
+            assert_eq!(ex + plan.to_local_x.round() as i32, plan.cap_x);
+            assert_eq!(ey + plan.to_local_y.round() as i32, plan.cap_y);
+        }
+    }
+
+    #[test]
+    fn partially_clamped_slim_to_dual_collapse_restores_exact_pre_expand_origin() {
+        let work = Some((0, 0, 1920, 1040));
+        // Slim panel at x=1400 expanded to Dual 680 -> clamped to sx=1228 (shifted left by 172px)
+        let (tx, ty, lx, ly) = compute_slim_collapse_target(
+            (1228, 280),
+            Some((1228, 280)),
+            Some((1400, 280)),
+            work,
+            (680, 328, 420, 12),
+            1.0,
+        );
+        assert_eq!((tx, ty), (1400, 280));
+        assert_eq!((lx, ly), (172.0, 0.0));
     }
 }

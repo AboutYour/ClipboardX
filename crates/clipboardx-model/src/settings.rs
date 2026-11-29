@@ -47,12 +47,22 @@ pub enum PasteActionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowBlurBehavior {
-    /// Collapse into the compact right-edge floating mini capsule (38x58) on blur,
-    /// peeking the quick-paste card on hover and expanding on click/focus (default).
+    /// Collapse into the compact right-edge floating mini capsule (38x58) on blur.
     #[default]
     DockRightCapsule,
     /// Hide completely to the system tray whenever focus is lost.
     AutoHide,
+}
+
+/// Gesture that expands the docked `38x58` mini-capsule into the full floating panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CapsuleExpandTrigger {
+    /// Automatically expands when hovering the pointer over the mini-capsule (`default`).
+    #[default]
+    Hover,
+    /// Plays a subtle liquid-glass spring highlight on hover and expands only on left-click.
+    Click,
 }
 
 /// Unlock policy for the separate encrypted account vault.
@@ -113,6 +123,7 @@ impl SettingsTab {
 
 /// Retention and size bounds for clipboard history pruning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RetentionPolicy {
     pub max_days: u32,
     pub max_items: u32,
@@ -129,8 +140,13 @@ impl Default for RetentionPolicy {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persistent application configuration schema (SSOT).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub locale: Locale,
     pub toggle_hotkey: String,
@@ -141,6 +157,10 @@ pub struct AppConfig {
     pub paste_mode: PasteActionMode,
     #[serde(default)]
     pub blur_behavior: WindowBlurBehavior,
+    #[serde(default)]
+    pub capsule_expand_trigger: CapsuleExpandTrigger,
+    #[serde(default = "default_true")]
+    pub auto_edge_snap: bool,
     pub launch_at_startup: bool,
     pub remember_compact_mode: bool,
     pub is_compact_mode: bool,
@@ -178,6 +198,8 @@ impl Default for AppConfig {
             hold_threshold_ms: 260,
             paste_mode: PasteActionMode::AutoPaste,
             blur_behavior: WindowBlurBehavior::DockRightCapsule,
+            capsule_expand_trigger: CapsuleExpandTrigger::Hover,
+            auto_edge_snap: true,
             launch_at_startup: false,
             remember_compact_mode: true,
             is_compact_mode: false,

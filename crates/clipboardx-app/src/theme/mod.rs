@@ -54,6 +54,7 @@ pub struct ThemePalette {
     pub bg_elevated: Hsla,
     pub bg_hover: Hsla,
     pub bg_selected: Hsla,
+    pub bg_input: Hsla,
     pub bg_code: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
@@ -67,6 +68,7 @@ pub struct ThemePalette {
     pub accent_purple: Hsla,
     pub accent_purple_soft: Hsla,
     pub accent_red: Hsla,
+    pub accent_on_primary: Hsla,
     pub shadow_primary_alpha: f32,
     pub shadow_tight_alpha: f32,
 }
@@ -82,6 +84,7 @@ impl ThemePalette {
             bg_elevated: hex_to_hsla(tokens.bg_elevated, 1.0),
             bg_hover: hex_to_hsla(tokens.bg_hover, 1.0),
             bg_selected: hex_to_hsla(tokens.bg_selected, 1.0),
+            bg_input: hex_to_hsla(tokens.bg_input, 1.0),
             bg_code: hex_to_hsla(tokens.bg_code, 1.0),
             text_primary: hex_to_hsla(tokens.text_primary, 1.0),
             text_secondary: hex_to_hsla(tokens.text_secondary, 1.0),
@@ -95,31 +98,65 @@ impl ThemePalette {
             accent_purple: hex_to_hsla(tokens.accent_purple, 1.0),
             accent_purple_soft: hex_to_hsla(tokens.accent_purple_soft, 1.0),
             accent_red: hex_to_hsla(tokens.accent_red, 1.0),
+            accent_on_primary: hex_to_hsla(tokens.accent_on_primary, 1.0),
             shadow_primary_alpha: f32::from(tokens.shadow_primary_alpha) / 255.0,
             shadow_tight_alpha: f32::from(tokens.shadow_tight_alpha) / 255.0,
         }
     }
 
-    /// Dual-layer anti-aliased custom drop shadow sized cleanly within the `22px` outer
-    /// transparent shadow margin so arbitrary corner radii (including `r=999` oval capsules)
-    /// cast smooth, unclipped shadows with zero OS DWM square artifacts.
+    /// Three-layer progressive ambient drop shadow sized well inside the `52px` outer
+    /// transparent shadow margin (`max extent <= 41px < 52px`) so every Gaussian tail
+    /// decays smoothly to exact `0.0` alpha with zero rectangular clipping artifacts.
     pub fn window_shadows(&self) -> Vec<BoxShadow> {
-        vec![
-            BoxShadow {
-                color: rgba_black(self.shadow_primary_alpha * 0.72),
-                offset: point(px(0.0), px(7.0)),
-                blur_radius: px(18.0),
-                spread_radius: px(-3.0),
-                inset: false,
-            },
-            BoxShadow {
-                color: rgba_black(self.shadow_tight_alpha * 0.85),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(6.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-        ]
+        if self.is_dark {
+            vec![
+                BoxShadow {
+                    color: rgba_black(self.shadow_primary_alpha * 0.68),
+                    offset: point(px(0.0), px(7.0)),
+                    blur_radius: px(18.0),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba_black(self.shadow_primary_alpha * 0.42),
+                    offset: point(px(0.0), px(3.0)),
+                    blur_radius: px(8.0),
+                    spread_radius: px(-1.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba_black(self.shadow_tight_alpha * 0.90),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(2.5),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: hex_to_hsla(RgbHex(0x0F172A), 0.075),
+                    offset: point(px(0.0), px(7.0)),
+                    blur_radius: px(18.0),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hex_to_hsla(RgbHex(0x0F172A), 0.055),
+                    offset: point(px(0.0), px(3.0)),
+                    blur_radius: px(8.0),
+                    spread_radius: px(-1.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hex_to_hsla(RgbHex(0x0F172A), 0.045),
+                    offset: point(px(0.0), px(0.5)),
+                    blur_radius: px(2.5),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        }
     }
 
     /// Smoothly interpolates every semantic color token between two themes for the
@@ -139,6 +176,7 @@ impl ThemePalette {
             bg_elevated: lerp_hsla(from.bg_elevated, to.bg_elevated, p),
             bg_hover: lerp_hsla(from.bg_hover, to.bg_hover, p),
             bg_selected: lerp_hsla(from.bg_selected, to.bg_selected, p),
+            bg_input: lerp_hsla(from.bg_input, to.bg_input, p),
             bg_code: lerp_hsla(from.bg_code, to.bg_code, p),
             text_primary: lerp_hsla(from.text_primary, to.text_primary, p),
             text_secondary: lerp_hsla(from.text_secondary, to.text_secondary, p),
@@ -152,6 +190,7 @@ impl ThemePalette {
             accent_purple: lerp_hsla(from.accent_purple, to.accent_purple, p),
             accent_purple_soft: lerp_hsla(from.accent_purple_soft, to.accent_purple_soft, p),
             accent_red: lerp_hsla(from.accent_red, to.accent_red, p),
+            accent_on_primary: lerp_hsla(from.accent_on_primary, to.accent_on_primary, p),
             shadow_primary_alpha: lerp_f32(from.shadow_primary_alpha, to.shadow_primary_alpha, p),
             shadow_tight_alpha: lerp_f32(from.shadow_tight_alpha, to.shadow_tight_alpha, p),
         }
@@ -173,7 +212,7 @@ impl MotionSpec {
     pub const CAPSULE_HOVER_OPEN_MS: u64 = 20;
     pub const CAPSULE_HOVER_ICON_SCALE: f32 = 1.14;
     /// Panel to mini-capsule collapse duration.
-    pub const CAPSULE_COLLAPSE_MS: f32 = 220.0;
+    pub const CAPSULE_COLLAPSE_MS: f32 = 180.0;
     /// Two-phase landing bounce (`90ms: 1.0->0.94`, `120ms: 0.94->1.0`).
     pub const CAPSULE_SETTLE_DOWN_MS: f32 = 90.0;
     pub const CAPSULE_SETTLE_UP_MS: f32 = 120.0;
@@ -182,7 +221,7 @@ impl MotionSpec {
     pub const CAPSULE_SETTLE_MIN_SCALE: f32 = 0.94;
 
     /// Mini-capsule to main panel expansion duration.
-    pub const FULL_EXPAND_MS: f32 = 220.0;
+    pub const FULL_EXPAND_MS: f32 = 180.0;
 
     /// Global dark/light theme cross-fade duration.
     pub const THEME_CROSSFADE_MS: f32 = 280.0;
@@ -193,11 +232,9 @@ impl MotionSpec {
     pub const SETTINGS_EXIT_MS: f32 = 220.0;
     pub const SETTINGS_EXIT_SLIDE_X: f32 = -12.0;
 
-    /// Image hover preview card entrance duration and horizontal slide offset.
-    /// `8px` slide distance matches `HOVER_CARD_GAP` so frame 0 starts flush outside the panel edge
-    /// without overlapping the main card.
-    pub const IMAGE_HOVER_ENTER_MS: f32 = 220.0;
-    pub const IMAGE_HOVER_SLIDE_X: f32 = 8.0;
+    /// Smart hover preview card entrance duration and horizontal slide offset.
+    pub const IMAGE_HOVER_ENTER_MS: f32 = 150.0;
+    pub const IMAGE_HOVER_SLIDE_X: f32 = 6.0;
 
     /// Tray context menu pop-in duration (`160ms`, `+6px -> 0`).
     pub const TRAY_MENU_ENTER_MS: f32 = 160.0;
@@ -399,12 +436,12 @@ mod tests {
     fn motion_spec_timings_match_expected_durations() {
         assert_eq!(MotionSpec::DRAWER_COLLAPSE_MS, 180.0);
         assert_eq!(MotionSpec::DRAWER_EXPAND_MS, 180.0);
-        assert_eq!(MotionSpec::FULL_EXPAND_MS, 220.0);
-        assert_eq!(MotionSpec::CAPSULE_COLLAPSE_MS, 220.0);
+        assert_eq!(MotionSpec::FULL_EXPAND_MS, 180.0);
+        assert_eq!(MotionSpec::CAPSULE_COLLAPSE_MS, 180.0);
         assert_eq!(MotionSpec::CAPSULE_SETTLE_TOTAL_MS, 210.0);
         assert_eq!(MotionSpec::THEME_CROSSFADE_MS, 280.0);
-        assert_eq!(MotionSpec::IMAGE_HOVER_ENTER_MS, 220.0);
-        assert_eq!(MotionSpec::IMAGE_HOVER_SLIDE_X, 8.0);
+        assert_eq!(MotionSpec::IMAGE_HOVER_ENTER_MS, 150.0);
+        assert_eq!(MotionSpec::IMAGE_HOVER_SLIDE_X, 6.0);
     }
 
     #[test]

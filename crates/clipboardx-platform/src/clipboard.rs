@@ -102,19 +102,10 @@ pub fn start_clipboard_watcher(
     })
 }
 
-pub fn read_text_snapshot() -> Result<Option<String>, PlatformError> {
+pub fn read_payload_snapshot() -> Result<Option<ClipboardPayload>, PlatformError> {
     let ctx = ClipboardContext::new()
         .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
-    if !ctx.has(ContentFormat::Text) {
-        return Ok(None);
-    }
-    match ctx.get_text() {
-        Ok(text) if !text.is_empty() => Ok(Some(text)),
-        Ok(_) => Ok(None),
-        Err(err) => Err(PlatformError::Clipboard(format!(
-            "read text snapshot failed: {err}"
-        ))),
-    }
+    Ok(read_clipboard_payload(&ctx).map(|(payload, _)| payload))
 }
 
 pub fn clear_clipboard() -> Result<(), PlatformError> {
@@ -164,6 +155,13 @@ pub fn write_clipboard_payload(
     Ok(())
 }
 
+/// Decides whether simultaneous `Text + (HTML | RTF)` clipboard representations (such as
+/// spreadsheet cells copied from Excel/WPS or formatted Word/browser selections that also
+/// place a fallback preview bitmap on the clipboard) should take precedence over `Image`.
+fn prefer_rich_text_over_image(plain: Option<&str>, html: Option<&str>, rtf: Option<&str>) -> bool {
+    plain.is_some_and(|p| !p.trim().is_empty()) && (html.is_some() || rtf.is_some())
+}
+
 fn read_clipboard_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, String)> {
     // 1. Files take precedence when Explorer/Finder puts path lists + text representation.
     if ctx.has(ContentFormat::Files)
@@ -175,7 +173,35 @@ fn read_clipboard_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, S
         return Some((payload, hash));
     }
 
-    // 2. Image data.
+    let plain = if ctx.has(ContentFormat::Text) {
+        ctx.get_text().ok()
+    } else {
+        None
+    };
+    let html = if ctx.has(ContentFormat::Html) {
+        ctx.get_html().ok().filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let rtf = if ctx.has(ContentFormat::Rtf) {
+        ctx.get_rich_text().ok().filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    // 2. Structured RichText (non-empty text + HTML/RTF, e.g. Excel/WPS cells or rich documents)
+    // takes precedence over auxiliary preview bitmaps placed alongside it.
+    if prefer_rich_text_over_image(plain.as_deref(), html.as_deref(), rtf.as_deref()) {
+        let payload = ClipboardPayload::RichText {
+            plain: plain.unwrap_or_default(),
+            html,
+            rtf,
+        };
+        let hash = payload_hash(&payload);
+        return Some((payload, hash));
+    }
+
+    // 3. Pure Image data (screenshots, copied images, canvas exports).
     if ctx.has(ContentFormat::Image)
         && let Ok(img) = ctx.get_image()
         && !img.is_empty()
@@ -196,23 +222,7 @@ fn read_clipboard_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, S
         }
     }
 
-    // 3. Rich text (HTML / RTF) or Plain Text.
-    let plain = if ctx.has(ContentFormat::Text) {
-        ctx.get_text().ok()
-    } else {
-        None
-    };
-    let html = if ctx.has(ContentFormat::Html) {
-        ctx.get_html().ok().filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-    let rtf = if ctx.has(ContentFormat::Rtf) {
-        ctx.get_rich_text().ok().filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-
+    // 4. Plain Text or HTML/RTF without plain text.
     match (plain, html, rtf) {
         (Some(p), None, None) if !p.is_empty() => {
             let payload = ClipboardPayload::Text { plain: p };
@@ -263,4 +273,26 @@ fn payload_hash(payload: &ClipboardPayload) -> String {
         }
     }
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_rich_text_for_spreadsheet_cells_while_preserving_pure_screenshots() {
+        // Excel/WPS copies TSV plain text + HTML table + preview bitmap -> RichText wins
+        assert!(prefer_rich_text_over_image(
+            Some("A1\tB1\n10\t20"),
+            Some("<table><tr><td>A1</td><td>B1</td></tr></table>"),
+            None
+        ));
+        // Pure screenshot or "Copy Image" has no structured HTML+plain combo -> Image wins
+        assert!(!prefer_rich_text_over_image(None, None, None));
+        assert!(!prefer_rich_text_over_image(
+            Some(""),
+            Some("<img src='x'>"),
+            None
+        ));
+    }
 }

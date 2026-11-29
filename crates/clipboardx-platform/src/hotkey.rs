@@ -21,6 +21,25 @@ impl HotkeyService {
         compact_spec: &str,
         pause_spec: &str,
     ) -> Result<Self, PlatformError> {
+        Self::register_inner(toggle_spec, compact_spec, pause_spec, false)
+    }
+
+    /// Registers all three global hotkeys strictly, failing and rolling back if any slot is
+    /// duplicate or already claimed by another OS application.
+    pub fn register_strict(
+        toggle_spec: &str,
+        compact_spec: &str,
+        pause_spec: &str,
+    ) -> Result<Self, PlatformError> {
+        Self::register_inner(toggle_spec, compact_spec, pause_spec, true)
+    }
+
+    fn register_inner(
+        toggle_spec: &str,
+        compact_spec: &str,
+        pause_spec: &str,
+        strict_all: bool,
+    ) -> Result<Self, PlatformError> {
         let manager = GlobalHotKeyManager::new()
             .map_err(|err| PlatformError::Hotkey(format!("init hotkey manager failed: {err}")))?;
 
@@ -28,18 +47,48 @@ impl HotkeyService {
         let compact_hk = parse_hotkey(compact_spec)?;
         let pause_hk = parse_hotkey(pause_spec)?;
 
+        if toggle_hk.id() == compact_hk.id()
+            || toggle_hk.id() == pause_hk.id()
+            || compact_hk.id() == pause_hk.id()
+        {
+            return Err(PlatformError::Hotkey(
+                "duplicate shortcut assigned to multiple actions".to_owned(),
+            ));
+        }
+
         manager.register(toggle_hk).map_err(|err| {
             PlatformError::Hotkey(format!("register {toggle_spec} failed: {err}"))
         })?;
-        let _ = manager.register(compact_hk);
-        let _ = manager.register(pause_hk);
+        let mut registered = vec![toggle_hk];
+
+        match manager.register(compact_hk) {
+            Ok(()) => registered.push(compact_hk),
+            Err(err) if strict_all => {
+                let _ = manager.unregister_all(&registered);
+                return Err(PlatformError::Hotkey(format!(
+                    "register {compact_spec} failed: {err}"
+                )));
+            }
+            Err(_) => {}
+        }
+
+        match manager.register(pause_hk) {
+            Ok(()) => registered.push(pause_hk),
+            Err(err) if strict_all => {
+                let _ = manager.unregister_all(&registered);
+                return Err(PlatformError::Hotkey(format!(
+                    "register {pause_spec} failed: {err}"
+                )));
+            }
+            Err(_) => {}
+        }
 
         Ok(Self {
             manager,
             toggle_id: toggle_hk.id(),
             compact_id: compact_hk.id(),
             pause_id: pause_hk.id(),
-            registered: vec![toggle_hk, compact_hk, pause_hk],
+            registered,
         })
     }
 
@@ -178,6 +227,12 @@ impl HotkeyTriggerStateMachine {
         self.pressed_at = None;
         self.hold_session_active = false;
     }
+
+    /// Marks the panel as visible when opened via startup, tray icon, capsule click, or IPC wake,
+    /// without disturbing an active hotkey hold-to-peek session.
+    pub fn mark_shown(&mut self) {
+        self.visible = true;
+    }
 }
 
 /// Parses human-readable shortcut strings such as `"Alt+V"`, `"Ctrl+\\"`, `"Cmd+Shift+V"`.
@@ -235,9 +290,53 @@ fn parse_key_code(upper: &str) -> Option<Code> {
         "X" => Some(Code::KeyX),
         "Y" => Some(Code::KeyY),
         "Z" => Some(Code::KeyZ),
+        "0" | "DIGIT0" => Some(Code::Digit0),
+        "1" | "DIGIT1" => Some(Code::Digit1),
+        "2" | "DIGIT2" => Some(Code::Digit2),
+        "3" | "DIGIT3" => Some(Code::Digit3),
+        "4" | "DIGIT4" => Some(Code::Digit4),
+        "5" | "DIGIT5" => Some(Code::Digit5),
+        "6" | "DIGIT6" => Some(Code::Digit6),
+        "7" | "DIGIT7" => Some(Code::Digit7),
+        "8" | "DIGIT8" => Some(Code::Digit8),
+        "9" | "DIGIT9" => Some(Code::Digit9),
+        "F1" => Some(Code::F1),
+        "F2" => Some(Code::F2),
+        "F3" => Some(Code::F3),
+        "F4" => Some(Code::F4),
+        "F5" => Some(Code::F5),
+        "F6" => Some(Code::F6),
+        "F7" => Some(Code::F7),
+        "F8" => Some(Code::F8),
+        "F9" => Some(Code::F9),
+        "F10" => Some(Code::F10),
+        "F11" => Some(Code::F11),
+        "F12" => Some(Code::F12),
         "SPACE" => Some(Code::Space),
+        "TAB" => Some(Code::Tab),
+        "ENTER" | "RETURN" => Some(Code::Enter),
+        "BACKSPACE" => Some(Code::Backspace),
+        "INSERT" => Some(Code::Insert),
+        "DELETE" => Some(Code::Delete),
+        "HOME" => Some(Code::Home),
+        "END" => Some(Code::End),
+        "PAGEUP" => Some(Code::PageUp),
+        "PAGEDOWN" => Some(Code::PageDown),
+        "UP" | "ARROWUP" => Some(Code::ArrowUp),
+        "DOWN" | "ARROWDOWN" => Some(Code::ArrowDown),
+        "LEFT" | "ARROWLEFT" => Some(Code::ArrowLeft),
+        "RIGHT" | "ARROWRIGHT" => Some(Code::ArrowRight),
         "\\" | "BACKSLASH" => Some(Code::Backslash),
         "`" | "BACKQUOTE" => Some(Code::Backquote),
+        "-" | "MINUS" => Some(Code::Minus),
+        "=" | "EQUAL" => Some(Code::Equal),
+        "[" | "BRACKETLEFT" => Some(Code::BracketLeft),
+        "]" | "BRACKETRIGHT" => Some(Code::BracketRight),
+        ";" | "SEMICOLON" => Some(Code::Semicolon),
+        "'" | "QUOTE" => Some(Code::Quote),
+        "," | "COMMA" => Some(Code::Comma),
+        "." | "PERIOD" => Some(Code::Period),
+        "/" | "SLASH" => Some(Code::Slash),
         _ => None,
     }
 }
@@ -249,11 +348,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_default_shortcuts() {
+    fn parses_default_and_extended_shortcuts() {
         assert!(parse_hotkey("Alt+V").is_ok());
         assert!(parse_hotkey("Ctrl+\\").is_ok());
         assert!(parse_hotkey("Ctrl+Alt+P").is_ok());
         assert!(parse_hotkey("Cmd+Shift+V").is_ok());
+        assert!(parse_hotkey("Ctrl+Shift+1").is_ok());
+        assert!(parse_hotkey("Alt+F8").is_ok());
+        assert!(parse_hotkey("Ctrl+Shift+;").is_ok());
+        assert!(parse_hotkey("Alt+Insert").is_ok());
+        assert!(parse_hotkey("Ctrl+PageDown").is_ok());
     }
 
     #[test]
@@ -309,6 +413,19 @@ mod tests {
                 260,
                 t1 + Duration::from_millis(400)
             ),
+            TriggerOutcome::Hide
+        );
+        assert!(!sm.is_visible());
+    }
+
+    #[test]
+    fn mark_shown_allows_first_hotkey_press_to_hide_startup_panel() {
+        let mut sm = HotkeyTriggerStateMachine::new();
+        sm.mark_shown();
+        assert!(sm.is_visible());
+        assert!(!sm.needs_modifier_polling());
+        assert_eq!(
+            sm.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, Instant::now()),
             TriggerOutcome::Hide
         );
         assert!(!sm.is_visible());

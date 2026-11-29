@@ -23,13 +23,17 @@ use crate::theme::{
 pub type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type AppAction = Rc<dyn Fn(&mut App)>;
 pub type StringAction = Rc<dyn Fn(String)>;
+pub type SnippetCopyAction = Rc<dyn Fn(SharedString, String, &mut App)>;
+pub type SaveImageAction = Rc<dyn Fn(ClipItemId, &mut App)>;
 
 /// Actions emitted from interactive buttons inside the right preview pane.
 #[derive(Clone)]
 pub struct PreviewCallbacks {
     pub on_copy: Rc<dyn Fn(ClipItemId, bool)>,
-    pub on_copy_snippet: StringAction,
+    pub on_copy_snippet: SnippetCopyAction,
     pub on_open_url: StringAction,
+    pub on_reveal_file: StringAction,
+    pub on_save_image: SaveImageAction,
     pub on_toggle_image_scale: AppAction,
     pub on_run_ocr: Rc<dyn Fn(ClipItemId)>,
     pub on_toggle_pin: Rc<dyn Fn(ClipItemId)>,
@@ -54,6 +58,7 @@ pub enum SyntaxTokenKind {
 pub struct PreparedPreview {
     pub item_id: ClipItemId,
     pub char_count: usize,
+    pub line_count: usize,
     pub image_dims: (u64, u64),
     pub color_hex: String,
     pub color_formats: Option<ColorFormats>,
@@ -72,7 +77,9 @@ pub struct PreparedPreview {
     pub code_tokens: Vec<(Range<usize>, SyntaxTokenKind)>,
     pub code_total_lines: usize,
     pub code_line_numbers: String,
+    pub code_gutter_width: f32,
     pub plain_truncated: String,
+    pub base64_decoded_full: Option<String>,
     pub base64_decoded_truncated: String,
     pub base64_raw_truncated: String,
 }
@@ -85,17 +92,22 @@ impl PreparedPreview {
             meta["width"].as_u64().unwrap_or(0),
             meta["height"].as_u64().unwrap_or(0),
         );
-        let char_count = if matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
-            && item.summary.subtype != SmartSubtype::Color
-        {
-            item.full_text.chars().count()
-        } else {
-            0
-        };
+        let (char_count, line_count) =
+            if matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
+                && item.summary.subtype != SmartSubtype::Color
+            {
+                (
+                    item.full_text.chars().count(),
+                    item.full_text.lines().count().max(1),
+                )
+            } else {
+                (0, 1)
+            };
 
         let mut prep = Self {
             item_id: item.summary.id,
             char_count,
+            line_count,
             image_dims,
             color_hex: String::new(),
             color_formats: None,
@@ -114,7 +126,9 @@ impl PreparedPreview {
             code_tokens: Vec::new(),
             code_total_lines: 1,
             code_line_numbers: String::new(),
+            code_gutter_width: 18.0,
             plain_truncated: String::new(),
+            base64_decoded_full: None,
             base64_decoded_truncated: String::new(),
             base64_raw_truncated: String::new(),
         };
@@ -132,9 +146,9 @@ impl PreparedPreview {
                     .unwrap_or_else(|| item.full_text.lines().map(str::to_owned).collect());
                 prep.file_entries = paths
                     .into_iter()
-                    .take(7)
-                    .map(|p| {
-                        let exists = Path::new(&p).exists();
+                    .enumerate()
+                    .map(|(idx, p)| {
+                        let exists = idx < 128 && Path::new(&p).exists();
                         (p, exists)
                     })
                     .collect();
@@ -152,13 +166,13 @@ impl PreparedPreview {
                     let raw_url = item.full_text.trim();
                     prep.url_clean = strip_tracking_params(raw_url);
                     prep.url_parts = Some(parse_url_parts(raw_url));
-                    prep.url_truncated = truncate_lines(raw_url, 4);
+                    prep.url_truncated = truncate_preview_block(raw_url, 80, 8_000);
                 }
                 SmartSubtype::Jwt => {
                     let decoded = decode_jwt(item.full_text.trim());
                     prep.jwt_header_compact = decoded.header.replace('\n', " ");
                     prep.jwt_header_tokens = tokenize_syntax(&prep.jwt_header_compact, true);
-                    prep.jwt_payload_vis = truncate_lines(&decoded.payload, 7);
+                    prep.jwt_payload_vis = truncate_preview_block(&decoded.payload, 200, 16_000);
                     prep.jwt_payload_tokens = tokenize_syntax(&prep.jwt_payload_vis, true);
                     prep.jwt_parts = Some(decoded);
                 }
@@ -167,10 +181,13 @@ impl PreparedPreview {
                 }
                 SmartSubtype::Base64 => {
                     let raw = item.full_text.trim();
-                    let decoded = decode_base64_utf8(raw)
-                        .unwrap_or_else(|| "<binary base64 payload>".to_owned());
-                    prep.base64_decoded_truncated = truncate_lines(&decoded, 10);
-                    prep.base64_raw_truncated = truncate_lines(raw, 2);
+                    let decoded_opt = decode_base64_utf8(raw);
+                    let decoded_display =
+                        decoded_opt.as_deref().unwrap_or("<binary base64 payload>");
+                    prep.base64_decoded_truncated =
+                        truncate_preview_block(decoded_display, 200, 16_000);
+                    prep.base64_decoded_full = decoded_opt;
+                    prep.base64_raw_truncated = truncate_preview_block(raw, 4, 600);
                 }
                 SmartSubtype::Json | SmartSubtype::Code => {
                     let is_json = item.summary.subtype == SmartSubtype::Json;
@@ -181,8 +198,9 @@ impl PreparedPreview {
                     } else {
                         item.full_text.clone()
                     };
-                    let visible = truncate_lines(&formatted, 13);
+                    let visible = truncate_preview_block(&formatted, 400, 32_000);
                     let vis_lines = visible.lines().count().max(1);
+                    prep.code_gutter_width = line_number_gutter_width(vis_lines);
                     prep.code_line_numbers = (1..=vis_lines)
                         .map(|n| n.to_string())
                         .collect::<Vec<_>>()
@@ -193,11 +211,23 @@ impl PreparedPreview {
                     prep.code_formatted = formatted;
                 }
                 SmartSubtype::Plain => {
-                    prep.plain_truncated = truncate_lines(&item.full_text, 13);
+                    prep.plain_truncated = truncate_preview_block(&item.full_text, 500, 24_000);
                 }
             },
         }
         prep
+    }
+}
+
+pub(crate) fn line_number_gutter_width(max_line: usize) -> f32 {
+    if max_line >= 10_000 {
+        38.0
+    } else if max_line >= 1_000 {
+        31.0
+    } else if max_line >= 100 {
+        24.0
+    } else {
+        18.0
     }
 }
 
@@ -211,6 +241,8 @@ pub struct PreviewRenderProps<'a> {
     pub group_name: Option<&'a str>,
     pub copied_badge: Option<&'a str>,
     pub native_ocr_tag: &'a str,
+    pub ocr_running: bool,
+    pub search_query: &'a str,
 }
 
 /// Renders the right-side preview surface (`bg/surface`, radius `12px`,
@@ -286,6 +318,7 @@ pub fn render_preview_card(
         prep,
         props.group_name,
         props.image_actual_size,
+        props.copied_badge,
         palette,
         callbacks,
     );
@@ -296,14 +329,16 @@ pub fn render_preview_card(
         props.image_actual_size,
         props.copied_badge,
         props.native_ocr_tag,
+        props.ocr_running,
+        props.search_query,
         palette,
         callbacks,
     );
-    let bottom_actions = render_clean_action_bar(item, palette, callbacks);
 
+    let bottom_actions = render_clean_action_bar(item, palette, callbacks);
     div()
         .size_full()
-        .rounded(px(12.0))
+        .rounded(px(clipboardx_model::LayoutSpec::RIGHT_SURFACE_RADIUS))
         .bg(palette.bg_surface)
         .overflow_hidden()
         .pt(px(14.0))
@@ -326,6 +361,8 @@ fn render_main_section(
     image_actual_size: bool,
     copied_badge: Option<&str>,
     native_ocr_tag: &str,
+    ocr_running: bool,
+    search_query: &str,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -335,11 +372,19 @@ fn render_main_section(
             prep,
             image_preview,
             image_actual_size,
+            copied_badge,
             native_ocr_tag,
+            ocr_running,
             palette,
             callbacks,
         ),
-        ClipKind::Files => render_files_main(prep, palette, &callbacks.on_copy_snippet),
+        ClipKind::Files => render_files_main(
+            prep,
+            copied_badge,
+            palette,
+            &callbacks.on_copy_snippet,
+            &callbacks.on_reveal_file,
+        ),
         ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
             SmartSubtype::Color => {
                 render_color_main(prep, copied_badge, palette, &callbacks.on_copy_snippet)
@@ -347,19 +392,32 @@ fn render_main_section(
             SmartSubtype::Url => render_url_main(
                 item,
                 prep,
+                copied_badge,
                 palette,
                 &callbacks.on_copy_snippet,
                 &callbacks.on_open_url,
             ),
-            SmartSubtype::Jwt => render_jwt_main(prep, palette, &callbacks.on_copy_snippet),
-            SmartSubtype::Timestamp => {
-                render_timestamp_main(item, prep, palette, &callbacks.on_copy_snippet)
+            SmartSubtype::Jwt => {
+                render_jwt_main(prep, copied_badge, palette, &callbacks.on_copy_snippet)
             }
-            SmartSubtype::Base64 => render_base64_main(prep, image_preview, palette),
-            SmartSubtype::Json | SmartSubtype::Code => {
-                render_code_main(item, prep, palette, &callbacks.on_copy_snippet)
+            SmartSubtype::Timestamp => render_timestamp_main(
+                item,
+                prep,
+                copied_badge,
+                palette,
+                &callbacks.on_copy_snippet,
+            ),
+            SmartSubtype::Base64 => render_base64_main(
+                prep,
+                image_preview,
+                copied_badge,
+                palette,
+                &callbacks.on_copy_snippet,
+            ),
+            SmartSubtype::Json | SmartSubtype::Code => render_code_main(item, prep, palette),
+            SmartSubtype::Plain => {
+                render_plain_text_main(item, prep, copied_badge, search_query, palette, callbacks)
             }
-            SmartSubtype::Plain => render_plain_text_main(item, prep, palette, callbacks),
         },
     }
 }
@@ -369,7 +427,7 @@ fn render_color_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
     palette: &ThemePalette,
-    on_copy_snippet: &StringAction,
+    on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
     let hex_str = &prep.color_hex;
     let swatch_bg = parse_hex_str_hsla(hex_str).unwrap_or(palette.accent_blue);
@@ -401,23 +459,33 @@ fn render_color_main(
     for (idx, (key, val)) in rows.into_iter().enumerate() {
         let cb = Rc::clone(on_copy_snippet);
         let val_copy = val.clone();
+        let row_key = SharedString::from(format!("color-row-{idx}"));
+        let row_key_click = row_key.clone();
         let is_first = idx == 0;
-        let show_copied = copied_badge.is_some() && is_first;
+        let show_copied = copied_badge == Some(row_key.as_ref());
         formats = formats.child(
             div()
-                .id(SharedString::from(format!("color-row-{idx}")))
+                .id(row_key)
                 .cursor_pointer()
                 .w_full()
                 .h(px(27.0))
                 .rounded(px(7.0))
-                .bg(if is_first {
+                .bg(if show_copied {
+                    palette.accent_green_soft
+                } else if is_first {
                     palette.bg_elevated
                 } else {
                     gpui_kit::transparent_black()
                 })
-                .hover(|s| s.bg(palette.bg_elevated))
+                .hover(|s| {
+                    if show_copied {
+                        s
+                    } else {
+                        s.bg(palette.bg_elevated)
+                    }
+                })
                 .px(px(10.0))
-                .on_click(move |_, _, _| cb(val_copy.clone()))
+                .on_click(move |_, _, cx| cb(row_key_click.clone(), val_copy.clone(), cx))
                 .flex()
                 .items_center()
                 .gap(px(10.0))
@@ -454,12 +522,12 @@ fn render_color_main(
                             FontWeight::NORMAL
                         })
                         .text_color(if show_copied {
-                            palette.accent_blue
+                            palette.accent_green
                         } else {
                             palette.text_muted
                         })
                         .child(if show_copied {
-                            t!("preview.copied").to_string()
+                            format!("{} ✓", t!("preview.copied"))
                         } else {
                             t!("preview.copy").to_string()
                         }),
@@ -531,14 +599,16 @@ fn render_color_main(
 /// Renders the decoded JWT preview layout: status strip and three sunken code sections.
 fn render_jwt_main(
     prep: &PreparedPreview,
+    copied_badge: Option<&str>,
     palette: &ThemePalette,
-    on_copy_snippet: &StringAction,
+    on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
     let Some(decoded) = prep.jwt_parts.as_ref() else {
         return div().into_any_element();
     };
     let copy_payload = decoded.payload.clone();
     let cb = Rc::clone(on_copy_snippet);
+    let json_copied = copied_badge == Some("jwt-copy-json");
 
     let status_pill = match decoded.is_expired {
         Some(false) => div()
@@ -550,7 +620,7 @@ fn render_jwt_main(
             .line_height(px(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.accent_green)
-            .child("● 有效"),
+            .child(t!("preview.jwt_valid").to_string()),
         Some(true) => div()
             .px(px(7.0))
             .py(px(2.0))
@@ -560,7 +630,7 @@ fn render_jwt_main(
             .line_height(px(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.accent_red)
-            .child("● 已过期"),
+            .child(t!("preview.jwt_expired").to_string()),
         None => div()
             .px(px(7.0))
             .py(px(2.0))
@@ -617,14 +687,38 @@ fn render_jwt_main(
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded(px(5.0))
-                        .bg(palette.bg_elevated)
-                        .hover(|s| s.bg(palette.bg_hover))
+                        .bg(if json_copied {
+                            palette.accent_green_soft
+                        } else {
+                            palette.bg_elevated
+                        })
+                        .hover(|s| {
+                            if json_copied {
+                                s
+                            } else {
+                                s.bg(palette.bg_hover)
+                            }
+                        })
                         .text_size(px(10.0))
                         .line_height(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_secondary)
-                        .on_click(move |_, _, _| cb(copy_payload.clone()))
-                        .child("复制 JSON"),
+                        .text_color(if json_copied {
+                            palette.accent_green
+                        } else {
+                            palette.text_secondary
+                        })
+                        .on_click(move |_, _, cx| {
+                            cb(
+                                SharedString::from("jwt-copy-json"),
+                                copy_payload.clone(),
+                                cx,
+                            )
+                        })
+                        .child(if json_copied {
+                            format!("{} ✓", t!("preview.copied"))
+                        } else {
+                            t!("preview.copy_json").to_string()
+                        }),
                 ),
         )
         .child(
@@ -680,9 +774,10 @@ fn render_jwt_main(
                 )
                 .child(
                     div()
+                        .id("jwt-payload-scroll")
                         .flex_1()
                         .min_h_0()
-                        .overflow_hidden()
+                        .overflow_y_scroll()
                         .font_family(mono_font_family())
                         .text_size(px(11.0))
                         .line_height(px(14.0))
@@ -723,12 +818,15 @@ fn render_jwt_main(
 }
 
 /// Renders the image preview canvas well and the secondary scrollable OCR card.
+#[allow(clippy::too_many_arguments)]
 fn render_image_main(
     item: &ClipItem,
     prep: &PreparedPreview,
     image_preview: Option<Arc<Image>>,
     actual_size: bool,
+    copied_badge: Option<&str>,
     native_ocr_tag: &str,
+    ocr_running: bool,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -739,6 +837,7 @@ fn render_image_main(
     let ocr_text = item.summary.ocr_text.trim().to_owned();
     let has_ocr = !ocr_text.is_empty();
     let ocr_char_count = ocr_text.chars().count();
+    let ocr_copied = copied_badge == Some("img-copy-ocr-btn");
 
     let canvas_caption = if w > 0 && h > 0 {
         format!("{w} × {h} · PNG")
@@ -786,17 +885,32 @@ fn render_image_main(
                                 .max_h(px(134.0))
                                 .object_fit(ObjectFit::Contain);
                         }
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(image_el)
+                            .into_any_element()
+                    } else {
+                        if w > 0 && h > 0 {
+                            image_el = image_el.w(px(w as f32)).h(px(h as f32));
+                        }
+                        div()
+                            .id("preview-img-actual-scroll")
+                            .flex_1()
+                            .w_full()
+                            .min_h_0()
+                            .overflow_scroll()
+                            .flex()
+                            .items_start()
+                            .justify_center()
+                            .child(image_el)
+                            .into_any_element()
                     }
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(image_el)
-                        .into_any_element()
                 } else {
                     div()
                         .flex_1()
@@ -874,14 +988,51 @@ fn render_image_main(
                                 .px(px(8.0))
                                 .py(px(2.0))
                                 .rounded(px(5.0))
-                                .bg(palette.bg_elevated)
-                                .hover(|s| s.bg(palette.bg_hover))
+                                .bg(if ocr_copied {
+                                    palette.accent_green_soft
+                                } else {
+                                    palette.bg_elevated
+                                })
+                                .hover(|s| {
+                                    if ocr_copied {
+                                        s
+                                    } else {
+                                        s.bg(palette.bg_hover)
+                                    }
+                                })
                                 .text_size(px(10.0))
                                 .line_height(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_secondary)
-                                .on_click(move |_, _, _| copy_ocr_cb(text_for_copy.clone()))
-                                .child(t!("preview.ocr_copy").to_string())
+                                .text_color(if ocr_copied {
+                                    palette.accent_green
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .on_click(move |_, _, cx| {
+                                    copy_ocr_cb(
+                                        SharedString::from("img-copy-ocr-btn"),
+                                        text_for_copy.clone(),
+                                        cx,
+                                    )
+                                })
+                                .child(if ocr_copied {
+                                    format!("{} ✓", t!("preview.copied"))
+                                } else {
+                                    t!("preview.ocr_copy").to_string()
+                                })
+                                .into_any_element()
+                        } else if ocr_running {
+                            div()
+                                .id("img-ocr-running-chip")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(palette.accent_purple_soft)
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_purple)
+                                .child(t!("preview.ocr_running").to_string())
                                 .into_any_element()
                         } else {
                             div()
@@ -915,11 +1066,15 @@ fn render_image_main(
                         .line_height(px(16.0))
                         .text_color(if has_ocr {
                             palette.text_primary
+                        } else if ocr_running {
+                            palette.accent_purple
                         } else {
                             palette.text_muted
                         })
                         .child(if has_ocr {
                             ocr_text
+                        } else if ocr_running {
+                            t!("preview.ocr_running").to_string()
                         } else {
                             t!("preview.ocr_empty").to_string()
                         }),
@@ -930,10 +1085,13 @@ fn render_image_main(
 
 fn render_files_main(
     prep: &PreparedPreview,
+    copied_badge: Option<&str>,
     palette: &ThemePalette,
-    on_copy_snippet: &StringAction,
+    on_copy_snippet: &SnippetCopyAction,
+    on_reveal_file: &StringAction,
 ) -> AnyElement {
     let mut list = div()
+        .id("preview-files-scroll")
         .size_full()
         .rounded(px(8.0))
         .bg(palette.bg_code)
@@ -941,23 +1099,39 @@ fn render_files_main(
         .flex()
         .flex_col()
         .gap(px(5.0))
-        .overflow_hidden();
+        .overflow_y_scroll();
 
     for (idx, (path, exists)) in prep.file_entries.iter().enumerate() {
         let exists = *exists;
         let cb = Rc::clone(on_copy_snippet);
+        let reveal_cb = Rc::clone(on_reveal_file);
         let path_copy = path.clone();
+        let path_reveal = path.clone();
+        let row_key = SharedString::from(format!("file-row-{idx}"));
+        let row_key_click = row_key.clone();
+        let show_copied = copied_badge == Some(row_key.as_ref());
         list = list.child(
             div()
-                .id(SharedString::from(format!("file-row-{idx}")))
+                .id(row_key)
                 .cursor_pointer()
                 .w_full()
+                .flex_shrink_0()
                 .rounded(px(7.0))
-                .bg(palette.bg_elevated)
-                .hover(|s| s.bg(palette.bg_hover))
+                .bg(if show_copied {
+                    palette.accent_green_soft
+                } else {
+                    palette.bg_elevated
+                })
+                .hover(|s| {
+                    if show_copied {
+                        s
+                    } else {
+                        s.bg(palette.bg_hover)
+                    }
+                })
                 .px(px(9.0))
                 .py(px(5.0))
-                .on_click(move |_, _, _| cb(path_copy.clone()))
+                .on_click(move |_, _, cx| cb(row_key_click.clone(), path_copy.clone(), cx))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
@@ -1000,7 +1174,41 @@ fn render_files_main(
                         })
                         .truncate()
                         .child(path.clone()),
-                ),
+                )
+                .when(show_copied, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent_green)
+                            .child(format!("{} ✓", t!("preview.copied"))),
+                    )
+                })
+                .when(exists && !show_copied, |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("file-reveal-{idx}")))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(palette.bg_surface)
+                            .hover(|s| {
+                                s.bg(palette.accent_blue_soft)
+                                    .text_color(palette.accent_blue)
+                            })
+                            .text_size(px(9.5))
+                            .line_height(px(12.0))
+                            .text_color(palette.text_secondary)
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                reveal_cb(path_reveal.clone());
+                            })
+                            .child(t!("preview.reveal_file").to_string()),
+                    )
+                }),
         );
     }
 
@@ -1010,8 +1218,9 @@ fn render_files_main(
 fn render_url_main(
     item: &ClipItem,
     prep: &PreparedPreview,
+    copied_badge: Option<&str>,
     palette: &ThemePalette,
-    on_copy_snippet: &StringAction,
+    on_copy_snippet: &SnippetCopyAction,
     _on_open_url: &StringAction,
 ) -> AnyElement {
     let raw_url = item.full_text.trim().to_owned();
@@ -1020,9 +1229,12 @@ fn render_url_main(
         .clone()
         .unwrap_or_else(|| parse_url_parts(&raw_url));
     let mut query_list = div().w_full().flex().flex_col().gap(px(5.0));
-    for (idx, (k, v)) in parsed.params.iter().take(4).enumerate() {
+    for (idx, (k, v)) in parsed.params.iter().enumerate() {
         let cb = Rc::clone(on_copy_snippet);
         let v_copy = v.clone();
+        let row_key = SharedString::from(format!("url-param-{idx}"));
+        let row_key_click = row_key.clone();
+        let show_copied = copied_badge == Some(row_key.as_ref());
         let is_tracking = k.starts_with("utm_")
             || matches!(
                 k.to_ascii_lowercase().as_str(),
@@ -1030,15 +1242,26 @@ fn render_url_main(
             );
         query_list = query_list.child(
             div()
-                .id(SharedString::from(format!("url-param-{idx}")))
+                .id(row_key)
                 .cursor_pointer()
                 .w_full()
+                .flex_shrink_0()
                 .rounded(px(7.0))
-                .bg(palette.bg_elevated)
-                .hover(|s| s.bg(palette.bg_hover))
+                .bg(if show_copied {
+                    palette.accent_green_soft
+                } else {
+                    palette.bg_elevated
+                })
+                .hover(|s| {
+                    if show_copied {
+                        s
+                    } else {
+                        s.bg(palette.bg_hover)
+                    }
+                })
                 .px(px(10.0))
                 .py(px(6.0))
-                .on_click(move |_, _, _| cb(v_copy.clone()))
+                .on_click(move |_, _, cx| cb(row_key_click.clone(), v_copy.clone(), cx))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1063,14 +1286,18 @@ fn render_url_main(
                         .font_family(mono_font_family())
                         .text_size(px(10.0))
                         .line_height(px(14.0))
-                        .text_color(if is_tracking {
+                        .text_color(if show_copied {
+                            palette.accent_green
+                        } else if is_tracking {
                             palette.text_muted
                         } else {
                             palette.text_primary
                         })
                         .truncate()
                         .text_right()
-                        .child(if is_tracking {
+                        .child(if show_copied {
+                            format!("{} ✓", t!("preview.copied"))
+                        } else if is_tracking {
                             format!("{v} · 可净化")
                         } else {
                             v.clone()
@@ -1080,13 +1307,16 @@ fn render_url_main(
     }
 
     div()
+        .id("preview-url-scroll")
         .size_full()
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(px(8.0))
         .child(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .rounded(px(9.0))
                 .bg(palette.bg_code)
                 .px(px(12.0))
@@ -1139,6 +1369,7 @@ fn render_url_main(
             el.child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .px(px(2.0))
                     .flex()
                     .items_center()
@@ -1149,7 +1380,7 @@ fn render_url_main(
                             .line_height(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_muted)
-                            .child("查询参数（单击任意项复制值）"),
+                            .child(t!("preview.url_params_title").to_string()),
                     )
                     .child(
                         div()
@@ -1167,36 +1398,58 @@ fn render_url_main(
 fn render_timestamp_main(
     item: &ClipItem,
     prep: &PreparedPreview,
+    copied_badge: Option<&str>,
     palette: &ThemePalette,
-    on_copy_snippet: &StringAction,
+    on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
     let info = prep
         .timestamp_formats
         .clone()
         .unwrap_or_else(|| format_unix_timestamp(item.full_text.trim()));
     let rows = [
-        ("ISO 8601 (UTC)", info.iso_utc),
-        ("Seconds", info.seconds),
-        ("Milliseconds", info.millis),
+        (t!("preview.local_time").to_string(), info.iso_local),
+        ("ISO 8601 (UTC)".to_owned(), info.iso_utc),
+        ("Seconds".to_owned(), info.seconds),
+        ("Milliseconds".to_owned(), info.millis),
     ];
 
-    let mut list = div().size_full().flex().flex_col().gap(px(6.0));
+    let mut list = div()
+        .id("preview-ts-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
 
     for (idx, (label, val)) in rows.into_iter().enumerate() {
         let cb = Rc::clone(on_copy_snippet);
         let val_copy = val.clone();
+        let row_key = SharedString::from(format!("ts-row-{idx}"));
+        let row_key_click = row_key.clone();
+        let show_copied = copied_badge == Some(row_key.as_ref());
         list = list.child(
             div()
-                .id(SharedString::from(format!("ts-row-{idx}")))
+                .id(row_key)
                 .cursor_pointer()
                 .w_full()
+                .flex_shrink_0()
                 .rounded(px(7.0))
-                .bg(palette.bg_elevated)
-                .hover(|s| s.bg(palette.bg_hover))
+                .bg(if show_copied {
+                    palette.accent_green_soft
+                } else {
+                    palette.bg_elevated
+                })
+                .hover(|s| {
+                    if show_copied {
+                        s
+                    } else {
+                        s.bg(palette.bg_hover)
+                    }
+                })
                 .pl(px(10.0))
                 .pr(px(6.0))
                 .py(px(6.0))
-                .on_click(move |_, _, _| cb(val_copy.clone()))
+                .on_click(move |_, _, cx| cb(row_key_click.clone(), val_copy.clone(), cx))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1231,8 +1484,16 @@ fn render_timestamp_main(
                                 .bg(palette.bg_surface)
                                 .text_size(px(10.0))
                                 .line_height(px(13.0))
-                                .text_color(palette.text_secondary)
-                                .child(t!("preview.copy").to_string()),
+                                .text_color(if show_copied {
+                                    palette.accent_green
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .child(if show_copied {
+                                    format!("{} ✓", t!("preview.copied"))
+                                } else {
+                                    t!("preview.copy").to_string()
+                                }),
                         ),
                 ),
         );
@@ -1244,7 +1505,9 @@ fn render_timestamp_main(
 fn render_base64_main(
     prep: &PreparedPreview,
     inline_image: Option<Arc<Image>>,
+    copied_badge: Option<&str>,
     palette: &ThemePalette,
+    on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
     if let Some(decoded_img) = inline_image {
         return div()
@@ -1287,19 +1550,85 @@ fn render_base64_main(
             .into_any_element();
     }
 
+    let decoded_copied = copied_badge == Some("base64-copy-decoded");
+    let copy_cb = Rc::clone(on_copy_snippet);
+    let full_decoded = prep.base64_decoded_full.clone();
+
     div()
         .size_full()
         .flex()
         .flex_col()
         .gap(px(8.0))
+        .when_some(full_decoded, |el, decoded_str| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(palette.accent_purple_soft)
+                            .font_family(mono_font_family())
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette.accent_purple)
+                            .child("UTF-8 DECODED"),
+                    )
+                    .child(
+                        div()
+                            .id("base64-copy-decoded")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if decoded_copied {
+                                palette.accent_green_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .hover(|s| {
+                                if decoded_copied {
+                                    s
+                                } else {
+                                    s.bg(palette.bg_hover)
+                                }
+                            })
+                            .text_size(px(10.0))
+                            .line_height(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if decoded_copied {
+                                palette.accent_green
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(move |_, _, cx| {
+                                copy_cb(
+                                    SharedString::from("base64-copy-decoded"),
+                                    decoded_str.clone(),
+                                    cx,
+                                )
+                            })
+                            .child(if decoded_copied {
+                                format!("{} ✓", t!("preview.copied"))
+                            } else {
+                                t!("preview.copy_decoded").to_string()
+                            }),
+                    ),
+            )
+        })
         .child(
             div()
+                .id("base64-decoded-scroll")
                 .flex_1()
                 .min_h_0()
                 .rounded(px(8.0))
                 .bg(palette.bg_code)
                 .p(px(9.0))
-                .overflow_hidden()
+                .overflow_y_scroll()
                 .font_family(mono_font_family())
                 .text_size(px(11.0))
                 .line_height(px(15.0))
@@ -1308,6 +1637,7 @@ fn render_base64_main(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .rounded(px(8.0))
                 .bg(palette.bg_elevated)
                 .p(px(8.0))
@@ -1320,12 +1650,7 @@ fn render_base64_main(
         .into_any_element()
 }
 
-fn render_code_main(
-    item: &ClipItem,
-    prep: &PreparedPreview,
-    palette: &ThemePalette,
-    _on_copy_snippet: &StringAction,
-) -> AnyElement {
+fn render_code_main(item: &ClipItem, prep: &PreparedPreview, palette: &ThemePalette) -> AnyElement {
     let lang = item
         .summary
         .detected_lang
@@ -1335,6 +1660,7 @@ fn render_code_main(
     let is_json = item.summary.subtype == SmartSubtype::Json;
     let visible = prep.code_visible.clone();
     let line_numbers = prep.code_line_numbers.clone();
+    let gutter_w = prep.code_gutter_width;
     let highlights = tokens_to_highlights(&prep.code_tokens, palette);
     let badge_text = if is_json {
         "JSON · UTF-8".to_owned()
@@ -1354,6 +1680,7 @@ fn render_code_main(
         .gap(px(7.0))
         .child(
             div()
+                .id("preview-code-scroll")
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -1361,12 +1688,13 @@ fn render_code_main(
                 .bg(palette.bg_code)
                 .px(px(10.0))
                 .py(px(9.0))
-                .overflow_hidden()
+                .overflow_y_scroll()
                 .flex()
+                .items_start()
                 .gap(px(9.0))
                 .child(
                     div()
-                        .w(px(18.0))
+                        .w(px(gutter_w))
                         .flex_shrink_0()
                         .font_family(mono_font_family())
                         .text_size(px(10.0))
@@ -1379,7 +1707,6 @@ fn render_code_main(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
                         .font_family(mono_font_family())
                         .text_size(px(11.0))
                         .line_height(px(16.0))
@@ -1390,6 +1717,7 @@ fn render_code_main(
         .child(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .px(px(2.0))
                 .flex()
                 .items_center()
@@ -1429,12 +1757,17 @@ fn render_code_main(
 fn render_plain_text_main(
     item: &ClipItem,
     prep: &PreparedPreview,
+    copied_badge: Option<&str>,
+    search_query: &str,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
-    let id = item.summary.id;
-    let on_copy_plain = Rc::clone(&callbacks.on_copy);
+    let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
+    let plain_full = item.full_text.clone();
+    let plain_copied = copied_badge == Some("plain-copy-btn");
     let is_rtf = item.summary.kind == ClipKind::RichText;
+    let body_text = prep.plain_truncated.clone();
+    let highlights = build_query_highlights(&body_text, search_query, palette);
 
     div()
         .size_full()
@@ -1445,6 +1778,7 @@ fn render_plain_text_main(
             el.child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1467,17 +1801,42 @@ fn render_plain_text_main(
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(5.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
+                            .bg(if plain_copied {
+                                palette.accent_green_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .hover(|s| {
+                                if plain_copied {
+                                    s
+                                } else {
+                                    s.bg(palette.bg_hover)
+                                }
+                            })
                             .text_size(px(10.0))
-                            .text_color(palette.text_secondary)
-                            .on_click(move |_, _, _| on_copy_plain(id, true))
-                            .child(t!("footer.paste_plain").to_string()),
+                            .text_color(if plain_copied {
+                                palette.accent_green
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(move |_, _, cx| {
+                                on_copy_snippet(
+                                    SharedString::from("plain-copy-btn"),
+                                    plain_full.clone(),
+                                    cx,
+                                )
+                            })
+                            .child(if plain_copied {
+                                format!("{} ✓", t!("preview.copied"))
+                            } else {
+                                t!("footer.paste_plain").to_string()
+                            }),
                     ),
             )
         })
         .child(
             div()
+                .id("preview-plain-scroll")
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -1485,21 +1844,29 @@ fn render_plain_text_main(
                 .bg(palette.bg_code)
                 .px(px(10.0))
                 .py(px(9.0))
-                .overflow_hidden()
+                .overflow_y_scroll()
                 .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(palette.text_primary)
-                .child(prep.plain_truncated.clone()),
+                .child(if highlights.is_empty() {
+                    StyledText::new(body_text).into_any_element()
+                } else {
+                    StyledText::new(body_text)
+                        .with_highlights(highlights)
+                        .into_any_element()
+                }),
         )
         .into_any_element()
 }
 
 /// Renders the top metadata header with type indicator, title/alias, group tag, and utility action.
+#[allow(clippy::too_many_arguments)]
 fn render_clean_top_meta(
     item: &ClipItem,
     prep: &PreparedPreview,
     group_name: Option<&str>,
     image_actual_size: bool,
+    copied_badge: Option<&str>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -1539,6 +1906,9 @@ fn render_clean_top_meta(
     let utility_chip: Option<AnyElement> = match summary.kind {
         ClipKind::Image => {
             let toggle_cb = Rc::clone(&callbacks.on_toggle_image_scale);
+            let save_cb = Rc::clone(&callbacks.on_save_image);
+            let img_id = summary.id;
+            let img_saved = copied_badge == Some("top-img-save-chip");
             let label = if image_actual_size {
                 t!("preview.actual_scale").to_string()
             } else {
@@ -1546,19 +1916,53 @@ fn render_clean_top_meta(
             };
             Some(
                 div()
-                    .id("top-img-scale-chip")
-                    .cursor_pointer()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .bg(palette.bg_elevated)
-                    .hover(|s| s.bg(palette.bg_hover))
-                    .text_size(px(9.0))
-                    .line_height(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_secondary)
-                    .on_click(move |_, _, cx| toggle_cb(cx))
-                    .child(label)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("top-img-scale-chip")
+                            .cursor_pointer()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(palette.bg_elevated)
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .text_size(px(9.0))
+                            .line_height(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .on_click(move |_, _, cx| toggle_cb(cx))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id("top-img-save-chip")
+                            .cursor_pointer()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if img_saved {
+                                palette.accent_green_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .hover(|s| if img_saved { s } else { s.bg(palette.bg_hover) })
+                            .text_size(px(9.0))
+                            .line_height(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if img_saved {
+                                palette.accent_green
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(move |_, _, cx| save_cb(img_id, cx))
+                            .child(if img_saved {
+                                format!("{} ✓", t!("settings.saved"))
+                            } else {
+                                t!("preview.save_png").to_string()
+                            }),
+                    )
                     .into_any_element(),
             )
         }
@@ -1566,6 +1970,7 @@ fn render_clean_top_meta(
             SmartSubtype::Json | SmartSubtype::Code => {
                 let cb = Rc::clone(&callbacks.on_copy_snippet);
                 let text = prep.code_formatted.clone();
+                let show_copied = copied_badge == Some("top-code-copy-chip");
                 Some(
                     div()
                         .id("top-code-copy-chip")
@@ -1573,15 +1978,33 @@ fn render_clean_top_meta(
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded(px(5.0))
-                        .bg(palette.bg_elevated)
-                        .hover(|s| s.bg(palette.bg_hover))
+                        .bg(if show_copied {
+                            palette.accent_green_soft
+                        } else {
+                            palette.bg_elevated
+                        })
+                        .hover(|s| {
+                            if show_copied {
+                                s
+                            } else {
+                                s.bg(palette.bg_hover)
+                            }
+                        })
                         .text_size(px(9.0))
                         .line_height(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_secondary)
-                        .on_click(move |_, _, _| cb(text.clone()))
-                        .child(if summary.subtype == SmartSubtype::Json {
-                            "复制格式化".to_owned()
+                        .text_color(if show_copied {
+                            palette.accent_green
+                        } else {
+                            palette.text_secondary
+                        })
+                        .on_click(move |_, _, cx| {
+                            cb(SharedString::from("top-code-copy-chip"), text.clone(), cx)
+                        })
+                        .child(if show_copied {
+                            format!("{} ✓", t!("preview.copied"))
+                        } else if summary.subtype == SmartSubtype::Json {
+                            t!("preview.copy_formatted").to_string()
                         } else {
                             t!("preview.copy").to_string()
                         })
@@ -1591,6 +2014,7 @@ fn render_clean_top_meta(
             SmartSubtype::Url => {
                 let cb = Rc::clone(&callbacks.on_copy_snippet);
                 let clean = prep.url_clean.clone();
+                let show_copied = copied_badge == Some("top-url-clean-chip");
                 Some(
                     div()
                         .id("top-url-clean-chip")
@@ -1598,14 +2022,34 @@ fn render_clean_top_meta(
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded(px(5.0))
-                        .bg(palette.bg_elevated)
-                        .hover(|s| s.bg(palette.bg_hover))
+                        .bg(if show_copied {
+                            palette.accent_green_soft
+                        } else {
+                            palette.bg_elevated
+                        })
+                        .hover(|s| {
+                            if show_copied {
+                                s
+                            } else {
+                                s.bg(palette.bg_hover)
+                            }
+                        })
                         .text_size(px(9.0))
                         .line_height(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_secondary)
-                        .on_click(move |_, _, _| cb(clean.clone()))
-                        .child("去除追踪参数")
+                        .text_color(if show_copied {
+                            palette.accent_green
+                        } else {
+                            palette.text_secondary
+                        })
+                        .on_click(move |_, _, cx| {
+                            cb(SharedString::from("top-url-clean-chip"), clean.clone(), cx)
+                        })
+                        .child(if show_copied {
+                            format!("{} ✓", t!("preview.copied"))
+                        } else {
+                            t!("url.copy_clean").to_string()
+                        })
                         .into_any_element(),
                 )
             }
@@ -1866,7 +2310,7 @@ fn render_clean_action_bar(
                             .line_height(px(15.0))
                             .text_color(palette.text_secondary)
                             .on_click(move |_, _, _| on_paste_plain(id, true))
-                            .child("纯文本"),
+                            .child(t!("footer.paste_plain").to_string()),
                     )
                 })
                 .child(
@@ -1881,7 +2325,7 @@ fn render_clean_action_bar(
                         .text_size(px(11.0))
                         .line_height(px(15.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(gpui_kit::rgb(0xFFFFFF))
+                        .text_color(palette.accent_on_primary)
                         .on_click(move |_, _, _| on_paste(id, false))
                         .child(t!("footer.paste_now").to_string()),
                 ),
@@ -1897,7 +2341,7 @@ pub fn format_relative_time(timestamp_ms: i64) -> String {
         .unwrap_or(timestamp_ms);
     let diff_secs = ((now_ms - timestamp_ms) / 1000).max(0);
     if diff_secs < 45 {
-        "刚刚".to_owned()
+        t!("preview.just_now").to_string()
     } else if diff_secs < 3600 {
         format!("{}m", (diff_secs / 60).max(1))
     } else if diff_secs < 86_400 {
@@ -1907,14 +2351,22 @@ pub fn format_relative_time(timestamp_ms: i64) -> String {
     }
 }
 
-fn truncate_lines(input: &str, max_lines: usize) -> String {
-    let mut lines: Vec<&str> = input.lines().take(max_lines).collect();
-    if input.lines().count() > max_lines {
+pub(crate) fn truncate_preview_block(input: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut lines = Vec::new();
+    let mut more_lines = false;
+    for (idx, line) in input.lines().enumerate() {
+        if idx >= max_lines {
+            more_lines = true;
+            break;
+        }
+        lines.push(line);
+    }
+    if more_lines {
         lines.push("...");
     }
     let out = lines.join("\n");
-    if out.chars().count() > 1400 {
-        let mut s: String = out.chars().take(1400).collect();
+    if out.chars().count() > max_chars {
+        let mut s: String = out.chars().take(max_chars).collect();
         s.push('…');
         return s;
     }
@@ -1934,7 +2386,7 @@ pub struct ColorFormats {
     pub vs_black: f64,
 }
 
-fn compute_color_formats(hex: &str) -> ColorFormats {
+pub(crate) fn compute_color_formats(hex: &str) -> ColorFormats {
     let cleaned = hex.trim().strip_prefix('#').unwrap_or("3B82F6");
     let padded = if cleaned.len() >= 6 {
         &cleaned[..6]
@@ -2021,7 +2473,7 @@ pub struct UrlParts {
     pub params: Vec<(String, String)>,
 }
 
-fn parse_url_parts(raw: &str) -> UrlParts {
+pub(crate) fn parse_url_parts(raw: &str) -> UrlParts {
     let (scheme, rest) = raw.split_once("://").unwrap_or(("http", raw));
     let (authority_and_path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let host = authority_and_path
@@ -2046,20 +2498,35 @@ fn parse_url_parts(raw: &str) -> UrlParts {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimestampFormats {
+    pub iso_local: String,
     pub iso_utc: String,
     pub seconds: String,
     pub millis: String,
 }
 
-fn format_unix_timestamp(raw: &str) -> TimestampFormats {
+pub(crate) fn format_unix_timestamp(raw: &str) -> TimestampFormats {
+    format_unix_timestamp_with_offset(raw, clipboardx_platform::local_utc_offset_seconds())
+}
+
+pub(crate) fn format_unix_timestamp_with_offset(raw: &str, offset_secs: i32) -> TimestampFormats {
     let val = raw.parse::<i64>().unwrap_or(0);
-    let (secs, ms) = if raw.len() >= 13 {
+    let (secs, ms) = if raw.trim().trim_start_matches('-').len() >= 13 {
         (val.div_euclid(1000), val)
     } else {
         (val, val.saturating_mul(1000))
     };
     let (year, month, day, hour, min, sec) = civil_from_unix_seconds(secs);
+    let local_secs = secs.saturating_add(i64::from(offset_secs));
+    let (ly, lm, ld, lh, lmin, lsec) = civil_from_unix_seconds(local_secs);
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs_off = offset_secs.unsigned_abs();
+    let off_h = abs_off / 3600;
+    let off_m = (abs_off % 3600) / 60;
+
     TimestampFormats {
+        iso_local: format!(
+            "{ly:04}-{lm:02}-{ld:02} {lh:02}:{lmin:02}:{lsec:02} {sign}{off_h:02}:{off_m:02}"
+        ),
         iso_utc: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z"),
         seconds: secs.to_string(),
         millis: ms.to_string(),
@@ -2096,7 +2563,7 @@ pub struct JwtParts {
     pub is_expired: Option<bool>,
 }
 
-fn decode_jwt(raw: &str) -> JwtParts {
+pub(crate) fn decode_jwt(raw: &str) -> JwtParts {
     let mut segments = raw.split('.');
     let h_raw = segments.next().unwrap_or("");
     let p_raw = segments.next().unwrap_or("");
@@ -2135,7 +2602,7 @@ fn pretty_json_or_raw(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_owned())
 }
 
-fn decode_base64_utf8(input: &str) -> Option<String> {
+pub(crate) fn decode_base64_utf8(input: &str) -> Option<String> {
     let bytes = decode_base64_bytes(input)?;
     String::from_utf8(bytes).ok()
 }
@@ -2169,8 +2636,34 @@ pub fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Maps search query matches in `text` to amber highlight spans for list titles, snippets, and previews.
+pub fn build_query_highlights(
+    text: &str,
+    query: &str,
+    palette: &ThemePalette,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let ranges = clipboardx_core::search::highlight_match_ranges(text, query);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges
+        .into_iter()
+        .map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(palette.accent_amber),
+                    background_color: Some(palette.accent_amber_soft),
+                    font_weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
 /// Maps precomputed lexical token spans to active theme `HighlightStyle` colors in O(tokens).
-fn tokens_to_highlights(
+pub(crate) fn tokens_to_highlights(
     tokens: &[(Range<usize>, SyntaxTokenKind)],
     palette: &ThemePalette,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
@@ -2195,7 +2688,7 @@ fn tokens_to_highlights(
 }
 
 /// Lightweight deterministic lexical tokenizer emitting strictly ordered UTF-8 byte ranges.
-fn tokenize_syntax(text: &str, is_json: bool) -> Vec<(Range<usize>, SyntaxTokenKind)> {
+pub(crate) fn tokenize_syntax(text: &str, is_json: bool) -> Vec<(Range<usize>, SyntaxTokenKind)> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -2333,6 +2826,17 @@ mod tests {
             format_unix_timestamp("1700000000").iso_utc,
             "2023-11-14T22:13:20Z"
         );
+        assert_eq!(
+            format_unix_timestamp_with_offset("1700000000", 8 * 3600).iso_local,
+            "2023-11-15 06:13:20 +08:00"
+        );
+        assert_eq!(
+            format_unix_timestamp_with_offset("1700000000000", -5 * 3600).iso_local,
+            "2023-11-14 17:13:20 -05:00"
+        );
+        assert_eq!(line_number_gutter_width(42), 18.0);
+        assert_eq!(line_number_gutter_width(350), 24.0);
+        assert_eq!(line_number_gutter_width(1200), 31.0);
     }
 
     #[test]
@@ -2383,6 +2887,7 @@ mod tests {
                 thumb_ref: None,
                 detected_lang: Some("json".to_owned()),
                 meta_json: "{}".to_owned(),
+                match_snippet: None,
             },
             full_text: "{\"a\":1,\"b\":2}".to_owned(),
             payload_inline: None,

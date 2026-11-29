@@ -18,8 +18,9 @@ pub enum HotkeyEventKind {
 
 /// Multi-platform OS bridge port (Windows / macOS / Linux X11 & Wayland).
 pub trait PlatformBridge: Send + Sync {
-    /// Captures a plain-text clipboard snapshot prior to autofill injection.
-    fn read_text_snapshot(&self) -> Result<Option<String>, PlatformError>;
+    /// Captures a full multi-format clipboard snapshot (text, rich text, image, or files)
+    /// prior to temporary autofill injection so any prior content is restored intact.
+    fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError>;
 
     /// Writes payload to the OS clipboard while suppressing self-capture loops.
     fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError>;

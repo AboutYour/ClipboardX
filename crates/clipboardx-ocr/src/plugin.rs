@@ -178,7 +178,6 @@ impl OcrProvider for JsonRpcOcrProvider {
             return Err(OcrError::Inference("empty image buffer".to_owned()));
         }
 
-        let temp_png = TempPngGuard::write_bytes(png_bytes)?;
         let langs: Vec<&str> = match lang_hint {
             Some(hint) if !hint.trim().is_empty() => vec![hint.trim()],
             _ if !self.manifest.languages.is_empty() => {
@@ -212,10 +211,11 @@ impl OcrProvider for JsonRpcOcrProvider {
             };
             match self.manifest.protocol {
                 OcrPluginProtocol::JsonRpc => {
+                    let temp_png = TempPngGuard::write_bytes(png_bytes)?;
                     send_rpc_request(worker, &self.manifest.id, &temp_png.path, &langs)
                 }
                 OcrPluginProtocol::RapidOcrJson => {
-                    send_rapidocr_json_request(worker, &self.manifest.id, &temp_png.path)
+                    send_rapidocr_json_request(worker, &self.manifest.id, png_bytes)
                 }
             }
         };
@@ -320,14 +320,15 @@ fn wait_for_rapidocr_ready(stdout: &mut BufReader<ChildStdout>) -> Result<(), Oc
     ))
 }
 
-/// Sends a single newline-delimited `{"image_path": "..."}` request to `RapidOCR-json`.
+/// Sends an in-memory `{"image_base64": "..."}` request to `RapidOCR-json` over stdio,
+/// avoiding writing sensitive screenshots to `%TEMP%` on disk.
 fn send_rapidocr_json_request(
     worker: &mut WarmWorker,
     plugin_id: &str,
-    image_path: &std::path::Path,
+    png_bytes: &[u8],
 ) -> Result<OcrOutput, OcrError> {
-    let normalized = image_path.to_string_lossy().replace('\\', "/");
-    let payload = json!({ "image_path": normalized });
+    let b64 = encode_base64_standard(png_bytes);
+    let payload = json!({ "image_base64": b64 });
     let mut line = serde_json::to_string(&payload)
         .map_err(|err| OcrError::Inference(format!("serialize RapidOCR request: {err}")))?;
     line.push('\n');
@@ -397,6 +398,38 @@ fn send_rapidocr_json_request(
             Err(OcrError::Inference(format!("RapidOCR code {other}: {msg}")))
         }
     }
+}
+
+fn encode_base64_standard(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[cfg(test)]

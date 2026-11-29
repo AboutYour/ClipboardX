@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clipboardx_model::{
     ClipboardPayload, ForegroundWindowToken, PlatformBridge, PlatformError, SimulatedKey,
 };
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
-use crate::clipboard::{clear_clipboard, read_text_snapshot, write_clipboard_payload};
+use crate::clipboard::{clear_clipboard, read_payload_snapshot, write_clipboard_payload};
 use crate::ffi;
 use crate::privacy::SelfWriteSuppressor;
 
@@ -54,8 +56,8 @@ impl DesktopPlatformBridge {
 }
 
 impl PlatformBridge for DesktopPlatformBridge {
-    fn read_text_snapshot(&self) -> Result<Option<String>, PlatformError> {
-        read_text_snapshot()
+    fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
+        read_payload_snapshot()
     }
 
     fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
@@ -79,6 +81,13 @@ impl PlatformBridge for DesktopPlatformBridge {
             return Err(PlatformError::Unsupported(
                 "Wayland session blocks synthetic paste".to_owned(),
             ));
+        }
+
+        // Wait up to 220ms for any held physical shortcut modifiers (Alt / Shift / Win) to
+        // release so synthetic Ctrl+V never collides into Ctrl+Alt+V or Ctrl+Shift+V.
+        let deadline = Instant::now() + Duration::from_millis(220);
+        while ffi::are_any_modifiers_held() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(8));
         }
 
         self.with_enigo(|enigo| {

@@ -33,6 +33,7 @@ pub struct VaultUiState {
     pub reveal_password: bool,
     pub reveal_unlock_passphrase: bool,
     pub reveal_editor_password: bool,
+    pub confirm_delete_id: Option<VaultEntryId>,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -42,6 +43,7 @@ impl VaultUiState {
         window: &mut Window,
         cx: &mut Context<'_, V>,
         on_unlock_submit: impl Fn(&mut V, &mut Window, &mut Context<'_, V>) + 'static,
+        on_editor_submit: impl Fn(&mut V, &mut Window, &mut Context<'_, V>) + 'static,
     ) -> Self {
         let passphrase_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -61,11 +63,25 @@ impl VaultUiState {
         let note_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t!("vault.note_label").to_string()));
 
-        let sub = cx.subscribe_in(&passphrase_input, window, move |view, _st, ev, win, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                on_unlock_submit(view, win, cx);
-            }
-        });
+        let sub_unlock =
+            cx.subscribe_in(&passphrase_input, window, move |view, _st, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    on_unlock_submit(view, win, cx);
+                }
+            });
+
+        let editor_cb = Rc::new(on_editor_submit);
+        let mut subs = vec![sub_unlock];
+        for field in [&title_input, &user_input, &pass_input, &note_input] {
+            let cb = Rc::clone(&editor_cb);
+            subs.push(
+                cx.subscribe_in(field, window, move |view, _st, ev, win, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        cb(view, win, cx);
+                    }
+                }),
+            );
+        }
 
         Self {
             passphrase_input,
@@ -82,8 +98,27 @@ impl VaultUiState {
             reveal_password: false,
             reveal_unlock_passphrase: false,
             reveal_editor_password: false,
-            _subscriptions: vec![sub],
+            confirm_delete_id: None,
+            _subscriptions: subs,
         }
+    }
+
+    /// Returns whether any vault input field currently has an active IME preedit composition.
+    pub fn has_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
+        for input in [
+            &self.passphrase_input,
+            &self.title_input,
+            &self.user_input,
+            &self.pass_input,
+            &self.note_input,
+        ] {
+            if input.update(cx, |s, cx| {
+                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn open_new(&mut self, window: &mut Window, cx: &mut App) {
@@ -91,6 +126,7 @@ impl VaultUiState {
         self.editing_id = None;
         self.editor_auto_submit = true;
         self.editor_error = None;
+        self.confirm_delete_id = None;
         self.reveal_editor_password = false;
         self.pass_input
             .update(cx, |s, cx| s.set_masked(true, window, cx));
@@ -111,6 +147,7 @@ impl VaultUiState {
         self.editing_id = Some(entry.id);
         self.editor_auto_submit = entry.auto_submit;
         self.editor_error = None;
+        self.confirm_delete_id = None;
         self.reveal_editor_password = false;
         self.pass_input
             .update(cx, |s, cx| s.set_masked(true, window, cx));
@@ -280,10 +317,13 @@ pub fn render_vault_list_row(
     ix: usize,
     entry: &VaultEntry,
     is_active: bool,
+    is_pointer_hovered: bool,
     palette: &ThemePalette,
     actions: VaultRowActions,
 ) -> AnyElement {
     let row_bg = if is_active {
+        palette.bg_selected
+    } else if is_pointer_hovered {
         palette.bg_hover
     } else {
         gpui_kit::transparent_black()
@@ -389,7 +429,18 @@ pub fn render_vault_list_row(
                             .line_height(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_blue)
-                            .child("连填"),
+                            .child(t!("footer.autofill").to_string()),
+                    )
+                })
+                .when(!is_active && ix < 9, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono_font_family())
+                            .text_size(px(9.5))
+                            .line_height(px(12.0))
+                            .text_color(palette.text_muted)
+                            .child(format!("^{}", ix + 1)),
                     )
                 }),
         )
@@ -474,6 +525,7 @@ pub fn render_vault_right_pane(
         entry,
         props.policy,
         state.reveal_password,
+        state.confirm_delete_id == Some(entry.id),
         palette,
         callbacks,
     )
@@ -492,17 +544,17 @@ fn render_locked_card(
     let title = if is_init {
         t!("vault.init_title").to_string()
     } else {
-        "保险箱已锁定".to_owned()
+        t!("vault.locked_title").to_string()
     };
     let hint = if is_init {
         t!("vault.init_hint").to_string()
     } else {
-        "输入主密码解锁本地加密库，凭证仅驻留受保护内存".to_owned()
+        t!("vault.unlock_hint").to_string()
     };
     let btn_label = if is_init {
         t!("vault.create_btn").to_string()
     } else {
-        "解锁账号保险箱".to_owned()
+        t!("vault.unlock_btn").to_string()
     };
 
     let show_trusted_btn =
@@ -643,9 +695,9 @@ fn render_locked_card(
                                 .text_color(palette.text_muted)
                                 .on_click(move |_, win, cx| on_toggle_mask(win, cx))
                                 .child(if state.reveal_unlock_passphrase {
-                                    "隐藏"
+                                    t!("vault.hide").to_string()
                                 } else {
-                                    "显示"
+                                    t!("vault.show").to_string()
                                 }),
                         )
                         .child(
@@ -685,7 +737,7 @@ fn render_locked_card(
                         .justify_center()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(gpui_kit::rgb(0xFFFFFF))
+                        .text_color(palette.accent_on_primary)
                         .on_click(move |_, window, cx| on_unlock(window, cx))
                         .child(btn_label),
                 ),
@@ -712,7 +764,7 @@ fn render_locked_card(
                             .line_height(px(13.0))
                             .text_color(palette.text_secondary)
                             .on_click(move |_, window, cx| on_trusted(window, cx))
-                            .child("使用本机密钥环免密解锁"),
+                            .child(t!("vault.trusted_unlock_btn").to_string()),
                     )
                 })
                 .when(state.unlock_key_mismatch, |el| {
@@ -741,6 +793,7 @@ fn render_entry_detail_card(
     entry: &VaultEntry,
     policy: VaultUnlockPolicy,
     reveal_password: bool,
+    confirm_delete: bool,
     palette: &ThemePalette,
     callbacks: &VaultCallbacks,
 ) -> AnyElement {
@@ -955,9 +1008,9 @@ fn render_entry_detail_card(
                         .child(small_pill(
                             "vault-reveal-pw",
                             if reveal_password {
-                                "隐藏".to_owned()
+                                t!("vault.hide").to_string()
                             } else {
-                                "显示".to_owned()
+                                t!("vault.show").to_string()
                             },
                             palette.bg_surface,
                             palette.bg_hover,
@@ -1145,12 +1198,30 @@ fn render_entry_detail_card(
                                 .px(px(7.0))
                                 .py(px(4.0))
                                 .rounded(px(6.0))
+                                .bg(if confirm_delete {
+                                    palette.bg_elevated
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
                                 .hover(|s| s.bg(palette.bg_elevated).text_color(palette.accent_red))
                                 .text_size(px(11.0))
                                 .line_height(px(14.0))
-                                .text_color(palette.text_muted)
+                                .font_weight(if confirm_delete {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if confirm_delete {
+                                    palette.accent_red
+                                } else {
+                                    palette.text_muted
+                                })
                                 .on_click(move |_, _, cx| on_delete(entry_id, cx))
-                                .child(t!("preview.delete").to_string()),
+                                .child(if confirm_delete {
+                                    t!("vault.confirm_delete").to_string()
+                                } else {
+                                    t!("preview.delete").to_string()
+                                }),
                         ),
                 )
                 .child(
@@ -1175,8 +1246,8 @@ fn render_entry_detail_card(
                                 .text_size(px(11.0))
                                 .line_height(px(15.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(gpui_kit::rgb(0xFFFFFF))
-                                .child("一键连填"),
+                                .text_color(palette.accent_on_primary)
+                                .child(t!("footer.autofill").to_string()),
                         )
                         .child(
                             div()
@@ -1187,7 +1258,7 @@ fn render_entry_detail_card(
                                 .font_family(mono_font_family())
                                 .text_size(px(9.0))
                                 .line_height(px(12.0))
-                                .text_color(gpui_kit::rgb(0xFFFFFF))
+                                .text_color(palette.accent_on_primary)
                                 .child("Enter"),
                         ),
                 ),
@@ -1203,9 +1274,9 @@ fn render_editor_card(
     callbacks: &VaultCallbacks,
 ) -> AnyElement {
     let heading = if state.editing_id.is_some() {
-        "编辑账号凭证"
+        t!("vault.edit_title").to_string()
     } else {
-        "新建账号凭证"
+        t!("vault.new_title").to_string()
     };
 
     let (strength_segs, strength_label) = evaluate_password_strength(password_value);
@@ -1318,7 +1389,7 @@ fn render_editor_card(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.accent_blue)
                                     .on_click(move |_, win, cx| on_gen(win, cx))
-                                    .child("生成强密码"),
+                                    .child(t!("vault.generate_pw").to_string()),
                             )
                             .child(
                                 div()
@@ -1334,9 +1405,9 @@ fn render_editor_card(
                                     .text_color(palette.text_muted)
                                     .on_click(move |_, win, cx| on_mask(win, cx))
                                     .child(if state.reveal_editor_password {
-                                        "隐藏"
+                                        t!("vault.hide").to_string()
                                     } else {
-                                        "显示"
+                                        t!("vault.show").to_string()
                                     }),
                             )
                             .into_any_element(),
@@ -1431,9 +1502,9 @@ fn render_editor_card(
                                 .text_size(px(11.0))
                                 .line_height(px(15.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(gpui_kit::rgb(0xFFFFFF))
+                                .text_color(palette.accent_on_primary)
                                 .on_click(move |_, window, cx| on_save(window, cx))
-                                .child("保存至加密库"),
+                                .child(t!("vault.save_btn").to_string()),
                         ),
                 ),
         )

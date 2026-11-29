@@ -162,6 +162,14 @@ impl BlobStore {
         &self.root_dir
     }
 
+    /// Returns the encrypted on-disk byte size of a specific CAS blob if present.
+    pub fn blob_file_len(&self, hash: &str) -> u64 {
+        self.blob_path(hash)
+            .ok()
+            .and_then(|p| fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0)
+    }
+
     fn blob_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
         if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StorageError::BlobIo("malformed content hash".to_owned()));

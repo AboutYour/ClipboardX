@@ -77,15 +77,16 @@ ClipboardX/
 
 | Token | Night | Light | 用途 |
 | :--- | :--- | :--- | :--- |
-| `bg/window` | `#14171D` | `#EFF2F6` | 悬浮窗外壳背景 |
-| `bg/surface` | `#1B1F27` | `#FFFFFF` | 预览卡 / 设置内容区表面 |
-| `bg/elevated` | `#232833` | `#E6EAF0` | 胶囊按钮 / 设置卡片 / 键帽 |
-| `bg/hover` | `#2B313E` | `#DCE1EA` | 悬停态底色 |
-| `bg/selected` | `#223452` | `#DDEAFF` | 列表/导航选中高亮 |
-| `bg/code` | `#111419` | `#F3F5F9` | 代码井 / 预览井 / 分段底槽 |
+| `bg/window` | `#14171D` | `#FBFCFE` | 悬浮窗外壳背景（极净白瓷） |
+| `bg/surface` | `#1B1F27` | `#FFFFFF` | 预览卡 / 设置内容区 / 外置悬浮卡表面 |
+| `bg/input` | `#1A1E26` | `#F2F5FA` | 顶栏搜索输入微凹槽 |
+| `bg/elevated` | `#232833` | `#EAEFF6` | 胶囊按钮 / 键帽 / 缩略图底 |
+| `bg/hover` | `#2B313E` | `#F1F5FB` | 悬停态底色 |
+| `bg/selected` | `#223452` | `#E6F0FF` | 列表/导航选中高亮 |
+| `bg/code` | `#111419` | `#F6F8FC` | 代码井 / 预览井 / 分段底槽 |
 | `text/primary` | `#F1F5F9` | `#0F172A` | 主标题、正文、主值 |
 | `text/secondary` | `#94A3B8` | `#475569` | 副标题、次要文字 |
-| `text/muted` | `#64748B` | `#7C8A9E` | 时间、来源、说明 |
+| `text/muted` | `#64748B` | `#738296` | 时间、来源、说明 |
 | `accent/blue` | `#3B82F6` | `#2563EB` | 主强调色、主动作按钮 |
 | `accent/blueSoft` | `#1B2F4D` | `#DBEAFE` | 激活筛选标签、信息徽章底 |
 | `accent/green` | `#22C55E` | `#16A34A` | 加密状态、有效提示 |

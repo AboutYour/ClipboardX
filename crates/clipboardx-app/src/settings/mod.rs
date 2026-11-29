@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use clipboardx_model::{
-    AppConfig, Locale, PasteActionMode, RgbHex, SettingsTab, ThemeId, ThemeMode, UpdateChannel,
-    VaultUnlockPolicy, WindowBlurBehavior,
+    AppConfig, CapsuleExpandTrigger, HotkeyTriggerMode, LayoutSpec, Locale, PasteActionMode,
+    RgbHex, SettingsTab, ThemeId, ThemeMode, UpdateChannel, VaultUnlockPolicy, WindowBlurBehavior,
 };
 use clipboardx_ocr::InstalledOcrPlugin;
 use clipboardx_platform::{
@@ -17,7 +17,7 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::icons::{AppIcon, app_icon, brand_app_icon, input_shield, was_blind_drag_consumed};
-use crate::state::{AppRuntime, OcrDownloadStatus, StorageBreakdown, UpdateStatus};
+use crate::state::{AppRuntime, HotkeySlot, OcrDownloadStatus, StorageBreakdown, UpdateStatus};
 use crate::theme::{
     ThemePalette, hex_to_hsla, mono_font_family, resolve_theme_id, sync_component_theme,
     ui_font_family, ui_weight_bold,
@@ -30,6 +30,7 @@ const NOTICES_URL: &str = "https://github.com/GXSZone/ClipboardX/blob/main/LICEN
 const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365];
 const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000];
 const MAX_MB_OPTIONS: &[u64] = &[10, 20, 50, 100];
+const VAULT_TIMEOUT_OPTIONS: &[u32] = &[5, 15, 30, 60];
 
 type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type SegmentClickHandler = Rc<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App)>;
@@ -45,6 +46,12 @@ pub struct SettingsView {
     blacklist_input: Entity<InputState>,
     blacklist_adding: bool,
     running_apps: Vec<String>,
+    recording_hotkey: Option<HotkeySlot>,
+    hotkey_error: Option<String>,
+    vault_old_pass_input: Entity<InputState>,
+    vault_new_pass_input: Entity<InputState>,
+    vault_pass_changing: bool,
+    vault_pass_status: Option<(String, bool)>,
     cbx_pass_input: Entity<InputState>,
     cbx_pass_expanded: bool,
     storage_status: Option<String>,
@@ -85,6 +92,16 @@ impl SettingsView {
                 .masked(true)
                 .placeholder(t!("settings.storage.cbx_pass_placeholder").to_string())
         });
+        let vault_old_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("输入当前主密码...")
+        });
+        let vault_new_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("输入新主密码（至少 4 位）...")
+        });
 
         let sub = cx.subscribe_in(&blacklist_input, window, |this, state, ev, win, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -106,6 +123,15 @@ impl SettingsView {
                 }
             }
         });
+        let sub_vault_pw = cx.subscribe_in(
+            &vault_new_pass_input,
+            window,
+            |this, _state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_vault_passphrase_change(win, cx);
+                }
+            },
+        );
 
         let cached_session_diag = runtime.session_diagnostics();
         let cached_writable_dir = runtime.can_self_update();
@@ -119,6 +145,12 @@ impl SettingsView {
             blacklist_input,
             blacklist_adding: false,
             running_apps: Vec::new(),
+            recording_hotkey: None,
+            hotkey_error: None,
+            vault_old_pass_input,
+            vault_new_pass_input,
+            vault_pass_changing: false,
+            vault_pass_status: None,
             cbx_pass_input,
             cbx_pass_expanded: false,
             storage_status: None,
@@ -128,7 +160,7 @@ impl SettingsView {
             cached_ocr_plugins: Vec::new(),
             cached_session_diag,
             cached_writable_dir,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, sub_vault_pw],
         }
     }
 
@@ -181,15 +213,145 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn handle_key_down(
+    fn has_active_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
+        for input in [
+            &self.blacklist_input,
+            &self.cbx_pass_input,
+            &self.vault_old_pass_input,
+            &self.vault_new_pass_input,
+        ] {
+            if input.update(cx, |s, cx| {
+                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn submit_vault_passphrase_change(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let old_pass =
+            zeroize::Zeroizing::new(self.vault_old_pass_input.read(cx).value().to_string());
+        let new_pass =
+            zeroize::Zeroizing::new(self.vault_new_pass_input.read(cx).value().to_string());
+        if new_pass.len() < 4 {
+            self.vault_pass_status = Some((t!("vault.passphrase_too_short").to_string(), false));
+            cx.notify();
+            return;
+        }
+
+        let has_envelope = self.runtime.vault.has_passphrase_envelope();
+        let res = if has_envelope {
+            self.runtime
+                .vault
+                .change_passphrase(old_pass.as_bytes(), new_pass.as_bytes())
+        } else {
+            let cfg = self.runtime.snapshot_config();
+            let cache_trusted = cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
+            if self
+                .runtime
+                .vault
+                .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
+            {
+                self.runtime
+                    .vault
+                    .attach_passphrase_while_unlocked(new_pass.as_bytes())
+            } else {
+                self.runtime
+                    .vault
+                    .init_with_passphrase(new_pass.as_bytes(), cache_trusted)
+            }
+        };
+
+        match res {
+            Ok(()) => {
+                self.vault_old_pass_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.vault_new_pass_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.vault_pass_changing = false;
+                self.vault_pass_status =
+                    Some((t!("settings.vault_privacy.pass_updated").to_string(), true));
+                self.focus_self(window, cx);
+            }
+            Err(_) => {
+                self.vault_pass_status = Some((t!("vault.wrong_passphrase").to_string(), false));
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_capture_key_down(
         &mut self,
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.has_active_ime_composition(window, cx) {
+            return;
+        }
+
+        if let Some(slot) = self.recording_hotkey {
+            let key = ev.keystroke.key.as_str();
+            if key == "escape" {
+                self.recording_hotkey = None;
+                self.hotkey_error = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            match format_recorded_hotkey(&ev.keystroke) {
+                RecordedHotkeyOutcome::IgnoreModifierOnly => {
+                    cx.stop_propagation();
+                }
+                RecordedHotkeyOutcome::MissingModifier => {
+                    self.hotkey_error =
+                        Some("请搭配 Ctrl / Alt / Win 修饰键或使用 F1-F12".to_owned());
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                RecordedHotkeyOutcome::Unsupported(raw) => {
+                    self.hotkey_error = Some(format!("不支持的按键：{raw}"));
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                RecordedHotkeyOutcome::Valid(spec) => {
+                    match self.runtime.update_hotkey(slot, spec) {
+                        Ok(()) => {
+                            self.recording_hotkey = None;
+                            self.hotkey_error = None;
+                        }
+                        Err(err) => {
+                            self.recording_hotkey = None;
+                            self.hotkey_error =
+                                Some(format!("快捷键冲突或已被其他软件占用（{err}）"));
+                        }
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+            return;
+        }
+
         if ev.keystroke.key.as_str() == "escape" {
             if self.blacklist_adding {
                 self.blacklist_adding = false;
+                self.focus_self(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.vault_pass_changing {
+                self.vault_pass_changing = false;
+                self.focus_self(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.cbx_pass_expanded {
+                self.cbx_pass_expanded = false;
+                self.focus_self(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -278,7 +440,8 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 let _ = this.update(cx, |view, cx| {
-                    let pass_str = view.cbx_pass_input.read(cx).value().to_string();
+                    let pass_str =
+                        zeroize::Zeroizing::new(view.cbx_pass_input.read(cx).value().to_string());
                     let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
                     match view.runtime.export_cbx(&path, pass_opt) {
                         Ok(stats) => {
@@ -317,7 +480,8 @@ impl SettingsView {
                 && let Some(path) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |view, cx| {
-                    let pass_str = view.cbx_pass_input.read(cx).value().to_string();
+                    let pass_str =
+                        zeroize::Zeroizing::new(view.cbx_pass_input.read(cx).value().to_string());
                     let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
                     match view.runtime.import_cbx(&path, pass_opt) {
                         Ok(stats) => {
@@ -382,7 +546,7 @@ impl Render for SettingsView {
         div()
             .id("settings-root")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .size_full()
             .font_family(ui_font_family())
             .text_color(palette.text_primary)
@@ -390,10 +554,10 @@ impl Render for SettingsView {
             .flex()
             .gap(px(8.0))
             .overflow_hidden()
-            // Left 152px navigation rail
+            // Left 164px navigation rail
             .child(
                 div()
-                    .w(px(152.0))
+                    .w(px(LayoutSpec::SETTINGS_NAV_WIDTH))
                     .h_full()
                     .flex_shrink_0()
                     .pt(px(10.0))
@@ -458,6 +622,10 @@ impl Render for SettingsView {
                                     this.storage_status = None;
                                     this.ocr_status = None;
                                     this.blacklist_adding = false;
+                                    this.recording_hotkey = None;
+                                    this.hotkey_error = None;
+                                    this.vault_pass_changing = false;
+                                    this.vault_pass_status = None;
                                     this.refresh_tab_metrics(tab);
                                     cx.notify();
                                 }
@@ -503,7 +671,7 @@ impl Render for SettingsView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .rounded(px(12.0))
+                    .rounded(px(LayoutSpec::RIGHT_SURFACE_RADIUS))
                     .bg(palette.bg_surface)
                     .pt(px(18.0))
                     .px(px(22.0))
@@ -577,43 +745,165 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let rt_blur = Rc::clone(&self.runtime);
+        let rt_cap_trig = Rc::clone(&self.runtime);
+        let rt_edge_snap = Rc::clone(&self.runtime);
+        let rt_trig = Rc::clone(&self.runtime);
         let rt_paste = Rc::clone(&self.runtime);
         let rt_startup = Rc::clone(&self.runtime);
         let rt_remember = Rc::clone(&self.runtime);
+        let rt_smooth = Rc::clone(&self.runtime);
+        let rt_reset_hk = Rc::clone(&self.runtime);
 
         div()
             .flex()
             .flex_col()
             .gap(px(11.0))
-            .child(section_header("全局快捷键", None, palette))
+            .child(section_header(
+                "全局快捷键",
+                Some(
+                    div()
+                        .id("settings-reset-hotkeys")
+                        .cursor_pointer()
+                        .text_size(px(10.0))
+                        .line_height(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .hover(|s| s.text_color(palette.accent_blue))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !was_blind_drag_consumed() {
+                                this.recording_hotkey = None;
+                                this.hotkey_error = rt_reset_hk.reset_default_hotkeys().err();
+                                cx.notify();
+                            }
+                        }))
+                        .child(t!("settings.general.reset_hotkeys").to_string())
+                        .into_any_element(),
+                ),
+                palette,
+            ))
             .child(
                 soft_group(10.0, 14.0, 8.0, palette)
-                    .child(hotkey_row(
+                    .child(interactive_hotkey_row(
+                        "hotkey-row-toggle",
                         &t!("settings.general.hotkeys_toggle"),
                         &cfg.toggle_hotkey,
+                        self.recording_hotkey == Some(HotkeySlot::Toggle),
                         palette,
+                        cx.listener(|this, _, window, cx| {
+                            this.hotkey_error = None;
+                            this.recording_hotkey =
+                                if this.recording_hotkey == Some(HotkeySlot::Toggle) {
+                                    None
+                                } else {
+                                    Some(HotkeySlot::Toggle)
+                                };
+                            this.focus_self(window, cx);
+                            cx.notify();
+                        }),
                     ))
-                    .child(hotkey_row(
+                    .child(interactive_hotkey_row(
+                        "hotkey-row-compact",
                         &t!("settings.general.hotkeys_compact"),
                         &cfg.compact_hotkey,
+                        self.recording_hotkey == Some(HotkeySlot::Compact),
                         palette,
+                        cx.listener(|this, _, window, cx| {
+                            this.hotkey_error = None;
+                            this.recording_hotkey =
+                                if this.recording_hotkey == Some(HotkeySlot::Compact) {
+                                    None
+                                } else {
+                                    Some(HotkeySlot::Compact)
+                                };
+                            this.focus_self(window, cx);
+                            cx.notify();
+                        }),
                     ))
-                    .child(hotkey_row(
+                    .child(interactive_hotkey_row(
+                        "hotkey-row-pause",
                         &t!("settings.general.hotkeys_pause"),
                         &cfg.pause_hotkey,
+                        self.recording_hotkey == Some(HotkeySlot::Pause),
                         palette,
-                    )),
+                        cx.listener(|this, _, window, cx| {
+                            this.hotkey_error = None;
+                            this.recording_hotkey =
+                                if this.recording_hotkey == Some(HotkeySlot::Pause) {
+                                    None
+                                } else {
+                                    Some(HotkeySlot::Pause)
+                                };
+                            this.focus_self(window, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .when_some(self.hotkey_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .text_color(palette.accent_red)
+                                .child(err),
+                        )
+                    }),
             )
+            .child(section_header(
+                &t!("settings.general.hotkey_mode"),
+                None,
+                palette,
+            ))
+            .child(clean_segment_bar(
+                palette.bg_code,
+                vec![
+                    (
+                        t!("settings.general.mode_hybrid").to_string(),
+                        cfg.hotkey_trigger_mode == HotkeyTriggerMode::SmartHybrid,
+                        Rc::new(cx.listener({
+                            let rt = Rc::clone(&rt_trig);
+                            move |_, _, _, cx| {
+                                rt.update_config(|c| {
+                                    c.hotkey_trigger_mode = HotkeyTriggerMode::SmartHybrid
+                                });
+                                cx.notify();
+                            }
+                        })),
+                    ),
+                    (
+                        t!("settings.general.mode_toggle").to_string(),
+                        cfg.hotkey_trigger_mode == HotkeyTriggerMode::Toggle,
+                        Rc::new(cx.listener({
+                            let rt = Rc::clone(&rt_trig);
+                            move |_, _, _, cx| {
+                                rt.update_config(|c| {
+                                    c.hotkey_trigger_mode = HotkeyTriggerMode::Toggle
+                                });
+                                cx.notify();
+                            }
+                        })),
+                    ),
+                    (
+                        t!("settings.general.mode_hold").to_string(),
+                        cfg.hotkey_trigger_mode == HotkeyTriggerMode::HoldToPeek,
+                        Rc::new(cx.listener(move |_, _, _, cx| {
+                            rt_trig.update_config(|c| {
+                                c.hotkey_trigger_mode = HotkeyTriggerMode::HoldToPeek
+                            });
+                            cx.notify();
+                        })),
+                    ),
+                ],
+                palette,
+            ))
             .child(section_header(
                 &t!("settings.general.blur_behavior"),
                 None,
                 palette,
             ))
             .child(clean_segment_bar(
-                palette.bg_window,
+                palette.bg_code,
                 vec![
                     (
-                        "贴右迷你胶囊".to_owned(),
+                        t!("settings.general.blur_capsule").to_string(),
                         cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule,
                         Rc::new(cx.listener({
                             let rt = Rc::clone(&rt_blur);
@@ -626,7 +916,7 @@ impl SettingsView {
                         })),
                     ),
                     (
-                        "自动隐藏".to_owned(),
+                        t!("settings.general.blur_auto_hide").to_string(),
                         cfg.blur_behavior == WindowBlurBehavior::AutoHide,
                         Rc::new(cx.listener(move |_, _, _, cx| {
                             rt_blur
@@ -637,8 +927,58 @@ impl SettingsView {
                 ],
                 palette,
             ))
+            .when(
+                cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule,
+                |el| {
+                    el.child(section_header(
+                        &t!("settings.general.capsule_trigger"),
+                        None,
+                        palette,
+                    ))
+                    .child(clean_segment_bar(
+                        palette.bg_code,
+                        vec![
+                            (
+                                t!("settings.general.capsule_trigger_hover").to_string(),
+                                cfg.capsule_expand_trigger == CapsuleExpandTrigger::Hover,
+                                Rc::new(cx.listener({
+                                    let rt = Rc::clone(&rt_cap_trig);
+                                    move |_, _, _, cx| {
+                                        rt.update_config(|c| {
+                                            c.capsule_expand_trigger = CapsuleExpandTrigger::Hover
+                                        });
+                                        cx.notify();
+                                    }
+                                })),
+                            ),
+                            (
+                                t!("settings.general.capsule_trigger_click").to_string(),
+                                cfg.capsule_expand_trigger == CapsuleExpandTrigger::Click,
+                                Rc::new(cx.listener(move |_, _, _, cx| {
+                                    rt_cap_trig.update_config(|c| {
+                                        c.capsule_expand_trigger = CapsuleExpandTrigger::Click
+                                    });
+                                    cx.notify();
+                                })),
+                            ),
+                        ],
+                        palette,
+                    ))
+                },
+            )
             .child(
                 soft_group(10.0, 14.0, 10.0, palette)
+                    .child(clean_toggle_row(
+                        "toggle-edge-snap",
+                        &t!("settings.general.auto_edge_snap"),
+                        &t!("settings.general.auto_edge_snap_sub"),
+                        cfg.auto_edge_snap,
+                        palette,
+                        cx.listener(move |_, _, _, cx| {
+                            rt_edge_snap.update_config(|c| c.auto_edge_snap = !c.auto_edge_snap);
+                            cx.notify();
+                        }),
+                    ))
                     .child(clean_toggle_row(
                         "toggle-paste-auto",
                         "单击条目直接粘贴",
@@ -676,9 +1016,20 @@ impl SettingsView {
                         palette,
                         cx.listener(move |_, _, _, cx| {
                             rt_remember.update_config(|c| {
-                                let next = !c.remember_compact_mode;
-                                c.remember_compact_mode = next;
-                                c.smooth_collapse_animation = next;
+                                c.remember_compact_mode = !c.remember_compact_mode;
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(clean_toggle_row(
+                        "toggle-smooth-morph",
+                        &t!("settings.general.smooth_morph"),
+                        &t!("settings.general.smooth_morph_sub"),
+                        cfg.smooth_collapse_animation,
+                        palette,
+                        cx.listener(move |_, _, _, cx| {
+                            rt_smooth.update_config(|c| {
+                                c.smooth_collapse_animation = !c.smooth_collapse_animation;
                             });
                             cx.notify();
                         }),
@@ -706,7 +1057,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(12.0))
             .child(clean_segment_bar(
-                palette.bg_window,
+                palette.bg_code,
                 vec![
                     (
                         t!("settings.appearance.mode_system").to_string(),
@@ -741,7 +1092,11 @@ impl SettingsView {
                 ],
                 palette,
             ))
-            .child(section_header("精选主题", None, palette))
+            .child(section_header(
+                &t!("settings.appearance.dark_palette"),
+                None,
+                palette,
+            ))
             .child(
                 div()
                     .w_full()
@@ -755,8 +1110,8 @@ impl SettingsView {
                             .gap(px(10.0))
                             .child(theme_preview_card(
                                 ThemeId::ZedOneDark,
-                                "深色默认",
-                                ThemeSwatch::new(0x14171D, 0x1B1F27, 0x3B82F6),
+                                "Dark",
+                                ThemeSwatch::from_theme_id(ThemeId::ZedOneDark),
                                 cfg.dark_theme == ThemeId::ZedOneDark,
                                 palette,
                                 cx.listener(move |_, _, _, cx| {
@@ -766,8 +1121,8 @@ impl SettingsView {
                             ))
                             .child(theme_preview_card(
                                 ThemeId::CatppuccinMocha,
-                                "深色柔和",
-                                ThemeSwatch::new(0x1E1E2E, 0x313244, 0xCBA6F7),
+                                "Mocha",
+                                ThemeSwatch::from_theme_id(ThemeId::CatppuccinMocha),
                                 cfg.dark_theme == ThemeId::CatppuccinMocha,
                                 palette,
                                 cx.listener(move |_, _, _, cx| {
@@ -784,8 +1139,8 @@ impl SettingsView {
                             .gap(px(10.0))
                             .child(theme_preview_card(
                                 ThemeId::MinimalLight,
-                                "浅色默认",
-                                ThemeSwatch::new(0xEFF2F6, 0xFFFFFF, 0x2563EB),
+                                "Light",
+                                ThemeSwatch::from_theme_id(ThemeId::MinimalLight),
                                 cfg.light_theme == ThemeId::MinimalLight,
                                 palette,
                                 cx.listener(move |_, _, _, cx| {
@@ -796,8 +1151,8 @@ impl SettingsView {
                             ))
                             .child(theme_preview_card(
                                 ThemeId::CatppuccinLatte,
-                                "浅色暖白",
-                                ThemeSwatch::new(0xEFF1F5, 0xDCE0E8, 0x8839EF),
+                                "Latte",
+                                ThemeSwatch::from_theme_id(ThemeId::CatppuccinLatte),
                                 cfg.light_theme == ThemeId::CatppuccinLatte,
                                 palette,
                                 cx.listener(move |_, _, _, cx| {
@@ -833,9 +1188,16 @@ impl SettingsView {
         let rt_pol_1 = Rc::clone(&self.runtime);
         let rt_pol_2 = Rc::clone(&self.runtime);
         let rt_pol_3 = Rc::clone(&self.runtime);
+        let rt_timeout = Rc::clone(&self.runtime);
         let rt_lock = Rc::clone(&self.runtime);
         let rt_conf = Rc::clone(&self.runtime);
         let rt_rest = Rc::clone(&self.runtime);
+        let has_envelope = self.runtime.vault.has_passphrase_envelope();
+        let pw_btn_label = if has_envelope {
+            t!("settings.vault_privacy.change_pass").to_string()
+        } else {
+            t!("settings.vault_privacy.set_pass").to_string()
+        };
 
         div()
             .flex()
@@ -845,21 +1207,52 @@ impl SettingsView {
                 &t!("settings.vault_privacy.unlock_policy"),
                 Some(
                     div()
-                        .id("settings-vault-lock-now")
-                        .cursor_pointer()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_secondary)
-                        .hover(|s| s.text_color(palette.text_primary))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            if !was_blind_drag_consumed() {
-                                rt_lock.vault.lock();
-                                rt_lock.notify_ui(crate::state::UiEvent::HistoryUpdated);
-                                cx.notify();
-                            }
-                        }))
-                        .child(t!("settings.vault_privacy.lock_now").to_string())
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("settings-vault-change-pw-toggle")
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_blue)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if !was_blind_drag_consumed() {
+                                        this.vault_pass_changing = !this.vault_pass_changing;
+                                        this.vault_pass_status = None;
+                                        if this.vault_pass_changing {
+                                            let fh = if has_envelope {
+                                                this.vault_old_pass_input.read(cx).focus_handle(cx)
+                                            } else {
+                                                this.vault_new_pass_input.read(cx).focus_handle(cx)
+                                            };
+                                            window.focus(&fh, cx);
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(pw_btn_label),
+                        )
+                        .child(
+                            div()
+                                .id("settings-vault-lock-now")
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_secondary)
+                                .hover(|s| s.text_color(palette.text_primary))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    if !was_blind_drag_consumed() {
+                                        rt_lock.vault.lock();
+                                        rt_lock.notify_ui(crate::state::UiEvent::HistoryUpdated);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(t!("settings.vault_privacy.lock_now").to_string()),
+                        )
                         .into_any_element(),
                 ),
                 palette,
@@ -876,6 +1269,12 @@ impl SettingsView {
                         cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
                         palette,
                         cx.listener(move |_, _, _, cx| {
+                            if rt_pol_1
+                                .vault
+                                .is_unlocked(VaultUnlockPolicy::OncePerSession, 60)
+                            {
+                                let _ = rt_pol_1.vault.enable_trusted_while_unlocked();
+                            }
                             rt_pol_1.update_config(|c| {
                                 c.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
                             });
@@ -889,6 +1288,7 @@ impl SettingsView {
                         cfg.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
                         palette,
                         cx.listener(move |_, _, _, cx| {
+                            let _ = rt_pol_2.vault.clear_trusted_cache();
                             rt_pol_2.update_config(|c| {
                                 c.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout
                             });
@@ -902,6 +1302,7 @@ impl SettingsView {
                         cfg.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
                         palette,
                         cx.listener(move |_, _, _, cx| {
+                            let _ = rt_pol_3.vault.clear_trusted_cache();
                             rt_pol_3.update_config(|c| {
                                 c.vault_unlock_policy = VaultUnlockPolicy::OncePerSession
                             });
@@ -909,6 +1310,114 @@ impl SettingsView {
                         }),
                     )),
             )
+            .when(
+                cfg.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
+                |el| {
+                    let items = VAULT_TIMEOUT_OPTIONS
+                        .iter()
+                        .copied()
+                        .map(|mins| {
+                            let rt = Rc::clone(&rt_timeout);
+                            (
+                                format!("{mins} 分钟"),
+                                cfg.vault_timeout_minutes == mins,
+                                Rc::new(cx.listener(move |_, _, _, cx| {
+                                    rt.update_config(|c| c.vault_timeout_minutes = mins);
+                                    cx.notify();
+                                })) as SegmentClickHandler,
+                            )
+                        })
+                        .collect();
+                    el.child(clean_segment_bar(palette.bg_code, items, palette))
+                },
+            )
+            .when(self.vault_pass_changing, |el| {
+                el.child(
+                    soft_group(10.0, 12.0, 7.0, palette)
+                        .when(has_envelope, |g| {
+                            g.child(
+                                div()
+                                    .w_full()
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.bg_surface)
+                                    .px(px(9.0))
+                                    .flex()
+                                    .items_center()
+                                    .child(input_shield(
+                                        "vault-old-pass-shield",
+                                        Input::new(&self.vault_old_pass_input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .focus_bordered(false)
+                                            .text_size(px(11.0))
+                                            .into_any_element(),
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(28.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.bg_surface)
+                                        .px(px(9.0))
+                                        .flex()
+                                        .items_center()
+                                        .child(input_shield(
+                                            "vault-new-pass-shield",
+                                            Input::new(&self.vault_new_pass_input)
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .focus_bordered(false)
+                                                .text_size(px(11.0))
+                                                .into_any_element(),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("vault-save-pass-btn")
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .h(px(28.0))
+                                        .px(px(11.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.accent_blue)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.accent_on_primary)
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            if !was_blind_drag_consumed() {
+                                                this.submit_vault_passphrase_change(win, cx);
+                                            }
+                                        }))
+                                        .child(t!("preview.alias_save").to_string()),
+                                ),
+                        ),
+                )
+            })
+            .when_some(self.vault_pass_status.clone(), |el, (msg, ok)| {
+                el.child(
+                    div()
+                        .text_size(px(10.0))
+                        .line_height(px(13.0))
+                        .text_color(if ok {
+                            palette.accent_green
+                        } else {
+                            palette.accent_red
+                        })
+                        .child(msg),
+                )
+            })
             .child(
                 soft_group(10.0, 14.0, 10.0, palette)
                     .child(clean_toggle_row(
@@ -1397,7 +1906,7 @@ impl SettingsView {
                             .text_size(px(11.0))
                             .line_height(px(15.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(gpui_kit::rgb(0xFFFFFF))
+                            .text_color(palette.accent_on_primary)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !was_blind_drag_consumed() {
                                     this.open_cbx_export_picker(cx);
@@ -1412,7 +1921,7 @@ impl SettingsView {
                             .flex_1()
                             .h(px(32.0))
                             .rounded(px(8.0))
-                            .bg(palette.bg_window)
+                            .bg(palette.bg_elevated)
                             .hover(|s| s.bg(palette.bg_hover))
                             .flex()
                             .items_center()
@@ -1536,7 +2045,7 @@ impl SettingsView {
             let (btn_bg, btn_fg, btn_label, is_busy) = match &dl_status {
                 OcrDownloadStatus::Idle => (
                     palette.accent_blue,
-                    gpui_kit::rgb(0xFFFFFF).into(),
+                    palette.accent_on_primary,
                     t!("settings.ocr.download_load_btn").to_string(),
                     false,
                 ),
@@ -1560,7 +2069,7 @@ impl SettingsView {
                 }
                 OcrDownloadStatus::Error(_) => (
                     palette.accent_blue,
-                    gpui_kit::rgb(0xFFFFFF).into(),
+                    palette.accent_on_primary,
                     t!("settings.ocr.retry_download_btn").to_string(),
                     false,
                 ),
@@ -1946,7 +2455,7 @@ impl SettingsView {
                         .bg(palette.accent_green)
                         .text_size(px(10.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(gpui_kit::rgb(0xFFFFFF))
+                        .text_color(palette.accent_on_primary)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if !was_blind_drag_consumed() {
                                 rt_dl.download_update_async(release_info.clone());
@@ -1970,7 +2479,7 @@ impl SettingsView {
                         .bg(palette.accent_green)
                         .text_size(px(10.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(gpui_kit::rgb(0xFFFFFF))
+                        .text_color(palette.accent_on_primary)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if !was_blind_drag_consumed() {
                                 if let Ok(true) = rt_apply.apply_staged_update() {
@@ -2282,8 +2791,8 @@ fn section_header(label: &str, right: Option<AnyElement>, palette: &ThemePalette
 fn soft_group(pad_y: f32, pad_x: f32, gap: f32, palette: &ThemePalette) -> gpui_kit::Div {
     div()
         .w_full()
-        .rounded(px(10.0))
-        .bg(palette.bg_window)
+        .rounded(px(LayoutSpec::SETTINGS_CARD_RADIUS))
+        .bg(palette.bg_code)
         .px(px(pad_x))
         .py(px(pad_y))
         .flex()
@@ -2333,13 +2842,32 @@ fn lang_pill(
         .into_any_element()
 }
 
-fn hotkey_row(label: &str, combo: &str, palette: &ThemePalette) -> AnyElement {
+fn interactive_hotkey_row(
+    id: &'static str,
+    label: &str,
+    combo: &str,
+    recording: bool,
+    palette: &ThemePalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let pill_text = if recording {
+        t!("settings.general.hotkey_press_prompt").to_string()
+    } else {
+        combo.replace('+', " + ")
+    };
     div()
+        .id(id)
+        .cursor_pointer()
         .w_full()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
+        .on_click(move |ev, win, cx| {
+            if !was_blind_drag_consumed() {
+                on_click(ev, win, cx);
+            }
+        })
         .child(
             div()
                 .text_size(px(12.0))
@@ -2352,13 +2880,22 @@ fn hotkey_row(label: &str, combo: &str, palette: &ThemePalette) -> AnyElement {
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(6.0))
-                .bg(palette.bg_elevated)
+                .bg(if recording {
+                    palette.accent_blue_soft
+                } else {
+                    palette.bg_elevated
+                })
+                .hover(|s| if recording { s } else { s.bg(palette.bg_hover) })
                 .font_family(mono_font_family())
                 .text_size(px(10.0))
                 .line_height(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_primary)
-                .child(combo.replace('+', " + ")),
+                .text_color(if recording {
+                    palette.accent_blue
+                } else {
+                    palette.text_primary
+                })
+                .child(pill_text),
         )
         .into_any_element()
 }
@@ -2581,11 +3118,12 @@ struct ThemeSwatch {
 }
 
 impl ThemeSwatch {
-    const fn new(bg: u32, pane: u32, accent: u32) -> Self {
+    const fn from_theme_id(id: ThemeId) -> Self {
+        let tokens = id.tokens();
         Self {
-            bg: RgbHex(bg),
-            pane: RgbHex(pane),
-            accent: RgbHex(accent),
+            bg: tokens.bg_window,
+            pane: tokens.bg_surface,
+            accent: tokens.accent_blue,
         }
     }
 }
@@ -2605,11 +3143,11 @@ fn theme_preview_card(
         )))
         .cursor_pointer()
         .flex_1()
-        .rounded(px(10.0))
+        .rounded(px(LayoutSpec::SETTINGS_CARD_RADIUS))
         .bg(if active {
             palette.bg_selected
         } else {
-            palette.bg_window
+            palette.bg_code
         })
         .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
         .px(px(12.0))
@@ -2871,4 +3409,155 @@ fn next_cycle<T: Copy + PartialEq>(options: &[T], current: T) -> T {
         .map(|i| (i + 1) % options.len())
         .unwrap_or(0);
     options[idx]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordedHotkeyOutcome {
+    IgnoreModifierOnly,
+    MissingModifier,
+    Unsupported(String),
+    Valid(String),
+}
+
+fn format_recorded_hotkey(ks: &gpui_kit::Keystroke) -> RecordedHotkeyOutcome {
+    let raw_key = ks.key.trim();
+    let lower = raw_key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "control"
+            | "ctrl"
+            | "alt"
+            | "option"
+            | "shift"
+            | "platform"
+            | "cmd"
+            | "super"
+            | "win"
+            | "capslock"
+    ) {
+        return RecordedHotkeyOutcome::IgnoreModifierOnly;
+    }
+
+    let is_fn_key = lower.starts_with('f')
+        && lower[1..]
+            .parse::<u8>()
+            .is_ok_and(|n| (1..=12).contains(&n));
+    let has_primary_mod = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
+    if !has_primary_mod && !is_fn_key {
+        return RecordedHotkeyOutcome::MissingModifier;
+    }
+
+    let canonical_key = match lower.as_str() {
+        "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m" | "n" | "o"
+        | "p" | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z" | "0" | "1" | "2"
+        | "3" | "4" | "5" | "6" | "7" | "8" | "9" => raw_key.to_ascii_uppercase(),
+        _ if is_fn_key => raw_key.to_ascii_uppercase(),
+        "space" | " " => "Space".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "enter" | "return" => "Enter".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "insert" => "Insert".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "up" => "Up".to_owned(),
+        "down" => "Down".to_owned(),
+        "left" => "Left".to_owned(),
+        "right" => "Right".to_owned(),
+        "\\" | "backslash" => "\\".to_owned(),
+        "`" | "backquote" => "`".to_owned(),
+        "-" | "minus" => "-".to_owned(),
+        "=" | "equal" => "=".to_owned(),
+        "[" => "[".to_owned(),
+        "]" => "]".to_owned(),
+        ";" => ";".to_owned(),
+        "'" => "'".to_owned(),
+        "," => ",".to_owned(),
+        "." => ".".to_owned(),
+        "/" => "/".to_owned(),
+        _ => return RecordedHotkeyOutcome::Unsupported(raw_key.to_owned()),
+    };
+
+    let mut parts = Vec::with_capacity(5);
+    if ks.modifiers.control {
+        parts.push("Ctrl".to_owned());
+    }
+    if ks.modifiers.alt {
+        parts.push("Alt".to_owned());
+    }
+    if ks.modifiers.shift {
+        parts.push("Shift".to_owned());
+    }
+    if ks.modifiers.platform {
+        parts.push(if cfg!(target_os = "macos") {
+            "Cmd".to_owned()
+        } else {
+            "Win".to_owned()
+        });
+    }
+    parts.push(canonical_key);
+
+    let spec = parts.join("+");
+    if clipboardx_platform::parse_hotkey(&spec).is_ok() {
+        RecordedHotkeyOutcome::Valid(spec)
+    } else {
+        RecordedHotkeyOutcome::Unsupported(raw_key.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_recorder_rejects_bare_letters_and_normalizes_valid_combos() {
+        let bare = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers::default(),
+            key: "v".to_owned(),
+            key_char: Some("v".to_owned()),
+        };
+        assert_eq!(
+            format_recorded_hotkey(&bare),
+            RecordedHotkeyOutcome::MissingModifier
+        );
+
+        let mod_only = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            key: "control".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            format_recorded_hotkey(&mod_only),
+            RecordedHotkeyOutcome::IgnoreModifierOnly
+        );
+
+        let combo = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "\\".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            format_recorded_hotkey(&combo),
+            RecordedHotkeyOutcome::Valid("Ctrl+Shift+\\".to_owned())
+        );
+
+        let fn_key = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers::default(),
+            key: "f9".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            format_recorded_hotkey(&fn_key),
+            RecordedHotkeyOutcome::Valid("F9".to_owned())
+        );
+    }
 }

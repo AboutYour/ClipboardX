@@ -7,32 +7,33 @@ use std::time::{Duration, Instant};
 
 use clipboardx_core::inspector::parse_data_image_uri;
 use clipboardx_model::{
-    ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, Group, GroupId, LayoutSpec,
-    PlatformBridge, SmartSubtype, VaultEntry, VaultEntryId, VaultUnlockPolicy,
+    ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, FilterTab, Group, GroupId,
+    LayoutSpec, PlatformBridge, SmartSubtype, VaultEntry, VaultEntryId, VaultUnlockPolicy,
 };
-use clipboardx_platform::{AutofillAction, open_external_url};
+use clipboardx_platform::{AutofillAction, open_external_url, reveal_file_in_os};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
     ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, ObjectFit, Pixels, Point,
-    Render, SharedString, Subscription, Task, Window, div, img, list, px,
+    Render, SharedString, StyledText, Subscription, Task, Window, div, img, list, px,
 };
 use rust_i18n::t;
 
 use crate::history::preview::{
-    PreparedPreview, PreviewCallbacks, PreviewRenderProps, decode_base64_bytes,
-    format_relative_time, render_preview_card,
+    PreparedPreview, PreviewCallbacks, PreviewRenderProps, build_query_highlights,
+    decode_base64_bytes, format_relative_time, render_preview_card,
 };
 use crate::icons::{
     AppIcon, app_icon, input_shield, is_blind_dragging, kit_icon, reset_blind_drag_click_guard,
     was_blind_drag_consumed,
 };
+use crate::shell::hover_preview_popup::HoverPreviewContent;
 use crate::state::AppRuntime;
 use crate::theme::{
-    ThemePalette, extract_color_swatch_hsla, resolve_theme_id, sync_component_theme,
-    ui_font_family, ui_weight_bold,
+    ThemePalette, extract_color_swatch_hsla, mono_font_family, resolve_theme_id,
+    sync_component_theme, ui_font_family, ui_weight_bold,
 };
 use crate::vault::{
     RowContextMenuCb, RowHoverCb, RowIndexCb, VaultCallbacks, VaultPaneProps, VaultRowActions,
@@ -41,17 +42,38 @@ use crate::vault::{
 
 const WARM_THUMB_BATCH: usize = 2;
 const TAB_HOVER_DWELL_MS: u64 = 55;
-const DUAL_LEFT_LIST_WIDTH: f32 = 256.0;
+const DUAL_LEFT_LIST_WIDTH: f32 = LayoutSpec::LEFT_LIST_WIDTH;
+const SLIM_LIST_TOP_LOGICAL_Y: f32 = 70.0;
+const LIST_ROW_STRIDE_LOGICAL: f32 = 44.0;
+const INITIAL_FETCH_LIMIT: usize = 120;
+const MAX_FETCH_LIMIT: usize = 2400;
+
+/// Target item kind for the slim-mode external hover preview popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoverPreviewTarget {
+    Clip(ClipItemId),
+    Vault(VaultEntryId),
+}
+
+/// Request payload emitted when hovering or keyboard-navigating rows in slim mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoverPreviewRequest {
+    pub target: HoverPreviewTarget,
+    /// Logical vertical center of the row inside the main panel's visual shell.
+    pub row_visual_center_y: f32,
+    /// Whether triggered by keyboard navigation (`Up` / `Down`) for zero-debounce display.
+    pub immediate: bool,
+}
 
 /// Window action requested by the panel view to the shell controller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PanelRequest {
     HideWindow,
     AfterPaste,
     OpenSettings,
     ToggleCompact,
     ToggleWindowPin,
-    HoverImagePreview(Option<ClipItemId>),
+    HoverPreview(Option<HoverPreviewRequest>),
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +136,7 @@ pub struct HistoryPanel {
     active_group: Option<GroupId>,
     groups: Vec<Group>,
     search_query: String,
+    fetch_limit: usize,
     rows: Rc<[RowEntry]>,
     total_count: u64,
     active_index: Option<usize>,
@@ -127,6 +150,8 @@ pub struct HistoryPanel {
     vault_has_passphrase: bool,
     cached_image: Option<(ClipItemId, Arc<Image>)>,
     copied_feedback: Option<(String, Instant)>,
+    copied_clear_task: Option<Task<()>>,
+    vault_delete_confirm_task: Option<Task<()>>,
 }
 
 impl Focusable for HistoryPanel {
@@ -166,18 +191,26 @@ impl HistoryPanel {
         let content_input =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("编辑剪贴板文本内容..."));
 
-        let vault_ui = VaultUiState::new(window, cx, |panel, window, cx| {
-            panel.submit_vault_unlock_passphrase(window, cx);
-        });
+        let vault_ui = VaultUiState::new(
+            window,
+            cx,
+            |panel, window, cx| {
+                panel.submit_vault_unlock_passphrase(window, cx);
+            },
+            |panel, window, cx| {
+                panel.save_vault_editor(window, cx);
+            },
+        );
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, _window, cx| {
             if matches!(ev, InputEvent::Change) {
                 let text = state.read(cx).value().to_string();
                 if text != this.search_query {
                     this.search_query = text;
+                    this.fetch_limit = INITIAL_FETCH_LIMIT;
                     this.active_index = None;
                     this.pointer_hovered_index = None;
-                    this.refresh_items(cx);
+                    this.refresh_items_with_scroll(cx, true);
                 }
             }
         });
@@ -212,7 +245,8 @@ impl HistoryPanel {
             image_actual_size: false,
             vault_ui,
             _subscriptions: vec![search_sub, alias_sub, group_sub],
-            list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            list_state: ListState::new(0, ListAlignment::Top, px(240.0))
+                .with_uniform_item_height(px(LIST_ROW_STRIDE_LOGICAL)),
             palette,
             is_slim,
             window_pinned: false,
@@ -221,6 +255,7 @@ impl HistoryPanel {
             active_group: None,
             groups: Vec::new(),
             search_query: String::new(),
+            fetch_limit: INITIAL_FETCH_LIMIT,
             rows: Rc::from([]),
             total_count: 0,
             active_index: None,
@@ -234,6 +269,8 @@ impl HistoryPanel {
             vault_has_passphrase: false,
             cached_image: None,
             copied_feedback: None,
+            copied_clear_task: None,
+            vault_delete_confirm_task: None,
         };
         panel.refresh_items(cx);
         panel
@@ -251,12 +288,14 @@ impl HistoryPanel {
     }
 
     pub fn is_editing_inline(&self) -> bool {
+        self.is_editing_inline_form() || self.group_popover_open || self.context_menu.is_some()
+    }
+
+    pub fn is_editing_inline_form(&self) -> bool {
         self.vault_ui.editor_open
             || self.alias_editing_id.is_some()
             || self.group_editing_id.is_some()
             || self.content_editing_id.is_some()
-            || self.group_popover_open
-            || self.context_menu.is_some()
     }
 
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
@@ -264,8 +303,14 @@ impl HistoryPanel {
         window.focus(&focus, cx);
     }
 
-    /// Reloads history items, groups, unlocked vault entries, and image thumbnails.
+    /// Reloads history items, groups, unlocked vault entries, and image thumbnails,
+    /// preserving the current virtualized scroll offset unless a filter/query reset occurred.
     pub fn refresh_items(&mut self, cx: &mut Context<'_, Self>) {
+        self.refresh_items_with_scroll(cx, false);
+    }
+
+    fn refresh_items_with_scroll(&mut self, cx: &mut Context<'_, Self>, reset_scroll: bool) {
+        let prev_scroll = self.list_state.logical_scroll_top();
         let cfg = self.runtime.snapshot_config();
         let tab = self.active_tab;
         let query = self.search_query.clone();
@@ -319,11 +364,10 @@ impl HistoryPanel {
                     combined.push(RowEntry::Vault(entry));
                 }
             }
-            let fetch_limit = if query.trim().is_empty() { 60 } else { 120 };
             let clip_hits = self
                 .runtime
                 .service
-                .query_summaries(tab, group, &query, fetch_limit)
+                .query_summaries(tab, group, &query, self.fetch_limit)
                 .unwrap_or_default();
             for clip in clip_hits {
                 combined.push(RowEntry::Clip(clip));
@@ -338,7 +382,16 @@ impl HistoryPanel {
         self.rows = Rc::from(combined);
         self.selected_item = None;
         self.prepared_preview = None;
-        self.list_state.reset(self.rows.len());
+        self.list_state
+            .reset_with_uniform_height(self.rows.len(), px(LIST_ROW_STRIDE_LOGICAL));
+        if !reset_scroll
+            && !self.rows.is_empty()
+            && (prev_scroll.item_ix > 0 || f32::from(prev_scroll.offset_in_item) > 0.5)
+        {
+            let mut clamped_scroll = prev_scroll;
+            clamped_scroll.item_ix = clamped_scroll.item_ix.min(self.rows.len() - 1);
+            self.list_state.scroll_to(clamped_scroll);
+        }
         self.warm_visible_thumbnails();
 
         if self.rows.is_empty() {
@@ -349,20 +402,41 @@ impl HistoryPanel {
             self.prepared_preview = None;
             self.selected_vault = None;
             self.cached_image = None;
+            if self.is_slim {
+                (self.on_request)(PanelRequest::HoverPreview(None));
+            }
         } else {
             if let Some(menu) = &self.context_menu
                 && menu.row_index >= self.rows.len()
             {
                 self.context_menu = None;
             }
-            if let Some(idx) = self.active_index
-                && idx >= self.rows.len()
-            {
-                self.active_index = Some(self.rows.len() - 1);
+            match self.active_index {
+                None => {
+                    self.active_index = Some(0);
+                }
+                Some(idx) if idx >= self.rows.len() => {
+                    self.active_index = Some(self.rows.len() - 1);
+                }
+                _ => {}
             }
             self.load_preview_entry();
         }
         cx.notify();
+    }
+
+    fn maybe_load_more(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        if self.active_tab != FilterTab::Accounts
+            && self.rows.len() >= self.fetch_limit
+            && (self.rows.len() as u64) < self.total_count
+            && self.fetch_limit < MAX_FETCH_LIMIT
+        {
+            self.fetch_limit = (self.fetch_limit + INITIAL_FETCH_LIMIT).min(MAX_FETCH_LIMIT);
+            self.refresh_items_with_scroll(cx, false);
+            true
+        } else {
+            false
+        }
     }
 
     /// Loads encrypted image thumbnails into the shared runtime cache and precomputes the first
@@ -464,7 +538,7 @@ impl HistoryPanel {
     /// Requests the shell controller to perform a smooth `328 <-> 680` drawer toggle.
     pub fn toggle_compact(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) {
         self.context_menu = None;
-        (self.on_request)(PanelRequest::HoverImagePreview(None));
+        (self.on_request)(PanelRequest::HoverPreview(None));
         (self.on_request)(PanelRequest::ToggleCompact);
     }
 
@@ -477,14 +551,109 @@ impl HistoryPanel {
             return;
         }
         self.active_tab = tab;
+        self.fetch_limit = INITIAL_FETCH_LIMIT;
         self.vault_ui.editor_open = false;
+        self.vault_ui.reveal_password = false;
+        self.vault_ui.confirm_delete_id = None;
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.context_menu = None;
         self.active_index = None;
         self.pointer_hovered_index = None;
-        (self.on_request)(PanelRequest::HoverImagePreview(None));
-        self.refresh_items(cx);
+        (self.on_request)(PanelRequest::HoverPreview(None));
+        self.refresh_items_with_scroll(cx, true);
+    }
+
+    /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
+    pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
+        let top = self.list_state.logical_scroll_top();
+        let delta_rows = (ix as isize - top.item_ix as isize) as f32;
+        let rel_y = delta_rows * LIST_ROW_STRIDE_LOGICAL - f32::from(top.offset_in_item);
+        let center = SLIM_LIST_TOP_LOGICAL_Y + rel_y + 21.0;
+        center.clamp(
+            SLIM_LIST_TOP_LOGICAL_Y + 21.0,
+            LayoutSpec::WINDOW_HEIGHT - 33.0,
+        )
+    }
+
+    pub(crate) fn hover_preview_request_for_index(
+        &self,
+        ix: usize,
+        immediate: bool,
+    ) -> Option<HoverPreviewRequest> {
+        let target = match self.rows.get(ix)? {
+            RowEntry::Clip(summary) => HoverPreviewTarget::Clip(summary.id),
+            RowEntry::Vault(entry) => HoverPreviewTarget::Vault(entry.id),
+        };
+        Some(HoverPreviewRequest {
+            target,
+            row_visual_center_y: self.row_visual_center_y(ix),
+            immediate,
+        })
+    }
+
+    /// Resolves full preview data for the external slim-mode hover popup, reusing `item_cache`
+    /// and warmed GPU thumbnail handles so adjacent row scrubs incur zero SQLite or decode overhead.
+    pub fn resolve_hover_preview_content(
+        &mut self,
+        target: HoverPreviewTarget,
+    ) -> Option<HoverPreviewContent> {
+        match target {
+            HoverPreviewTarget::Clip(id) => {
+                let summary_hint = self.rows.iter().find_map(|r| match r {
+                    RowEntry::Clip(s) if s.id == id => Some(s),
+                    _ => None,
+                });
+                let (item, prepared) = if let Some(cached) =
+                    self.item_cache.get(&id).filter(|(it, _)| {
+                        summary_hint.is_none_or(|s| {
+                            it.summary.updated_at_ms == s.updated_at_ms
+                                && it.summary.is_pinned == s.is_pinned
+                                && it.summary.group_id == s.group_id
+                                && it.summary.alias == s.alias
+                                && it.summary.ocr_text == s.ocr_text
+                        })
+                    }) {
+                    cached.clone()
+                } else {
+                    let fetched = self.runtime.service.get_item(id).ok()?;
+                    let prep = PreparedPreview::from_item(&fetched);
+                    if self.item_cache.len() >= 16 {
+                        self.item_cache.clear();
+                    }
+                    self.item_cache.insert(id, (fetched.clone(), prep.clone()));
+                    (fetched, prep)
+                };
+
+                let (image, image_orig_dims) = if item.summary.kind == ClipKind::Image {
+                    if let Some(cached) = self.runtime.get_or_load_image_thumb(id) {
+                        (Some(cached.image), (cached.orig_w, cached.orig_h))
+                    } else {
+                        (
+                            None,
+                            (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32),
+                        )
+                    }
+                } else if item.summary.subtype == SmartSubtype::Base64 {
+                    (load_data_uri_image(item.full_text.trim()), (0, 0))
+                } else {
+                    (None, (0, 0))
+                };
+
+                Some(HoverPreviewContent::Clip {
+                    item: Rc::new(item),
+                    prepared: Rc::new(prepared),
+                    image,
+                    image_orig_dims,
+                })
+            }
+            HoverPreviewTarget::Vault(vid) => self.rows.iter().find_map(|r| match r {
+                RowEntry::Vault(entry) if entry.id == vid => {
+                    Some(HoverPreviewContent::Vault(Rc::new(entry.clone())))
+                }
+                _ => None,
+            }),
+        }
     }
 
     fn load_preview_entry(&mut self) {
@@ -494,6 +663,8 @@ impl HistoryPanel {
         match target {
             Some(RowEntry::Clip(summary)) => {
                 self.selected_vault = None;
+                self.vault_ui.reveal_password = false;
+                self.vault_ui.confirm_delete_id = None;
                 let id = summary.id;
                 if self
                     .selected_item
@@ -556,12 +727,18 @@ impl HistoryPanel {
                 self.selected_item = None;
                 self.prepared_preview = None;
                 self.cached_image = None;
+                if self.selected_vault.as_ref().map(|e| e.id) != Some(entry.id) {
+                    self.vault_ui.reveal_password = false;
+                    self.vault_ui.confirm_delete_id = None;
+                }
                 self.selected_vault = Some(entry.clone());
             }
             None => {
                 self.selected_item = None;
                 self.prepared_preview = None;
                 self.selected_vault = None;
+                self.vault_ui.reveal_password = false;
+                self.vault_ui.confirm_delete_id = None;
                 self.cached_image = None;
             }
         }
@@ -579,7 +756,12 @@ impl HistoryPanel {
             self.alias_editing_id = None;
             self.context_menu = None;
             self.list_state.scroll_to_reveal_item(clamped);
-            self.load_preview_entry();
+            if self.is_slim {
+                let req = self.hover_preview_request_for_index(clamped, true);
+                (self.on_request)(PanelRequest::HoverPreview(req));
+            } else {
+                self.load_preview_entry();
+            }
             cx.notify();
         }
     }
@@ -598,11 +780,8 @@ impl HistoryPanel {
         match row {
             RowEntry::Clip(summary) => {
                 if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
-                    let payload = clipboardx_model::ClipboardPayload::Text {
-                        plain: summary.ocr_text.trim().to_owned(),
-                    };
-                    let _ =
-                        PlatformBridge::write_clipboard(self.runtime.platform.as_ref(), &payload);
+                    self.runtime
+                        .execute_raw_text_paste(summary.ocr_text.trim().to_owned());
                     (self.on_request)(PanelRequest::AfterPaste);
                     return;
                 }
@@ -634,7 +813,8 @@ impl HistoryPanel {
     }
 
     fn submit_vault_unlock_passphrase(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let pass = self.vault_ui.passphrase_input.read(cx).value().to_string();
+        let pass =
+            zeroize::Zeroizing::new(self.vault_ui.passphrase_input.read(cx).value().to_string());
         if pass.len() < 4 {
             self.vault_ui.unlock_key_mismatch = false;
             self.vault_ui.unlock_error = Some(t!("vault.passphrase_too_short").to_string());
@@ -959,12 +1139,34 @@ impl HistoryPanel {
         pass_focus.is_focused(window)
     }
 
+    fn has_active_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
+        for input in [&self.search_input, &self.alias_input, &self.group_input] {
+            if input.update(cx, |s, cx| {
+                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
+            }) {
+                return true;
+            }
+        }
+        if self.content_editing_id.is_some()
+            && self.content_input.update(cx, |s, cx| {
+                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
+            })
+        {
+            return true;
+        }
+        self.vault_ui.has_ime_composition(window, cx)
+    }
+
     fn handle_capture_key_down(
         &mut self,
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.has_active_ime_composition(window, cx) {
+            return;
+        }
+
         let key = ev.keystroke.key.as_str();
         let mods = ev.keystroke.modifiers;
         let secondary = mods.secondary(cx);
@@ -1000,6 +1202,27 @@ impl HistoryPanel {
                 cx.stop_propagation();
                 return;
             }
+            let pass_focused = self
+                .vault_ui
+                .passphrase_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            if pass_focused {
+                let has_val = !self.vault_ui.passphrase_input.read(cx).value().is_empty();
+                if has_val {
+                    self.vault_ui
+                        .passphrase_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                } else {
+                    self.active_tab = FilterTab::All;
+                    let search_focus = self.search_input.read(cx).focus_handle(cx);
+                    window.focus(&search_focus, cx);
+                    self.refresh_items_with_scroll(cx, true);
+                }
+                cx.stop_propagation();
+                return;
+            }
         }
 
         if key == "enter" && secondary && self.content_editing_id.is_some() {
@@ -1008,7 +1231,7 @@ impl HistoryPanel {
             return;
         }
 
-        if self.is_subform_focused(window, cx) && !secondary {
+        if self.is_subform_focused(window, cx) {
             return;
         }
 
@@ -1025,11 +1248,50 @@ impl HistoryPanel {
             }
             "down" => {
                 if !self.rows.is_empty() {
+                    if self
+                        .active_index
+                        .is_some_and(|cur| cur + 4 >= self.rows.len())
+                    {
+                        let _ = self.maybe_load_more(cx);
+                    }
                     let next = match self.active_index {
                         Some(cur) => (cur + 1).min(self.rows.len() - 1),
                         None => 0,
                     };
                     self.select_index(next, cx);
+                }
+                cx.stop_propagation();
+            }
+            "pageup" => {
+                if !self.rows.is_empty() {
+                    let next = self.active_index.unwrap_or(0).saturating_sub(7);
+                    self.select_index(next, cx);
+                }
+                cx.stop_propagation();
+            }
+            "pagedown" => {
+                if !self.rows.is_empty() {
+                    if self
+                        .active_index
+                        .is_some_and(|cur| cur + 10 >= self.rows.len())
+                    {
+                        let _ = self.maybe_load_more(cx);
+                    }
+                    let next = (self.active_index.unwrap_or(0) + 7).min(self.rows.len() - 1);
+                    self.select_index(next, cx);
+                }
+                cx.stop_propagation();
+            }
+            "home" if self.search_query.is_empty() && !secondary => {
+                if !self.rows.is_empty() {
+                    self.select_index(0, cx);
+                }
+                cx.stop_propagation();
+            }
+            "end" if self.search_query.is_empty() && !secondary => {
+                if !self.rows.is_empty() {
+                    let _ = self.maybe_load_more(cx);
+                    self.select_index(self.rows.len() - 1, cx);
                 }
                 cx.stop_propagation();
             }
@@ -1040,12 +1302,14 @@ impl HistoryPanel {
             "escape" => {
                 if self.active_group.is_some() {
                     self.active_group = None;
-                    self.refresh_items(cx);
+                    self.fetch_limit = INITIAL_FETCH_LIMIT;
+                    self.refresh_items_with_scroll(cx, true);
                 } else if !self.search_query.is_empty() {
                     self.search_query.clear();
+                    self.fetch_limit = INITIAL_FETCH_LIMIT;
                     self.search_input
                         .update(cx, |state, cx| state.set_value("", window, cx));
-                    self.refresh_items(cx);
+                    self.refresh_items_with_scroll(cx, true);
                 } else {
                     (self.on_request)(PanelRequest::HideWindow);
                 }
@@ -1061,6 +1325,14 @@ impl HistoryPanel {
             }
             "e" if secondary => {
                 self.begin_content_edit(window, cx);
+                cx.stop_propagation();
+            }
+            "f2" if !secondary && !mods.alt => {
+                self.begin_alias_edit(window, cx);
+                cx.stop_propagation();
+            }
+            "m" if secondary => {
+                self.begin_alias_edit(window, cx);
                 cx.stop_propagation();
             }
             "g" if secondary => {
@@ -1080,10 +1352,10 @@ impl HistoryPanel {
                     }
                     self.vault_ui.open_new(window, cx);
                 }
-                self.refresh_items(cx);
+                self.refresh_items_with_scroll(cx, true);
                 cx.stop_propagation();
             }
-            "delete" if secondary => {
+            "delete" | "backspace" if secondary || mods.alt => {
                 self.delete_selected(cx);
                 cx.stop_propagation();
             }
@@ -1106,12 +1378,55 @@ impl HistoryPanel {
 
     fn current_copied_label(&mut self) -> Option<String> {
         if let Some((label, at)) = &self.copied_feedback {
-            if at.elapsed() < Duration::from_secs(2) {
+            if at.elapsed() < Duration::from_millis(1500) {
                 return Some(label.clone());
             }
             self.copied_feedback = None;
         }
         None
+    }
+
+    fn record_copied_feedback(&mut self, key: String, cx: &mut Context<'_, Self>) {
+        self.copied_feedback = Some((key, Instant::now()));
+        cx.notify();
+        self.copied_clear_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1550))
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel
+                    .copied_feedback
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(1500))
+                {
+                    panel.copied_feedback = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn save_image_to_disk(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
+        let Ok(ClipboardPayload::Image { png_bytes, .. }) =
+            self.runtime.service.load_payload_for_paste(id, false)
+        else {
+            return;
+        };
+        let default_dir = self.runtime.backup_dir();
+        let suggested = format!("clipboardx-{}.png", id.0);
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                if let Err(err) = std::fs::write(&path, &png_bytes) {
+                    tracing::warn!(error = %err, "save PNG image failed");
+                    return;
+                }
+                let _ = this.update(cx, |panel, cx| {
+                    panel.record_copied_feedback("top-img-save-chip".to_owned(), cx);
+                });
+            }
+        })
+        .detach();
     }
 }
 
@@ -1128,11 +1443,46 @@ impl Render for HistoryPanel {
             .runtime
             .vault
             .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes);
+        if !vault_unlocked
+            && (self.selected_vault.is_some()
+                || self.rows.iter().any(|r| matches!(r, RowEntry::Vault(_))))
+        {
+            self.selected_vault = None;
+            self.vault_ui.reveal_password = false;
+            self.vault_ui.confirm_delete_id = None;
+            if is_accounts {
+                self.rows = Rc::from([]);
+                self.total_count = 0;
+                self.active_index = None;
+            } else {
+                let filtered: Vec<RowEntry> = self
+                    .rows
+                    .iter()
+                    .filter(|r| !matches!(r, RowEntry::Vault(_)))
+                    .cloned()
+                    .collect();
+                self.rows = Rc::from(filtered);
+                if let Some(idx) = self.active_index
+                    && idx >= self.rows.len()
+                {
+                    self.active_index = self.rows.len().checked_sub(1);
+                }
+            }
+            self.list_state
+                .reset_with_uniform_height(self.rows.len(), px(LIST_ROW_STRIDE_LOGICAL));
+            if self.is_slim {
+                (self.on_request)(PanelRequest::HoverPreview(None));
+            }
+        }
 
-        // Unified 6-tab filter strip for both dual-pane and slim modes.
-        let tabs = FilterTab::ALL_SLIM;
+        let tabs = if slim_visual {
+            FilterTab::ALL_SLIM
+        } else {
+            FilterTab::ALL_FULL
+        };
 
         let show_right = !self.is_slim;
+        let show_slim_locked_vault = slim_visual && is_accounts && !vault_unlocked;
         let body_gap = if show_right { 10.0 } else { 0.0 };
 
         let count_text = if is_accounts {
@@ -1149,27 +1499,33 @@ impl Render for HistoryPanel {
         });
 
         let active_index = self.active_index;
+        let pointer_hovered_index = self.pointer_hovered_index;
         let rows_snapshot = Rc::clone(&self.rows);
         let runtime_for_list = Rc::clone(&self.runtime);
         let groups_for_list = self.groups.clone();
+        let search_query_for_list = self.search_query.clone();
         let list_palette = palette.clone();
         let list_weak = cx.weak_entity();
         let window_pinned = self.window_pinned;
 
-        let right_pane = self.build_right_pane(
-            vault_unlocked,
-            &cfg,
-            cached_image,
-            copied_badge.as_deref(),
-            &palette,
-            cx,
-        );
+        let mut right_pane = if show_right || show_slim_locked_vault {
+            Some(self.build_right_pane(
+                vault_unlocked,
+                &cfg,
+                cached_image,
+                copied_badge.as_deref(),
+                &palette,
+                cx,
+            ))
+        } else {
+            None
+        };
 
         let context_overlay = self.render_context_menu_overlay(slim_visual, &palette, cx);
         let group_popover_overlay = self.render_group_popover_overlay(slim_visual, &palette, cx);
 
         let footer_hint = if self.active_group.is_some() {
-            "按分组筛选中 · Esc 清除筛选".to_owned()
+            t!("groups.filter_active_hint").to_string()
         } else if is_accounts {
             t!("footer.vault_hint").to_string()
         } else if slim_visual {
@@ -1221,7 +1577,7 @@ impl Render for HistoryPanel {
                             .min_w_0()
                             .h(px(26.0))
                             .rounded(px(8.0))
-                            .bg(palette.bg_surface)
+                            .bg(palette.bg_input)
                             .px(px(10.0))
                             .flex()
                             .items_center()
@@ -1429,8 +1785,8 @@ impl Render for HistoryPanel {
                                 .map(|g| g.name.clone())
                         });
                         let group_btn_label = match &active_group_name {
-                            Some(name) => format!("分组 · {name} ▾"),
-                            None => "分组 ▾".to_owned(),
+                            Some(name) => t!("groups.filter_active", name = name).to_string(),
+                            None => t!("groups.filter_btn").to_string(),
                         };
                         let group_active = active_group_name.is_some() || self.group_popover_open;
 
@@ -1493,47 +1849,7 @@ impl Render for HistoryPanel {
                                         .line_height(px(13.0))
                                         .text_color(palette.text_muted)
                                         .child(count_text),
-                                )
-                                .when(is_accounts, |row| {
-                                    row.child(
-                                        div()
-                                            .id("filter-new-account-pill")
-                                            .cursor_pointer()
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .bg(palette.accent_blue_soft)
-                                            .hover(|s| s.bg(palette.bg_hover))
-                                            .text_size(px(10.0))
-                                            .line_height(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.accent_blue)
-                                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                                reset_blind_drag_click_guard();
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if was_blind_drag_consumed() {
-                                                    return;
-                                                }
-                                                let cfg = this.runtime.snapshot_config();
-                                                if this.runtime.vault.is_unlocked(
-                                                    cfg.vault_unlock_policy,
-                                                    cfg.vault_timeout_minutes,
-                                                ) {
-                                                    this.vault_ui.open_new(window, cx);
-                                                    cx.notify();
-                                                } else {
-                                                    let focus = this
-                                                        .vault_ui
-                                                        .passphrase_input
-                                                        .read(cx)
-                                                        .focus_handle(cx);
-                                                    window.focus(&focus, cx);
-                                                }
-                                            }))
-                                            .child("+ 新建账号"),
-                                    )
-                                }),
+                                ),
                         )
                     }),
             )
@@ -1555,12 +1871,33 @@ impl Render for HistoryPanel {
                             .when(!show_right, |el| el.flex_1().min_w_0())
                             .h_full()
                             .overflow_hidden()
-                            .child(
-                                list(self.list_state.clone(), move |ix, _window, _cx| {
+                            .child(if show_slim_locked_vault {
+                                right_pane
+                                    .take()
+                                    .unwrap_or_else(|| div().into_any_element())
+                            } else if slim_visual && rows_snapshot.is_empty() {
+                                render_slim_empty_state(is_accounts, &palette)
+                            } else {
+                                let total_count_for_list = self.total_count;
+                                let fetch_limit_for_list = self.fetch_limit;
+                                list(self.list_state.clone(), move |ix, _window, cx| {
                                     let Some(entry) = rows_snapshot.get(ix) else {
                                         return div().into_any_element();
                                     };
+                                    if ix + 15 >= rows_snapshot.len()
+                                        && rows_snapshot.len() >= fetch_limit_for_list
+                                        && (rows_snapshot.len() as u64) < total_count_for_list
+                                        && fetch_limit_for_list < MAX_FETCH_LIMIT
+                                    {
+                                        let weak_more = list_weak.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = weak_more.update(cx, |panel, cx| {
+                                                let _ = panel.maybe_load_more(cx);
+                                            });
+                                        });
+                                    }
                                     let is_active = active_index == Some(ix);
+                                    let is_pointer_hovered = pointer_hovered_index == Some(ix);
 
                                     let weak_act = list_weak.clone();
                                     let on_activate: RowIndexCb =
@@ -1599,23 +1936,14 @@ impl Render for HistoryPanel {
                                                         panel.load_preview_entry();
                                                     }
                                                 } else if panel.is_slim {
-                                                    let hover_img_id =
-                                                        next_pointer.and_then(|ix| {
-                                                            match panel.rows.get(ix) {
-                                                                Some(RowEntry::Clip(s))
-                                                                    if s.kind
-                                                                        == ClipKind::Image =>
-                                                                {
-                                                                    Some(s.id)
-                                                                }
-                                                                _ => None,
-                                                            }
-                                                        });
-                                                    (panel.on_request)(
-                                                        PanelRequest::HoverImagePreview(
-                                                            hover_img_id,
-                                                        ),
-                                                    );
+                                                    let hover_req = next_pointer.and_then(|ix| {
+                                                        panel.hover_preview_request_for_index(
+                                                            ix, false,
+                                                        )
+                                                    });
+                                                    (panel.on_request)(PanelRequest::HoverPreview(
+                                                        hover_req,
+                                                    ));
                                                 }
                                                 cx.notify();
                                             });
@@ -1625,9 +1953,9 @@ impl Render for HistoryPanel {
                                     let on_context_menu: RowContextMenuCb =
                                         Rc::new(move |idx, pos, cx: &mut App| {
                                             let _ = weak_ctx.update(cx, |panel, cx| {
-                                                (panel.on_request)(
-                                                    PanelRequest::HoverImagePreview(None),
-                                                );
+                                                (panel.on_request)(PanelRequest::HoverPreview(
+                                                    None,
+                                                ));
                                                 panel.select_index(idx, cx);
                                                 panel.pointer_hovered_index = None;
                                                 panel.context_menu = Some(ContextMenuState {
@@ -1664,7 +1992,9 @@ impl Render for HistoryPanel {
                                                     summary,
                                                     thumb,
                                                     group_label,
+                                                    search_query: &search_query_for_list,
                                                     is_active,
+                                                    is_pointer_hovered,
                                                     slim_visual,
                                                 },
                                                 &list_palette,
@@ -1677,6 +2007,7 @@ impl Render for HistoryPanel {
                                                 ix,
                                                 v_entry,
                                                 is_active,
+                                                is_pointer_hovered,
                                                 &list_palette,
                                                 VaultRowActions {
                                                     on_activate,
@@ -1696,8 +2027,9 @@ impl Render for HistoryPanel {
                                         }
                                     }
                                 })
-                                .size_full(),
-                            ),
+                                .size_full()
+                                .into_any_element()
+                            }),
                     )
                     .when(show_right, |el| {
                         el.child(
@@ -1706,7 +2038,7 @@ impl Render for HistoryPanel {
                                 .min_w_0()
                                 .h_full()
                                 .overflow_hidden()
-                                .child(right_pane),
+                                .when_some(right_pane, |d, pane| d.child(pane)),
                         )
                     }),
             )
@@ -1833,15 +2165,24 @@ impl HistoryPanel {
                     )
             });
 
+        let mut scroll_list = div()
+            .id("group-popover-scroll")
+            .max_h(px(208.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
         for (idx, g) in self.groups.iter().enumerate() {
             let gid = g.id;
             let active = self.active_group == Some(gid);
             let dot_color = dot_colors[idx % dot_colors.len()];
-            card = card.child(
+            scroll_list = scroll_list.child(
                 div()
                     .id(SharedString::from(format!("group-pop-{}", gid.0)))
                     .cursor_pointer()
                     .w_full()
+                    .flex_shrink_0()
                     .rounded(px(7.0))
                     .bg(if active {
                         palette.accent_blue_soft
@@ -1883,15 +2224,17 @@ impl HistoryPanel {
         }
 
         if self.groups.is_empty() {
-            card = card.child(
+            scroll_list = scroll_list.child(
                 div()
                     .px(px(8.0))
                     .py(px(4.0))
                     .text_size(px(10.0))
                     .text_color(palette.text_muted)
-                    .child("暂无自定义分组"),
+                    .child(t!("groups.empty").to_string()),
             );
         }
+
+        card = card.child(scroll_list);
 
         card = card.child(
             div()
@@ -1915,7 +2258,7 @@ impl HistoryPanel {
                     this.group_popover_open = false;
                     this.open_note_and_group_editor(false, window, cx);
                 }))
-                .child("+ 新建分组"),
+                .child(t!("groups.new_btn").to_string()),
         );
 
         Some(
@@ -2386,8 +2729,24 @@ impl HistoryPanel {
                         return;
                     }
                     let _ = weak_del.update(cx, |p, cx| {
-                        let _ = p.runtime.vault.delete_entry(id);
-                        p.refresh_items(cx);
+                        if p.vault_ui.confirm_delete_id == Some(id) {
+                            p.vault_ui.confirm_delete_id = None;
+                            p.vault_delete_confirm_task = None;
+                            let _ = p.runtime.vault.delete_entry(id);
+                            p.refresh_items(cx);
+                        } else {
+                            p.vault_ui.confirm_delete_id = Some(id);
+                            cx.notify();
+                            p.vault_delete_confirm_task = Some(cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(Duration::from_secs(3)).await;
+                                let _ = this.update(cx, |panel, cx| {
+                                    if panel.vault_ui.confirm_delete_id == Some(id) {
+                                        panel.vault_ui.confirm_delete_id = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }));
+                        }
                     });
                 }),
                 on_save_editor: Rc::new(move |window, cx| {
@@ -2471,10 +2830,13 @@ impl HistoryPanel {
         }
 
         let runtime_copy = Rc::clone(&self.runtime);
+        let on_req_copy = Rc::clone(&self.on_request);
         let runtime_snippet = Rc::clone(&self.runtime);
         let runtime_ocr = Rc::clone(&self.runtime);
         let runtime_pin = Rc::clone(&self.runtime);
         let runtime_del = Rc::clone(&self.runtime);
+        let weak_snippet = cx.weak_entity();
+        let weak_save_img = cx.weak_entity();
         let weak_alias = cx.weak_entity();
         let weak_group = cx.weak_entity();
         let weak_scale = cx.weak_entity();
@@ -2493,17 +2855,21 @@ impl HistoryPanel {
                 if was_blind_drag_consumed() {
                     return;
                 }
-                let _ = runtime_copy.execute_paste(id, plain, true);
-                runtime_copy.notify_ui(crate::state::UiEvent::HistoryUpdated);
+                if let Err(err) = runtime_copy.execute_paste(id, plain, false) {
+                    tracing::warn!(error = %err, "preview paste action failed");
+                }
+                (on_req_copy)(PanelRequest::AfterPaste);
             }),
-            on_copy_snippet: Rc::new(move |text| {
+            on_copy_snippet: Rc::new(move |key, text, cx| {
                 if was_blind_drag_consumed() {
                     return;
                 }
-                let payload = clipboardx_model::ClipboardPayload::Text { plain: text };
+                let payload = ClipboardPayload::Text { plain: text };
                 let _ =
                     PlatformBridge::write_clipboard(runtime_snippet.platform.as_ref(), &payload);
-                runtime_snippet.notify_ui(crate::state::UiEvent::HistoryUpdated);
+                let _ = weak_snippet.update(cx, |panel, cx| {
+                    panel.record_copied_feedback(key.to_string(), cx);
+                });
             }),
             on_open_url: Rc::new(|url| {
                 if was_blind_drag_consumed() {
@@ -2512,6 +2878,22 @@ impl HistoryPanel {
                 if let Err(err) = open_external_url(&url) {
                     tracing::warn!(error = %err, "open external URL failed");
                 }
+            }),
+            on_reveal_file: Rc::new(|path| {
+                if was_blind_drag_consumed() {
+                    return;
+                }
+                if let Err(err) = reveal_file_in_os(&path) {
+                    tracing::warn!(error = %err, "reveal file in OS failed");
+                }
+            }),
+            on_save_image: Rc::new(move |id, cx| {
+                if was_blind_drag_consumed() {
+                    return;
+                }
+                let _ = weak_save_img.update(cx, |panel, cx| {
+                    panel.save_image_to_disk(id, cx);
+                });
             }),
             on_toggle_image_scale: Rc::new(move |cx| {
                 if was_blind_drag_consumed() {
@@ -2571,6 +2953,12 @@ impl HistoryPanel {
             }),
         };
 
+        let active_ocr_tag = self.runtime.active_ocr_short_name();
+        let ocr_running = self
+            .selected_item
+            .as_ref()
+            .is_some_and(|it| self.runtime.is_ocr_running(it.summary.id));
+
         render_preview_card(
             PreviewRenderProps {
                 item: self.selected_item.as_ref(),
@@ -2580,7 +2968,9 @@ impl HistoryPanel {
                 image_actual_size: self.image_actual_size,
                 group_name,
                 copied_badge,
-                native_ocr_tag: self.runtime.native_ocr_short_name(),
+                native_ocr_tag: &active_ocr_tag,
+                ocr_running,
+                search_query: &self.search_query,
             },
             palette,
             &callbacks,
@@ -2665,7 +3055,7 @@ impl HistoryPanel {
                         this.assign_item_group(target_item_id, None, cx);
                     }
                 }))
-                .child("未分组")
+                .child(t!("groups.ungrouped").to_string())
         });
 
         for g in &self.groups {
@@ -3243,7 +3633,7 @@ impl HistoryPanel {
                                             this.save_content_edit(true, false, win, cx);
                                         }
                                     }))
-                                    .child("存为新条"),
+                                    .child(t!("preview.save_as_new").to_string()),
                             ),
                     )
                     .child(
@@ -3257,13 +3647,13 @@ impl HistoryPanel {
                             .text_size(px(11.0))
                             .line_height(px(15.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(gpui_kit::rgb(0xFFFFFF))
+                            .text_color(palette.accent_on_primary)
                             .on_click(cx.listener(|this, _, win, cx| {
                                 if !was_blind_drag_consumed() {
                                     this.save_content_edit(false, true, win, cx);
                                 }
                             }))
-                            .child("保存并粘贴"),
+                            .child(t!("preview.save_and_paste").to_string()),
                     ),
             )
             .into_any_element()
@@ -3285,7 +3675,9 @@ struct ClipRowProps<'a> {
     summary: &'a ClipSummary,
     thumb: Option<Arc<Image>>,
     group_label: Option<&'a str>,
+    search_query: &'a str,
     is_active: bool,
+    is_pointer_hovered: bool,
     slim_visual: bool,
 }
 
@@ -3300,10 +3692,14 @@ fn render_clip_row(
         summary,
         thumb,
         group_label,
+        search_query,
         is_active,
+        is_pointer_hovered,
         slim_visual,
     } = props;
     let row_bg = if is_active {
+        palette.bg_selected
+    } else if is_pointer_hovered {
         palette.bg_hover
     } else {
         gpui_kit::transparent_black()
@@ -3321,10 +3717,12 @@ fn render_clip_row(
     let source = summary.source_app_name.as_deref().unwrap_or("System");
     let rel_time = format_relative_time(summary.updated_at_ms);
 
-    let subtitle = if let Some(gname) = group_label {
+    let subtitle = if let Some(snippet) = summary.match_snippet.as_deref() {
+        format!("{source} · {snippet}")
+    } else if let Some(gname) = group_label {
         format!("{source} · {gname}")
     } else if summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
-        format!("{source} · 已识字")
+        format!("{source} · {}", t!("preview.ocr_done_tag"))
     } else {
         source.to_owned()
     };
@@ -3332,6 +3730,12 @@ fn render_clip_row(
         alias_trimmed.to_owned()
     } else {
         summary.preview_text.clone()
+    };
+    let title_highlights = build_query_highlights(&display_title, search_query, palette);
+    let subtitle_highlights = if summary.match_snippet.is_some() {
+        build_query_highlights(&subtitle, search_query, palette)
+    } else {
+        Vec::new()
     };
 
     let show_paste_action = is_active && slim_visual;
@@ -3416,7 +3820,26 @@ fn render_clip_row(
         })
         .text_color(palette.text_primary)
         .truncate()
-        .child(display_title);
+        .child(if title_highlights.is_empty() {
+            StyledText::new(display_title).into_any_element()
+        } else {
+            StyledText::new(display_title)
+                .with_highlights(title_highlights)
+                .into_any_element()
+        });
+
+    let subtitle_div = div()
+        .text_size(px(10.0))
+        .line_height(px(13.0))
+        .text_color(palette.text_muted)
+        .truncate()
+        .child(if subtitle_highlights.is_empty() {
+            StyledText::new(subtitle).into_any_element()
+        } else {
+            StyledText::new(subtitle)
+                .with_highlights(subtitle_highlights)
+                .into_any_element()
+        });
 
     div()
         .id(SharedString::from(format!("clip-row-{}", id.0)))
@@ -3471,31 +3894,44 @@ fn render_clip_row(
                                 })
                                 .child(title_div),
                         )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(subtitle),
-                        ),
+                        .child(subtitle_div),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .font_weight(if show_paste_action {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if show_paste_action {
-                            palette.accent_blue
-                        } else {
-                            palette.text_muted
-                        })
-                        .child(right_tag),
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(if show_paste_action {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if show_paste_action {
+                                    palette.accent_blue
+                                } else {
+                                    palette.text_muted
+                                })
+                                .child(right_tag),
+                        )
+                        .when(!show_paste_action && ix < 9, |el| {
+                            el.child(
+                                div()
+                                    .px(px(3.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(palette.bg_elevated)
+                                    .font_family(mono_font_family())
+                                    .text_size(px(8.5))
+                                    .line_height(px(11.0))
+                                    .text_color(palette.text_muted)
+                                    .child(format!("^{}", ix + 1)),
+                            )
+                        }),
                 ),
         )
         .into_any_element()
@@ -3606,7 +4042,68 @@ fn ctx_menu_item(
         .into_any_element()
 }
 
-fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
+fn render_slim_empty_state(is_accounts: bool, palette: &ThemePalette) -> AnyElement {
+    let (badge, badge_bg, badge_fg, title, hint) = if is_accounts {
+        (
+            "KEY",
+            palette.accent_amber_soft,
+            palette.accent_amber,
+            t!("vault.empty_title").to_string(),
+            t!("vault.empty_hint").to_string(),
+        )
+    } else {
+        (
+            "CX",
+            palette.bg_elevated,
+            palette.accent_blue,
+            t!("search.empty_title").to_string(),
+            t!("search.empty_hint").to_string(),
+        )
+    };
+
+    div()
+        .size_full()
+        .rounded(px(10.0))
+        .bg(palette.bg_surface)
+        .px(px(20.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .size(px(34.0))
+                .rounded(px(10.0))
+                .bg(badge_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(mono_font_family())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(badge_fg)
+                .child(badge),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(ui_weight_bold())
+                .text_color(palette.text_primary)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .line_height(px(15.0))
+                .text_color(palette.text_muted)
+                .text_center()
+                .child(hint),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
     let (mime_sub, b64) = parse_data_image_uri(raw)?;
     let bytes = decode_base64_bytes(b64)?;
     let fmt = match mime_sub {

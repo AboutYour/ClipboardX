@@ -30,6 +30,14 @@ pub struct NewClipRecord {
     pub timestamp_ms: i64,
 }
 
+/// Candidate row returned for full-text, pinyin, regex, and fuzzy search ranking.
+#[derive(Debug, Clone)]
+pub struct SearchCandidate {
+    pub summary: ClipSummary,
+    pub search_text: String,
+    pub pinyin_index: String,
+}
+
 /// Encrypted SQLite (`sqlite3mc` ChaCha20-Poly1305) history repository.
 #[derive(Clone)]
 pub struct HistoryStore {
@@ -145,13 +153,44 @@ impl HistoryStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<ClipSummary>, StorageError> {
+        let candidates = self.query_search_candidates(tab, group_id, query, limit)?;
+        Ok(candidates.into_iter().map(|c| c.summary).collect())
+    }
+
+    /// Queries full search candidates (including full `search_text` and `pinyin_index`) using
+    /// FTS5 prefix matching + escaped multi-token `LIKE` recall, with automatic recent-item
+    /// fallback for short subsequence fuzzy queries.
+    pub fn query_search_candidates(
+        &self,
+        tab: FilterTab,
+        group_id: Option<GroupId>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
         if tab == FilterTab::Accounts {
             return Ok(Vec::new());
         }
 
         let conn = self.lock_conn()?;
         let trimmed = query.trim();
+        let primary = self.run_candidate_query(&conn, tab, group_id, trimmed, limit)?;
+        if !primary.is_empty() || trimmed.is_empty() || trimmed.chars().count() > 24 {
+            return Ok(primary);
+        }
 
+        // Subsequence fuzzy fallback when exact/FTS/LIKE recall yields zero rows on a short query.
+        let fallback_limit = (limit.saturating_mul(3)).clamp(80, 240);
+        self.run_candidate_query(&conn, tab, group_id, "", fallback_limit)
+    }
+
+    fn run_candidate_query(
+        &self,
+        conn: &Connection,
+        tab: FilterTab,
+        group_id: Option<GroupId>,
+        trimmed_query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
         let mut clauses = Vec::new();
         let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -172,13 +211,34 @@ impl HistoryStore {
             clauses.push(format!("c.group_id = ?{}", bind_vals.len()));
         }
 
-        if !trimmed.is_empty() {
-            let like_pattern = format!("%{trimmed}%");
-            bind_vals.push(rusqlite::types::Value::Text(like_pattern));
-            let idx = bind_vals.len();
-            clauses.push(format!(
-                "(c.search_text LIKE ?{idx} OR c.alias LIKE ?{idx} OR c.pinyin_index LIKE ?{idx} OR c.ocr_text LIKE ?{idx} OR COALESCE(c.source_app_name, '') LIKE ?{idx})"
-            ));
+        if !trimmed_query.is_empty() {
+            let tokens: Vec<&str> = trimmed_query
+                .split_whitespace()
+                .filter(|t| !t.is_empty())
+                .take(8)
+                .collect();
+
+            let mut token_like_clauses = Vec::with_capacity(tokens.len());
+            for tok in &tokens {
+                let escaped = escape_like_token(tok);
+                let like_pattern = format!("%{escaped}%");
+                bind_vals.push(rusqlite::types::Value::Text(like_pattern));
+                let idx = bind_vals.len();
+                token_like_clauses.push(format!(
+                    "(c.search_text LIKE ?{idx} ESCAPE '\\' OR c.alias LIKE ?{idx} ESCAPE '\\' OR c.pinyin_index LIKE ?{idx} ESCAPE '\\' OR c.ocr_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{idx} ESCAPE '\\')"
+                ));
+            }
+            let combined_like = token_like_clauses.join(" AND ");
+
+            if let Some(fts_expr) = build_fts5_match_expr(&tokens) {
+                bind_vals.push(rusqlite::types::Value::Text(fts_expr));
+                let fts_idx = bind_vals.len();
+                clauses.push(format!(
+                    "(c.id IN (SELECT rowid FROM clip_items_fts WHERE clip_items_fts MATCH ?{fts_idx}) OR ({combined_like}))"
+                ));
+            } else if !combined_like.is_empty() {
+                clauses.push(format!("({combined_like})"));
+            }
         }
 
         let where_sql = if clauses.is_empty() {
@@ -194,7 +254,7 @@ impl HistoryStore {
             "SELECT c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
                     c.preview_text, c.alias, c.ocr_text, c.thumb_ref, c.source_app_name,
                     c.is_pinned, c.group_id, c.use_count, c.byte_size, c.meta_json,
-                    c.created_at, c.updated_at
+                    c.created_at, c.updated_at, c.search_text, c.pinyin_index
              FROM clip_items c
              {where_sql}
              ORDER BY c.is_pinned DESC, c.updated_at DESC
@@ -206,7 +266,16 @@ impl HistoryStore {
             .map_err(|err| StorageError::Database(format!("prepare query failed: {err}")))?;
 
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(bind_vals), map_summary_row)
+            .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                let summary = map_summary_row(row)?;
+                let search_text: String = row.get(17)?;
+                let pinyin_index: String = row.get(18)?;
+                Ok(SearchCandidate {
+                    summary,
+                    search_text,
+                    pinyin_index,
+                })
+            })
             .map_err(|err| StorageError::Database(format!("execute query failed: {err}")))?;
 
         let mut out = Vec::new();
@@ -459,12 +528,15 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Clears all non-pinned history items and garbage-collects unreferenced blobs.
+    /// Clears all non-pinned and ungrouped history items and garbage-collects unreferenced blobs.
     pub fn clear_unpinned(&self) -> Result<usize, StorageError> {
         let orphaned: Vec<(Option<String>, Option<String>)> = {
             let conn = self.lock_conn()?;
             let mut stmt = conn
-                .prepare("SELECT blob_ref, thumb_ref FROM clip_items WHERE is_pinned = 0")
+                .prepare(
+                    "SELECT blob_ref, thumb_ref FROM clip_items
+                     WHERE is_pinned = 0 AND group_id IS NULL",
+                )
                 .map_err(|err| StorageError::Database(format!("clear_unpinned prepare: {err}")))?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -478,8 +550,11 @@ impl HistoryStore {
 
         let deleted = {
             let conn = self.lock_conn()?;
-            conn.execute("DELETE FROM clip_items WHERE is_pinned = 0", [])
-                .map_err(|err| StorageError::Database(format!("clear_unpinned delete: {err}")))?
+            conn.execute(
+                "DELETE FROM clip_items WHERE is_pinned = 0 AND group_id IS NULL",
+                [],
+            )
+            .map_err(|err| StorageError::Database(format!("clear_unpinned delete: {err}")))?
         };
 
         for (blob_ref, thumb_ref) in orphaned {
@@ -488,6 +563,22 @@ impl HistoryStore {
             }
         }
         Ok(deleted)
+    }
+
+    /// Returns distinct encrypted thumbnail blob hashes currently referenced in `clip_items`.
+    pub fn distinct_thumb_refs(&self) -> Result<Vec<String>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL")
+            .map_err(|err| StorageError::Database(format!("distinct_thumb_refs prepare: {err}")))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|err| StorageError::Database(format!("distinct_thumb_refs query: {err}")))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+        }
+        Ok(out)
     }
 
     /// Exports all stored history items with complete inline payloads and blob references.
@@ -748,5 +839,38 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
         meta_json: row.get(14)?,
         created_at_ms: row.get(15)?,
         updated_at_ms: row.get(16)?,
+        match_snippet: None,
     })
+}
+
+fn escape_like_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_fts5_match_expr(tokens: &[&str]) -> Option<String> {
+    let mut fts_terms = Vec::new();
+    for tok in tokens {
+        let cleaned: String = tok
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if cleaned.chars().count() >= 2 {
+            fts_terms.push(format!("\"{cleaned}\"*"));
+        }
+    }
+    if fts_terms.is_empty() {
+        None
+    } else {
+        Some(fts_terms.join(" AND "))
+    }
 }
