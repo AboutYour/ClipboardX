@@ -101,6 +101,12 @@ cargo test --workspace
 
 ---
 
+## Friendly Links
+
+- [LINUX DO](https://linux.do/) — 新的理想型社区
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE-MIT).

@@ -101,6 +101,12 @@ cargo test --workspace
 
 ---
 
+## 友情链接
+
+- [LINUX DO](https://linux.do/) — 新的理想型社区
+
+---
+
 ## 开源协议
 
 基于 [MIT License](LICENSE-MIT) 开源。
