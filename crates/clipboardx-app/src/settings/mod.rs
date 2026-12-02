@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::time::Duration;
 
 use clipboardx_model::{
     AppConfig, CapsuleExpandTrigger, HotkeyTriggerMode, LayoutSpec, Locale, PasteActionMode,
@@ -6,7 +7,9 @@ use clipboardx_model::{
 };
 use clipboardx_ocr::InstalledOcrPlugin;
 use clipboardx_platform::{
-    DesktopSessionDiagnostics, DesktopSessionKind, list_running_desktop_apps, open_external_url,
+    CapturedHotkeyEvent, DesktopSessionDiagnostics, DesktopSessionKind, HotkeyCaptureGuard,
+    is_own_process_foreground, is_reserved_system_hotkey, list_running_desktop_apps,
+    open_external_url, start_hotkey_capture,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -47,6 +50,8 @@ pub struct SettingsView {
     blacklist_adding: bool,
     running_apps: Vec<String>,
     recording_hotkey: Option<HotkeySlot>,
+    hotkey_capture_guard: Option<HotkeyCaptureGuard>,
+    hotkey_capture_epoch: u64,
     hotkey_error: Option<String>,
     vault_old_pass_input: Entity<InputState>,
     vault_new_pass_input: Entity<InputState>,
@@ -146,6 +151,8 @@ impl SettingsView {
             blacklist_adding: false,
             running_apps: Vec::new(),
             recording_hotkey: None,
+            hotkey_capture_guard: None,
+            hotkey_capture_epoch: 0,
             hotkey_error: None,
             vault_old_pass_input,
             vault_new_pass_input,
@@ -281,6 +288,128 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn stop_hotkey_recording(&mut self) {
+        self.recording_hotkey = None;
+        self.hotkey_capture_guard = None;
+        self.hotkey_capture_epoch = self.hotkey_capture_epoch.wrapping_add(1);
+    }
+
+    fn begin_hotkey_recording(
+        &mut self,
+        slot: HotkeySlot,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.hotkey_error = None;
+        if self.recording_hotkey == Some(slot) {
+            self.stop_hotkey_recording();
+            self.focus_self(window, cx);
+            cx.notify();
+            return;
+        }
+
+        self.stop_hotkey_recording();
+        self.recording_hotkey = Some(slot);
+        self.focus_self(window, cx);
+
+        match start_hotkey_capture() {
+            Ok(Some(guard)) => {
+                self.hotkey_capture_guard = Some(guard);
+                let epoch = self.hotkey_capture_epoch;
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        let keep_running = this
+                            .update(cx, |view, cx| {
+                                if view.hotkey_capture_epoch != epoch {
+                                    return false;
+                                }
+                                let Some(active_slot) = view.recording_hotkey else {
+                                    view.stop_hotkey_recording();
+                                    return false;
+                                };
+                                if !is_own_process_foreground() {
+                                    view.stop_hotkey_recording();
+                                    cx.notify();
+                                    return false;
+                                }
+                                let mut captured = None;
+                                if let Some(guard) = view.hotkey_capture_guard.as_ref() {
+                                    while let Some(ev) = guard.try_recv() {
+                                        captured = Some(ev);
+                                    }
+                                } else {
+                                    return false;
+                                }
+                                if let Some(ev) = captured {
+                                    view.apply_captured_hotkey_event(active_slot, ev);
+                                    cx.notify();
+                                }
+                                view.recording_hotkey.is_some()
+                                    && view.hotkey_capture_guard.is_some()
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    "Windows hotkey capture hook unavailable, falling back to window keydown: {err}"
+                );
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn apply_captured_hotkey_event(&mut self, slot: HotkeySlot, event: CapturedHotkeyEvent) {
+        match event {
+            CapturedHotkeyEvent::Cancelled => {
+                self.stop_hotkey_recording();
+                self.hotkey_error = None;
+            }
+            CapturedHotkeyEvent::MissingModifier => {
+                self.hotkey_error =
+                    Some(t!("settings.general.hotkey_err_missing_modifier").to_string());
+            }
+            CapturedHotkeyEvent::ReservedBlocked(spec) => {
+                self.stop_hotkey_recording();
+                self.hotkey_error =
+                    Some(t!("settings.general.hotkey_err_reserved", hotkey = spec).to_string());
+            }
+            CapturedHotkeyEvent::Unsupported(raw) => {
+                self.hotkey_error =
+                    Some(t!("settings.general.hotkey_err_unsupported", key = raw).to_string());
+            }
+            CapturedHotkeyEvent::Captured(spec) => {
+                // Release the capture hook before registering the new runtime hotkey/hook.
+                self.stop_hotkey_recording();
+                if is_reserved_system_hotkey(&spec) {
+                    self.hotkey_error =
+                        Some(t!("settings.general.hotkey_err_reserved", hotkey = spec).to_string());
+                    return;
+                }
+                match self.runtime.update_hotkey(slot, spec) {
+                    Ok(()) => {
+                        self.hotkey_error = None;
+                    }
+                    Err(err) => {
+                        self.hotkey_error = Some(
+                            t!("settings.general.hotkey_err_conflict", reason = err).to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_capture_key_down(
         &mut self,
         ev: &KeyDownEvent,
@@ -292,9 +421,13 @@ impl SettingsView {
         }
 
         if let Some(slot) = self.recording_hotkey {
+            if self.hotkey_capture_guard.is_some() {
+                cx.stop_propagation();
+                return;
+            }
             let key = ev.keystroke.key.as_str();
             if key == "escape" {
-                self.recording_hotkey = None;
+                self.stop_hotkey_recording();
                 self.hotkey_error = None;
                 cx.notify();
                 cx.stop_propagation();
@@ -306,27 +439,18 @@ impl SettingsView {
                 }
                 RecordedHotkeyOutcome::MissingModifier => {
                     self.hotkey_error =
-                        Some("请搭配 Ctrl / Alt / Win 修饰键或使用 F1-F12".to_owned());
+                        Some(t!("settings.general.hotkey_err_missing_modifier").to_string());
                     cx.notify();
                     cx.stop_propagation();
                 }
                 RecordedHotkeyOutcome::Unsupported(raw) => {
-                    self.hotkey_error = Some(format!("不支持的按键：{raw}"));
+                    self.hotkey_error =
+                        Some(t!("settings.general.hotkey_err_unsupported", key = raw).to_string());
                     cx.notify();
                     cx.stop_propagation();
                 }
                 RecordedHotkeyOutcome::Valid(spec) => {
-                    match self.runtime.update_hotkey(slot, spec) {
-                        Ok(()) => {
-                            self.recording_hotkey = None;
-                            self.hotkey_error = None;
-                        }
-                        Err(err) => {
-                            self.recording_hotkey = None;
-                            self.hotkey_error =
-                                Some(format!("快捷键冲突或已被其他软件占用（{err}）"));
-                        }
-                    }
+                    self.apply_captured_hotkey_event(slot, CapturedHotkeyEvent::Captured(spec));
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -509,7 +633,10 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self.recording_hotkey.is_some() && !window.is_window_active() {
+            self.stop_hotkey_recording();
+        }
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
 
@@ -622,7 +749,7 @@ impl Render for SettingsView {
                                     this.storage_status = None;
                                     this.ocr_status = None;
                                     this.blacklist_adding = false;
-                                    this.recording_hotkey = None;
+                                    this.stop_hotkey_recording();
                                     this.hotkey_error = None;
                                     this.vault_pass_changing = false;
                                     this.vault_pass_status = None;
@@ -771,7 +898,7 @@ impl SettingsView {
                         .hover(|s| s.text_color(palette.accent_blue))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !was_blind_drag_consumed() {
-                                this.recording_hotkey = None;
+                                this.stop_hotkey_recording();
                                 this.hotkey_error = rt_reset_hk.reset_default_hotkeys().err();
                                 cx.notify();
                             }
@@ -790,15 +917,7 @@ impl SettingsView {
                         self.recording_hotkey == Some(HotkeySlot::Toggle),
                         palette,
                         cx.listener(|this, _, window, cx| {
-                            this.hotkey_error = None;
-                            this.recording_hotkey =
-                                if this.recording_hotkey == Some(HotkeySlot::Toggle) {
-                                    None
-                                } else {
-                                    Some(HotkeySlot::Toggle)
-                                };
-                            this.focus_self(window, cx);
-                            cx.notify();
+                            this.begin_hotkey_recording(HotkeySlot::Toggle, window, cx);
                         }),
                     ))
                     .child(interactive_hotkey_row(
@@ -808,15 +927,7 @@ impl SettingsView {
                         self.recording_hotkey == Some(HotkeySlot::Compact),
                         palette,
                         cx.listener(|this, _, window, cx| {
-                            this.hotkey_error = None;
-                            this.recording_hotkey =
-                                if this.recording_hotkey == Some(HotkeySlot::Compact) {
-                                    None
-                                } else {
-                                    Some(HotkeySlot::Compact)
-                                };
-                            this.focus_self(window, cx);
-                            cx.notify();
+                            this.begin_hotkey_recording(HotkeySlot::Compact, window, cx);
                         }),
                     ))
                     .child(interactive_hotkey_row(
@@ -826,15 +937,7 @@ impl SettingsView {
                         self.recording_hotkey == Some(HotkeySlot::Pause),
                         palette,
                         cx.listener(|this, _, window, cx| {
-                            this.hotkey_error = None;
-                            this.recording_hotkey =
-                                if this.recording_hotkey == Some(HotkeySlot::Pause) {
-                                    None
-                                } else {
-                                    Some(HotkeySlot::Pause)
-                                };
-                            this.focus_self(window, cx);
-                            cx.notify();
+                            this.begin_hotkey_recording(HotkeySlot::Pause, window, cx);
                         }),
                     ))
                     .when_some(self.hotkey_error.clone(), |el, err| {
@@ -844,6 +947,17 @@ impl SettingsView {
                                 .line_height(px(13.0))
                                 .text_color(palette.accent_red)
                                 .child(err),
+                        )
+                    })
+                    .when(self.runtime.is_hotkey_hook_active(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .text_color(palette.text_muted)
+                                .child(
+                                    t!("settings.general.hotkey_system_hook_active").to_string(),
+                                ),
                         )
                     }),
             )

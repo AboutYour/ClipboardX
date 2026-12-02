@@ -1,6 +1,8 @@
 //! Minimal isolated OS FFI layer. Every `unsafe` block must sit in the narrowest
 //! possible scope and carry an explicit `// SAFETY:` invariant comment.
 
+pub(crate) mod hotkey_hook;
+
 use clipboardx_model::{ForegroundWindowToken, PlatformError};
 
 #[derive(Debug, Clone)]

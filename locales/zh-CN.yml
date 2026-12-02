@@ -194,6 +194,11 @@ settings:
     smooth_morph_sub: "单栏与双栏切换及迷你胶囊收放时启用 180ms 弹性过渡"
     reset_hotkeys: "恢复默认"
     hotkey_press_prompt: "按下组合键… Esc 取消"
+    hotkey_err_missing_modifier: "请搭配 Ctrl / Alt / Win 修饰键或使用 F1–F12"
+    hotkey_err_unsupported: "不支持的按键：%{key}"
+    hotkey_err_reserved: "%{hotkey} 为 Windows 系统安全保留键，不可替换"
+    hotkey_err_conflict: "快捷键冲突或已被其他软件占用（%{reason}）"
+    hotkey_system_hook_active: "已按需启用系统级 Win 热键接管（前台为管理员窗口时受系统权限限制）"
   appearance:
     title: "外观与精选主题"
     subtitle: "GPUI 自绘保证 Win / macOS / Linux 三端像素级视觉一致。"

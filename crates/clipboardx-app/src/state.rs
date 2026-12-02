@@ -656,10 +656,25 @@ impl AppRuntime {
         (ev, toggle_outcome)
     }
 
+    /// Returns `true` when at least one `Win+*` hotkey is currently overridden via Windows
+    /// low-level keyboard hook instead of `RegisterHotKey`.
+    pub fn is_hotkey_hook_active(&self) -> bool {
+        self.hotkey_service
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(HotkeyService::is_system_hook_active))
+            .unwrap_or(false)
+    }
+
     /// Dynamically validates, re-registers, and persists a modified global hotkey binding,
     /// rolling back to the previous OS registration if the target shortcut is already claimed.
     pub fn update_hotkey(&self, slot: HotkeySlot, new_spec: String) -> Result<(), String> {
         clipboardx_platform::parse_hotkey(&new_spec).map_err(|err| err.to_string())?;
+        if clipboardx_platform::is_reserved_system_hotkey(&new_spec) {
+            return Err(format!(
+                "reserved system security shortcut '{new_spec}' cannot be overridden"
+            ));
+        }
         let prev = self.snapshot_config();
         let (next_toggle, next_compact, next_pause) = match slot {
             HotkeySlot::Toggle => (

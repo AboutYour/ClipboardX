@@ -194,6 +194,11 @@ settings:
     smooth_morph_sub: "Enable 180ms cubic-bezier easing for slim/dual & capsule transitions"
     reset_hotkeys: "Reset Defaults"
     hotkey_press_prompt: "Press shortcut… Esc to cancel"
+    hotkey_err_missing_modifier: "Combine with Ctrl / Alt / Win, or use F1–F12"
+    hotkey_err_unsupported: "Unsupported key: %{key}"
+    hotkey_err_reserved: "%{hotkey} is reserved by Windows security and cannot be overridden"
+    hotkey_err_conflict: "Shortcut conflict or already claimed by another app (%{reason})"
+    hotkey_system_hook_active: "System-level Win hotkey override active (subject to Windows UIPI on elevated apps)"
   appearance:
     title: "Appearance & Curated Themes"
     subtitle: "GPUI hardware rendering ensures pixel-exact parity across all OSes."
