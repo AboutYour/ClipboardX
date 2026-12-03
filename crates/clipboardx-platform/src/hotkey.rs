@@ -438,10 +438,6 @@ impl HotkeyService {
         let manager = GlobalHotKeyManager::new()
             .map_err(|err| PlatformError::Hotkey(format!("init hotkey manager failed: {err}")))?;
 
-        let mut registered = Vec::with_capacity(3);
-        #[cfg(target_os = "windows")]
-        let mut hook_bindings = Vec::new();
-
         let slots = [
             (
                 toggle_spec,
@@ -463,36 +459,18 @@ impl HotkeyService {
             ),
         ];
 
-        for (spec, parsed, hk, event) in slots {
-            let required = required_slot == Some(event);
-            match manager.register(hk) {
-                Ok(()) => registered.push(hk),
-                Err(err) => {
-                    #[cfg(target_os = "windows")]
-                    if can_fallback_to_windows_hook(&parsed) {
-                        hook_bindings.push(HookBinding {
-                            event,
-                            modifiers: parsed.modifiers,
-                            vk: parsed.vk,
-                        });
-                        continue;
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    let _ = (parsed, event);
-                    if required {
-                        let _ = manager.unregister_all(&registered);
-                        return Err(PlatformError::Hotkey(format!(
-                            "register {spec} failed: {err}"
-                        )));
-                    }
-                    tracing::warn!(
-                        shortcut = spec,
-                        error = %err,
-                        "secondary global hotkey already claimed by another app; skipping slot"
-                    );
-                }
-            }
-        }
+        let plan = register_slots_with(
+            slots,
+            required_slot,
+            cfg!(target_os = "windows"),
+            |hk| manager.register(hk).map_err(|err| err.to_string()),
+            |regs| {
+                let _ = manager.unregister_all(regs);
+            },
+        )?;
+        let registered = plan.registered;
+        #[cfg(target_os = "windows")]
+        let hook_bindings = plan.hook_bindings;
 
         #[cfg(target_os = "windows")]
         let hook = if hook_bindings.is_empty() {
@@ -555,7 +533,66 @@ impl Drop for HotkeyService {
     }
 }
 
-#[cfg(target_os = "windows")]
+struct SlotRegistrationPlan {
+    registered: Vec<HotKey>,
+    #[cfg(any(target_os = "windows", test))]
+    hook_bindings: Vec<HookBinding>,
+}
+
+fn register_slots_with<R, U>(
+    slots: [(&str, ParsedHotkey, HotKey, HotkeyEventKind); 3],
+    required_slot: Option<HotkeyEventKind>,
+    allow_windows_hook_fallback: bool,
+    mut register_fn: R,
+    mut rollback_fn: U,
+) -> Result<SlotRegistrationPlan, PlatformError>
+where
+    R: FnMut(HotKey) -> Result<(), String>,
+    U: FnMut(&[HotKey]),
+{
+    let mut registered = Vec::with_capacity(3);
+    #[cfg(any(target_os = "windows", test))]
+    let mut hook_bindings = Vec::new();
+
+    for (spec, parsed, hk, event) in slots {
+        let required = required_slot == Some(event);
+        match register_fn(hk) {
+            Ok(()) => registered.push(hk),
+            Err(err) => {
+                #[cfg(any(target_os = "windows", test))]
+                if allow_windows_hook_fallback && can_fallback_to_windows_hook(&parsed) {
+                    hook_bindings.push(HookBinding {
+                        event,
+                        modifiers: parsed.modifiers,
+                        vk: parsed.vk,
+                    });
+                    continue;
+                }
+                #[cfg(not(any(target_os = "windows", test)))]
+                let _ = (allow_windows_hook_fallback, parsed, event);
+                if required {
+                    rollback_fn(&registered);
+                    return Err(PlatformError::Hotkey(format!(
+                        "register {spec} failed: {err}"
+                    )));
+                }
+                tracing::warn!(
+                    shortcut = spec,
+                    error = %err,
+                    "secondary global hotkey already claimed by another app; skipping slot"
+                );
+            }
+        }
+    }
+
+    Ok(SlotRegistrationPlan {
+        registered,
+        #[cfg(any(target_os = "windows", test))]
+        hook_bindings,
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
 const fn can_fallback_to_windows_hook(parsed: &ParsedHotkey) -> bool {
     parsed.modifiers.win && !is_reserved_system_key(parsed.modifiers, parsed.vk)
 }
@@ -1294,5 +1331,129 @@ mod tests {
             TriggerOutcome::Hide
         );
         assert!(!sm.is_visible());
+    }
+
+    #[test]
+    fn hold_to_peek_suppresses_repeated_wm_hotkey_and_toggle_mode_still_toggles() {
+        let mut hold_sm = HotkeyTriggerStateMachine::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            hold_sm.on_hotkey_pressed(HotkeyTriggerMode::HoldToPeek, t0),
+            TriggerOutcome::Show
+        );
+        // Repeated WM_HOTKEY events during long press must never flicker/hide the window.
+        for offset_ms in [250, 300, 350, 400] {
+            assert_eq!(
+                hold_sm.on_hotkey_pressed(
+                    HotkeyTriggerMode::HoldToPeek,
+                    t0 + Duration::from_millis(offset_ms)
+                ),
+                TriggerOutcome::None
+            );
+            assert!(hold_sm.is_visible());
+        }
+        // Releasing after hold hides immediately.
+        assert_eq!(
+            hold_sm.on_modifier_tick(
+                HotkeyTriggerMode::HoldToPeek,
+                false,
+                260,
+                t0 + Duration::from_millis(450)
+            ),
+            TriggerOutcome::Hide
+        );
+        assert!(!hold_sm.is_visible());
+
+        // Pure Toggle mode must still hide on the second press.
+        let mut toggle_sm = HotkeyTriggerStateMachine::new();
+        assert_eq!(
+            toggle_sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, t0),
+            TriggerOutcome::Show
+        );
+        assert!(!toggle_sm.needs_modifier_polling());
+        assert_eq!(
+            toggle_sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, t0 + Duration::from_millis(120)),
+            TriggerOutcome::Hide
+        );
+        assert!(!toggle_sm.is_visible());
+    }
+
+    #[test]
+    fn slot_registration_enforces_only_edited_slot_and_never_blocks_unrelated_conflicts()
+    -> Result<(), PlatformError> {
+        let toggle_parsed = parse_hotkey_spec("Win+V")?;
+        let compact_parsed = parse_hotkey_spec("Ctrl+\\")?;
+        let pause_parsed = parse_hotkey_spec("Ctrl+Alt+P")?;
+        let toggle_hk = toggle_parsed.to_global_hotkey();
+        let compact_hk = compact_parsed.to_global_hotkey();
+        let pause_hk = pause_parsed.to_global_hotkey();
+
+        let make_slots = || {
+            [
+                (
+                    "Win+V",
+                    toggle_parsed,
+                    toggle_hk,
+                    HotkeyEventKind::TogglePanelPressed,
+                ),
+                (
+                    "Ctrl+\\",
+                    compact_parsed,
+                    compact_hk,
+                    HotkeyEventKind::ToggleCompactPressed,
+                ),
+                (
+                    "Ctrl+Alt+P",
+                    pause_parsed,
+                    pause_hk,
+                    HotkeyEventKind::TogglePausePressed,
+                ),
+            ]
+        };
+
+        // Editing TogglePanelPressed to Win+V (OS-claimed -> hook fallback) while unrelated
+        // Ctrl+Alt+P is claimed by another app must succeed without rollback.
+        let mut rolled_back = false;
+        let plan = register_slots_with(
+            make_slots(),
+            Some(HotkeyEventKind::TogglePanelPressed),
+            true,
+            |hk| {
+                if hk.id() == toggle_hk.id() || hk.id() == pause_hk.id() {
+                    Err("already registered".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| rolled_back = true,
+        )?;
+        assert!(!rolled_back);
+        assert_eq!(plan.registered, vec![compact_hk]);
+        assert_eq!(plan.hook_bindings.len(), 1);
+        assert_eq!(
+            plan.hook_bindings[0].event,
+            HotkeyEventKind::TogglePanelPressed
+        );
+        assert_eq!(plan.hook_bindings[0].vk, 0x56);
+
+        // Editing TogglePausePressed itself when Ctrl+Alt+P is claimed MUST fail and roll back
+        // previously registered slots.
+        let mut rolled_back_ids = Vec::new();
+        let err_res = register_slots_with(
+            make_slots(),
+            Some(HotkeyEventKind::TogglePausePressed),
+            true,
+            |hk| {
+                if hk.id() == pause_hk.id() {
+                    Err("occupied by another app".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            |regs| rolled_back_ids.extend(regs.iter().map(HotKey::id)),
+        );
+        assert!(err_res.is_err());
+        assert_eq!(rolled_back_ids, vec![toggle_hk.id(), compact_hk.id()]);
+        Ok(())
     }
 }

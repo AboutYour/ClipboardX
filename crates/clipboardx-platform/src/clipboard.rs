@@ -495,4 +495,44 @@ mod tests {
         assert_ne!(r1, r2);
         assert!(compute_probe_fingerprint(&[], &[]).is_none());
     }
+
+    #[test]
+    fn wayland_fingerprint_is_format_order_invariant_and_detects_single_byte_png_change() {
+        // Same MIME set reported in different orders or with duplicates must hash identically.
+        let formats_a = vec![
+            "text/html".to_owned(),
+            "image/png".to_owned(),
+            "text/plain;charset=utf-8".to_owned(),
+        ];
+        let formats_b = vec![
+            "text/plain;charset=utf-8".to_owned(),
+            "image/png".to_owned(),
+            "text/html".to_owned(),
+            "image/png".to_owned(),
+        ];
+        let png_one = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDRpayload-01";
+        let png_two = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDRpayload-02";
+
+        let fp_order_a = compute_probe_fingerprint(
+            &formats_a,
+            &[("text/plain", b"cap"), ("image/png", png_one)],
+        );
+        let fp_order_b = compute_probe_fingerprint(
+            &formats_b,
+            &[("text/plain", b"cap"), ("image/png", png_one)],
+        );
+        assert_eq!(fp_order_a, fp_order_b);
+
+        // Changing a single trailing byte in the raw PNG must yield a distinct SHA-256 fingerprint.
+        let fp_changed_png = compute_probe_fingerprint(
+            &formats_a,
+            &[("text/plain", b"cap"), ("image/png", png_two)],
+        );
+        assert_ne!(fp_order_a, fp_changed_png);
+
+        // Length-prefixed framing prevents boundary concatenation collisions.
+        let collision_a = compute_probe_fingerprint(&formats_a, &[("a", b"bc")]);
+        let collision_b = compute_probe_fingerprint(&formats_a, &[("ab", b"c")]);
+        assert_ne!(collision_a, collision_b);
+    }
 }
