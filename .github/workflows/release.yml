@@ -137,8 +137,7 @@ jobs:
           cp target/release/${{ matrix.bin }} ClipboardX.app/Contents/MacOS/ClipboardX
           chmod +x ClipboardX.app/Contents/MacOS/ClipboardX
 
-          qlmanage -t -s 1024 -o . assets/brand/app_icon.svg || sips -s format png assets/brand/app_icon.svg --out app_icon.svg.png
-          BASE_PNG="app_icon.svg.png"
+          BASE_PNG="assets/brand/app_icon_1024.png"
           for sz in 16 32 128 256 512; do
             sips -z $sz $sz "$BASE_PNG" --out "ClipboardX.iconset/icon_${sz}x${sz}.png"
             sz2=$((sz * 2))

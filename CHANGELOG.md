@@ -4,6 +4,22 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.3.5] - 2026-12-03
+
+### 🐛 问题修复
+- **修复 Linux Wayland（Niri / Hyprland / Sway 等）无法记录剪贴板与连续图片漏录问题**：开启 `clipboard-rs` 的 `wayland` 原生特性，并为 Linux Wayland 会话实现基于原始二进制字节 SHA-256 的变更指纹监听，确保文字、文件与连续复制多张不同 `image/png` 图片均可稳定捕获（Refs #3）。
+- **修复底部条目右键菜单「删除条目」被窗口裁切**：改为按实际菜单项数量精确计算高度，并在靠近窗口底部右键时自动向上翻转展开，避免最底部选项被遮挡。
+- **修复 macOS `.app` 应用图标缩在左上角异常**：移除 `qlmanage` 缩略图转换，改用符合 Apple HIG 规范居中留白的 `1024×1024` 高清透明 PNG 生成 `.icns` 图标包。
+- **修复 Rust 1.100 CI Clippy 门禁**：将 `chunks_exact(2)` 升级为 `as_chunks::<2>().0`，确保全平台零警告通过。
+
+---
+
+### 🐛 Bug Fixes (English)
+- **Fixed Linux Wayland Clipboard Capture & Consecutive PNG Detection**: Enabled the `wayland` feature on `clipboard-rs` (`wl-clipboard-rs`) and added a raw-byte SHA-256 fingerprint watcher for Linux Wayland sessions so text, files, and consecutive different `image/png` screenshots are all captured reliably (Refs #3).
+- **Fixed Context Menu Clipping on Bottom Rows**: Computed exact menu height from rendered item count and flipped the menu upward automatically near the bottom edge so the "Delete" action is never clipped.
+- **Fixed macOS `.app` Icon Scaling & Alignment**: Replaced `qlmanage` SVG rasterization with a centered `1024×1024` transparent PNG following Apple HIG icon padding to generate `AppIcon.icns`.
+- **Fixed Rust 1.100 Clippy Gate**: Updated `chunks_exact(2)` calls to `as_chunks::<2>().0` for clean cross-platform CI builds.
+
 ## [v0.3.4] - 2026-12-03
 
 ### ✨ 新功能与体验优化
