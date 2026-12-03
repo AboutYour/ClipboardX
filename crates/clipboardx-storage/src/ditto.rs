@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use clipboardx_model::{ClipboardPayload, StorageError};
 use image::ImageFormat;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, Row};
 
 /// Auto-detects the default `Ditto.db` path on Windows (standard installer, LocalAppData,
 /// and Microsoft Store MSIX package sandbox). Returns `None` on non-Windows or if absent.
@@ -111,7 +112,8 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
     let sel_dont_del = col_or_default(&main_cols, "lDontAutoDelete", "0");
     let sel_quick_paste = col_or_default(&main_cols, "QuickPasteText", "''");
     let sel_sticky_pos = col_or_default(&main_cols, "stickyPosition", "0");
-    let sel_sticky_order = col_or_default(&main_cols, "stickyClipOrder", "0");
+    let sel_sticky_order = col_or_default(&main_cols, "stickyClipOrder", "0.0");
+    let sel_sticky_group_order = col_or_default(&main_cols, "stickyClipGroupOrder", "0.0");
 
     // 1. Load all format payloads from `Data` grouped by `lParentID`.
     let mut format_map: HashMap<i64, Vec<(String, Vec<u8>)>> = HashMap::new();
@@ -121,9 +123,9 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
             .map_err(|err| StorageError::Database(format!("query Ditto Data failed: {err}")))?;
         let rows = stmt
             .query_map([], |row| {
-                let parent_id: i64 = row.get(0)?;
-                let fmt_name: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-                let bytes: Vec<u8> = row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default();
+                let parent_id = row_i64(row, 0, -1);
+                let fmt_name = row_string(row, 1);
+                let bytes = row_blob(row, 2);
                 Ok((parent_id, fmt_name, bytes))
             })
             .map_err(|err| StorageError::Database(format!("read Ditto Data rows failed: {err}")))?;
@@ -131,7 +133,7 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
         for row in rows {
             let (parent_id, fmt_name, bytes) =
                 row.map_err(|err| StorageError::Database(err.to_string()))?;
-            if !bytes.is_empty() {
+            if parent_id >= 0 && !bytes.is_empty() {
                 format_map
                     .entry(parent_id)
                     .or_default()
@@ -144,7 +146,7 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
     let main_sql = format!(
         "SELECT lID, {sel_text}, {sel_date}, {sel_last_paste}, {sel_parent},
                 {sel_is_group}, {sel_dont_del}, {sel_quick_paste},
-                {sel_sticky_pos}, {sel_sticky_order}
+                {sel_sticky_pos}, {sel_sticky_order}, {sel_sticky_group_order}
          FROM Main
          ORDER BY lID ASC"
     );
@@ -156,16 +158,17 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
     let rows = stmt
         .query_map([], |row| {
             Ok(RawDittoMainRow {
-                id: row.get(0)?,
-                text: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                date_raw: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                last_paste_raw: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                parent_id: row.get::<_, Option<i64>>(4)?.unwrap_or(-1),
-                is_group: row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
-                dont_auto_delete: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                quick_paste: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                sticky_pos: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                sticky_order: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                id: row_i64(row, 0, 0),
+                text: row_string(row, 1),
+                date_raw: row_i64(row, 2, 0),
+                last_paste_raw: row_i64(row, 3, 0),
+                parent_id: row_i64(row, 4, -1),
+                is_group: row_i64(row, 5, 0) != 0,
+                dont_auto_delete: row_i64(row, 6, 0),
+                quick_paste: row_string(row, 7),
+                sticky_pos: row_f64(row, 8, 0.0),
+                sticky_order: row_f64(row, 9, 0.0),
+                sticky_group_order: row_f64(row, 10, 0.0),
             })
         })
         .map_err(|err| StorageError::Database(format!("read Ditto Main rows failed: {err}")))?;
@@ -194,7 +197,10 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
             continue;
         };
 
-        let is_favorite = r.sticky_pos > 0 || r.sticky_order > 0 || r.dont_auto_delete > 0;
+        let is_favorite = r.sticky_pos > 0.0
+            || r.sticky_order > 0.0
+            || r.sticky_group_order > 0.0
+            || r.dont_auto_delete > 0;
         let parent_group_id = (r.parent_id > 0).then_some(r.parent_id);
 
         export.clips.push(DittoClip {
@@ -220,8 +226,52 @@ struct RawDittoMainRow {
     is_group: bool,
     dont_auto_delete: i64,
     quick_paste: String,
-    sticky_pos: i64,
-    sticky_order: i64,
+    sticky_pos: f64,
+    sticky_order: f64,
+    sticky_group_order: f64,
+}
+
+fn row_i64(row: &Row<'_>, idx: usize, default: i64) -> i64 {
+    match row.get_ref(idx) {
+        Ok(ValueRef::Integer(v)) => v,
+        Ok(ValueRef::Real(v)) if v.is_finite() => v.round() as i64,
+        Ok(ValueRef::Text(bytes)) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn row_f64(row: &Row<'_>, idx: usize, default: f64) -> f64 {
+    match row.get_ref(idx) {
+        Ok(ValueRef::Real(v)) if v.is_finite() => v,
+        Ok(ValueRef::Integer(v)) => v as f64,
+        Ok(ValueRef::Text(bytes)) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn row_string(row: &Row<'_>, idx: usize) -> String {
+    match row.get_ref(idx) {
+        Ok(ValueRef::Text(bytes)) | Ok(ValueRef::Blob(bytes)) => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        Ok(ValueRef::Integer(v)) => v.to_string(),
+        Ok(ValueRef::Real(v)) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn row_blob(row: &Row<'_>, idx: usize) -> Vec<u8> {
+    match row.get_ref(idx) {
+        Ok(ValueRef::Blob(bytes)) | Ok(ValueRef::Text(bytes)) => bytes.to_vec(),
+        _ => Vec::new(),
+    }
 }
 
 fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, StorageError> {

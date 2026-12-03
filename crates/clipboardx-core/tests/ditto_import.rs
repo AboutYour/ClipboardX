@@ -61,7 +61,8 @@ fn imports_ditto_groups_text_richtext_images_favorites_and_deduplicates_idempote
                 bIsGroup INTEGER,
                 lParentID INTEGER,
                 QuickPasteText TEXT,
-                stickyPosition INTEGER,
+                stickyClipOrder REAL,
+                stickyClipGroupOrder REAL,
                 lastPasteDate INTEGER
             );
             CREATE TABLE Data (
@@ -72,17 +73,17 @@ fn imports_ditto_groups_text_richtext_images_favorites_and_deduplicates_idempote
             );",
         )?;
 
-        // Group row (id = 10)
+        // Group row (id = 10) with realistic negative REAL stickyClipOrder
         conn.execute(
-            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyPosition, lastPasteDate)
-             VALUES (10, 1730000000, 'SQL Snippets', 0, 1, -1, '', 0, 0)",
+            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyClipOrder, stickyClipGroupOrder, lastPasteDate)
+             VALUES (10, 1730000000, 'SQL Snippets', 0, 1, -1, '', -2147483647.0, 0.0, 0)",
             [],
         )?;
 
-        // Clip 1: Unicode text + sticky favorite + alias + in group 10
+        // Clip 1: Unicode text + positive REAL stickyClipOrder favorite + alias + in group 10
         conn.execute(
-            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyPosition, lastPasteDate)
-             VALUES (101, 1730000100, 'SELECT * FROM users;', 1, 0, 10, 'prod-users', 5, 1730000200)",
+            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyClipOrder, stickyClipGroupOrder, lastPasteDate)
+             VALUES (101, 1730000100, 'SELECT * FROM users;', 1, 0, 10, 'prod-users', 12.5, 0.0, 1730000200)",
             [],
         )?;
         conn.execute(
@@ -94,10 +95,10 @@ fn imports_ditto_groups_text_richtext_images_favorites_and_deduplicates_idempote
             ],
         )?;
 
-        // Clip 2: RichText (Unicode + HTML)
+        // Clip 2: RichText (Unicode + HTML stored as TEXT to test dynamic SQLite typing)
         conn.execute(
-            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyPosition, lastPasteDate)
-             VALUES (102, 1730000300, 'Hello Ditto', 0, 0, -1, '', 0, 0)",
+            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyClipOrder, stickyClipGroupOrder, lastPasteDate)
+             VALUES (102, 1730000300, 'Hello Ditto', 0, 0, -1, '', 0.0, 0.0, 0)",
             [],
         )?;
         conn.execute(
@@ -110,14 +111,14 @@ fn imports_ditto_groups_text_richtext_images_favorites_and_deduplicates_idempote
         )?;
         conn.execute(
             "INSERT INTO Data (lParentID, strClipBoardFormat, ooData) VALUES (?1, ?2, ?3)",
-            params![102i64, "HTML Format", b"<b>Hello Ditto Rich</b>\0".to_vec()],
+            params![102i64, "HTML Format", "<b>Hello Ditto Rich</b>"],
         )?;
 
         // Clip 3: CF_DIB image (raw Win32 DIB without 14-byte BMP header)
         let dib = make_sample_bmp_dib()?;
         conn.execute(
-            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyPosition, lastPasteDate)
-             VALUES (103, 1730000400, '', 0, 0, -1, 'dib-shot', 0, 0)",
+            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyClipOrder, stickyClipGroupOrder, lastPasteDate)
+             VALUES (103, 1730000400, '', 0, 0, -1, 'dib-shot', -2147483647.0, 0.0, 0)",
             [],
         )?;
         conn.execute(
@@ -128,8 +129,8 @@ fn imports_ditto_groups_text_richtext_images_favorites_and_deduplicates_idempote
         // Clip 4: PNG image
         let png = make_sample_png()?;
         conn.execute(
-            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyPosition, lastPasteDate)
-             VALUES (104, 1730000500, '', 0, 0, -1, '', 0, 0)",
+            "INSERT INTO Main (lID, lDate, mText, lDontAutoDelete, bIsGroup, lParentID, QuickPasteText, stickyClipOrder, stickyClipGroupOrder, lastPasteDate)
+             VALUES (104, 1730000500, '', 0, 0, -1, '', 0.0, 0.0, 0)",
             [],
         )?;
         conn.execute(

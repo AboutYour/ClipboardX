@@ -62,7 +62,7 @@ pub struct SettingsView {
     vault_pass_status: Option<(String, bool)>,
     cbx_pass_input: Entity<InputState>,
     cbx_pass_expanded: bool,
-    storage_status: Option<String>,
+    storage_status: Option<(String, bool)>,
     ocr_status: Option<String>,
     cached_total_count: u64,
     cached_storage_usage: StorageBreakdown,
@@ -591,7 +591,7 @@ impl SettingsView {
                     let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
                     match view.runtime.export_cbx(&path, pass_opt) {
                         Ok(stats) => {
-                            view.storage_status = Some(
+                            view.storage_status = Some((
                                 t!(
                                     "settings.storage.cbx_export_ok",
                                     clips = stats.history_exported,
@@ -599,10 +599,11 @@ impl SettingsView {
                                     vault = stats.vault_exported
                                 )
                                 .to_string(),
-                            );
+                                false,
+                            ));
                         }
                         Err(err) => {
-                            view.storage_status = Some(err.to_string());
+                            view.storage_status = Some((err.to_string(), true));
                         }
                     }
                     cx.notify();
@@ -631,7 +632,7 @@ impl SettingsView {
                     let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
                     match view.runtime.import_cbx(&path, pass_opt) {
                         Ok(stats) => {
-                            view.storage_status = Some(
+                            view.storage_status = Some((
                                 t!(
                                     "settings.storage.cbx_import_ok",
                                     imported = stats.history_imported,
@@ -639,11 +640,12 @@ impl SettingsView {
                                     vault = stats.vault_imported
                                 )
                                 .to_string(),
-                            );
+                                false,
+                            ));
                             view.refresh_tab_metrics(SettingsTab::StorageBackup);
                         }
                         Err(err) => {
-                            view.storage_status = Some(err.to_string());
+                            view.storage_status = Some((err.to_string(), true));
                         }
                     }
                     cx.notify();
@@ -658,7 +660,7 @@ impl SettingsView {
             return;
         }
         self.ditto_importing = true;
-        self.storage_status = Some(t!("settings.storage.ditto_importing").to_string());
+        self.storage_status = Some((t!("settings.storage.ditto_importing").to_string(), false));
         cx.notify();
 
         let service = self.runtime.service.clone();
@@ -673,7 +675,7 @@ impl SettingsView {
                 view.ditto_importing = false;
                 match result {
                     Ok(stats) => {
-                        view.storage_status = Some(
+                        view.storage_status = Some((
                             t!(
                                 "settings.storage.ditto_import_ok",
                                 imported = stats.imported_items,
@@ -681,13 +683,14 @@ impl SettingsView {
                                 skipped = stats.skipped_duplicates
                             )
                             .to_string(),
-                        );
+                            false,
+                        ));
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                         view.runtime
                             .notify_ui(crate::state::UiEvent::HistoryUpdated);
                     }
                     Err(err) => {
-                        view.storage_status = Some(err.to_string());
+                        view.storage_status = Some((err.to_string(), true));
                     }
                 }
                 cx.notify();
@@ -2020,9 +2023,10 @@ impl SettingsView {
                             if !was_blind_drag_consumed() {
                                 let removed =
                                     rt_prune.service.prune_retention(&retention).unwrap_or(0);
-                                this.storage_status = Some(
+                                this.storage_status = Some((
                                     t!("settings.storage.pruned_msg", count = removed).to_string(),
-                                );
+                                    false,
+                                ));
                                 this.refresh_tab_metrics(SettingsTab::StorageBackup);
                                 rt_prune.notify_ui(crate::state::UiEvent::HistoryUpdated);
                                 cx.notify();
@@ -2148,10 +2152,11 @@ impl SettingsView {
                                                         rt_copy.platform.as_ref(),
                                                         &payload,
                                                     );
-                                                    this.storage_status = Some(
+                                                    this.storage_status = Some((
                                                         t!("settings.storage.path_copied_msg")
                                                             .to_string(),
-                                                    );
+                                                        false,
+                                                    ));
                                                     cx.notify();
                                                 }
                                             }))
@@ -2416,12 +2421,16 @@ impl SettingsView {
                             ),
                     )
             })
-            .when_some(self.storage_status.clone(), |el, msg| {
+            .when_some(self.storage_status.clone(), |el, (msg, is_err)| {
                 el.child(
                     div()
                         .text_size(px(10.0))
                         .line_height(px(13.0))
-                        .text_color(palette.accent_green)
+                        .text_color(if is_err {
+                            palette.accent_red
+                        } else {
+                            palette.accent_green
+                        })
                         .truncate()
                         .child(msg),
                 )
