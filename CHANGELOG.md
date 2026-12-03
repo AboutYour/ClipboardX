@@ -4,6 +4,18 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.3.6] - 2026-12-03
+
+### 🐛 问题修复
+- **修复 Ditto 迁移读取 `REAL` 浮点列报错**：兼容真实 `Ditto.db` 中 `stickyClipOrder` / `stickyClipGroupOrder` 的 SQLite `REAL` 类型及其他列的动态类型转换（支持 `REAL / INTEGER / TEXT / BLOB / NULL`），并同步识别分组内置顶为收藏；存储页失败状态提示改为红色清晰展示。
+- **修复修改快捷键时被无关槽位冲突连坐回滚**：设置快捷键（例如把「全局唤起」改为 `Win + V`）时，仅对当前编辑的槽位做严格冲突校验，不再因其他未修改默认快捷键（如 `Ctrl + Alt + P`）被第三方软件占用而导致保存失败。
+
+---
+
+### 🐛 Bug Fixes (English)
+- **Fixed Ditto Migration `Invalid column type Real` Error**: Dynamically read `Main` and `Data` columns via SQLite `ValueRef` (supporting `REAL / INTEGER / TEXT / BLOB / NULL`) to support real-world `Ditto.db` schemas where `stickyClipOrder` and `stickyClipGroupOrder` are `REAL`, and highlighted storage error messages in red.
+- **Fixed Unrelated Hotkey Slot Conflicts Blocking `Win + V` Edits**: Strictly validate only the hotkey slot currently being edited so an occupied secondary shortcut (such as `Ctrl + Alt + P`) no longer rolls back saving `Win + V`.
+
 ## [v0.3.5] - 2026-12-03
 
 ### 🐛 问题修复
