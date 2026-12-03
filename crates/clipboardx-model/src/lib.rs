@@ -8,6 +8,7 @@
 
 pub mod clip;
 pub mod error;
+pub mod interaction;
 pub mod ports;
 pub mod settings;
 pub mod shortcuts;
@@ -15,6 +16,7 @@ pub mod theme;
 
 pub use clip::*;
 pub use error::*;
+pub use interaction::*;
 pub use ports::*;
 pub use settings::*;
 pub use shortcuts::*;

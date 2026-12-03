@@ -39,7 +39,10 @@ use crate::history::preview::PreparedPreview;
 use crate::history::{
     HistoryPanel, HoverPreviewRequest, HoverPreviewTarget, PanelRequest, load_data_uri_image,
 };
-use crate::icons::{BlindDragTracker, is_blind_dragging};
+use crate::icons::{
+    BlindDragTracker, arm_hotkey_hold, is_blind_dragging, is_hotkey_held,
+    poll_hotkey_physical_release, reset_window_input_arbiter,
+};
 use crate::settings::SettingsView;
 use crate::shell::capsule::{
     CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH, CAPSULE_PULSE_MS, capsule_liquid_glass_style,
@@ -601,7 +604,7 @@ impl AppWorkspaceView {
             suppress_hover_until_leave: false,
             history,
             settings: None,
-            drag: BlindDragTracker::default(),
+            drag: BlindDragTracker,
             window_geom_task: None,
             pending_stage_transition: false,
             locked_shell_rect: None,
@@ -2348,6 +2351,7 @@ impl ShellController {
             || self.hover_preview_visible
             || self.hover_preview_pending.is_some()
             || is_blind_dragging()
+            || is_hotkey_held()
         {
             return false;
         }
@@ -2372,6 +2376,7 @@ impl ShellController {
         } else if self.hover_preview_pending.is_some()
             || self.hover_preview_leave_at.is_some()
             || is_blind_dragging()
+            || is_hotkey_held()
         {
             Duration::from_millis(16)
         } else {
@@ -3092,6 +3097,7 @@ impl ShellController {
     }
 
     fn hide_panel(&mut self, cx: &mut App) {
+        reset_window_input_arbiter();
         self.destroy_hover_preview(cx);
         if let Some((handle, _)) = self.active_window.take() {
             let _ = handle.update(cx, |_, window, _cx| {
@@ -3110,6 +3116,7 @@ impl ShellController {
     }
 
     fn enter_standby_for_config(&mut self, cx: &mut App) {
+        reset_window_input_arbiter();
         self.destroy_hover_preview(cx);
         self.last_window_focused = false;
         self.awaiting_initial_focus = false;
@@ -3528,15 +3535,19 @@ impl ShellController {
             match ev {
                 HotkeyEventKind::TogglePanelPressed => match toggle_outcome {
                     TriggerOutcome::Show => {
+                        // Arm HotkeyHeld BEFORE opening or expanding the panel so neither
+                        // initial `HistoryPanel::new` nor async `restore_full_panel` can ever
+                        // race search-box focus while the physical trigger key is still held.
+                        let armed_hotkey_hold = is_hotkey_main_key_held(&cfg.toggle_hotkey)
+                            && arm_hotkey_hold(&cfg.toggle_hotkey);
                         self.show_panel(cx);
-                        if is_hotkey_main_key_held(&cfg.toggle_hotkey)
+                        if armed_hotkey_hold
                             && let Some((handle, view)) = self.active_window.as_ref().cloned()
                         {
-                            let hk = cfg.toggle_hotkey.clone();
                             let _ = handle.update(cx, |_, window, cx| {
                                 view.update(cx, |ws, cx| {
                                     ws.history.update(cx, |h, cx| {
-                                        h.arm_hotkey_repeat_guard(&hk, window, cx);
+                                        h.focus_panel_host(window, cx);
                                     });
                                 });
                             });
@@ -3605,21 +3616,19 @@ impl ShellController {
             }
         }
 
-        // Release the hotkey search-input focus guard as soon as the physical trigger key lifts,
-        // restoring seamless type-to-search without any leaked auto-repeat characters.
-        if !is_hotkey_main_key_held(&cfg.toggle_hotkey)
+        // Release the arbiter's `HotkeyHeld` phase as soon as the physical trigger key lifts,
+        // seamlessly handing focus to the search box with zero leaked repeat characters.
+        if is_hotkey_held()
+            && poll_hotkey_physical_release(is_hotkey_main_key_held(&cfg.toggle_hotkey))
             && let Some((handle, view)) = self.active_window.as_ref().cloned()
         {
-            let armed = view.read(cx).history.read(cx).has_hotkey_repeat_guard();
-            if armed {
-                let _ = handle.update(cx, |_, window, cx| {
-                    view.update(cx, |ws, cx| {
-                        ws.history.update(cx, |h, cx| {
-                            h.release_hotkey_repeat_guard(window, cx);
-                        });
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |ws, cx| {
+                    ws.history.update(cx, |h, cx| {
+                        h.focus_search_if_unlocked(window, cx);
                     });
                 });
-            }
+            });
         }
 
         if let Some(action) = self.runtime.poll_tray_action() {
