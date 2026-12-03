@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use clipboardx_model::{ForegroundWindowToken, PlatformError};
+use clipboardx_model::{ForegroundWindowToken, PlatformError, SimulatedKey};
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
     POINT, RECT, SIZE, WPARAM,
@@ -22,9 +22,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CAPTUREBLT,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
-    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, SRCCOPY, SelectObject,
+    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -39,20 +40,20 @@ use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, KEYEVENTF_KEYUP, ReleaseCapture, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON,
-    VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_V,
+    VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, EnumWindows, GW_HWNDPREV, GWL_EXSTYLE,
-    GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible,
-    LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassExW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, EnumWindows, GUITHREADINFO, GW_HWNDPREV,
+    GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow,
+    IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDCLASSEXW, WNDPROC,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR};
 
@@ -63,11 +64,151 @@ pub(super) struct WindowsFfi;
 
 pub(super) struct SingleInstanceHandle(isize);
 
-static OWN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
-static TRAY_POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
-static HOVER_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
-static FREEZE_CURTAIN_HWND: AtomicIsize = AtomicIsize::new(0);
-static PIN_STICKER_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// Explicit native window identity roles owned by ClipboardX.
+///
+/// Every window resolution and `EnumWindows` fallback queries [`WindowRoleRegistry`] as the single
+/// source of truth so no two window roles can ever cross-match or overwrite each other's HWND.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowRole {
+    Main,
+    HoverPreview,
+    TrayMenu,
+    PinSticker,
+    FreezeCurtain,
+}
+
+struct WindowRoleState {
+    main: isize,
+    hover_preview: isize,
+    tray_menu: isize,
+    freeze_curtain: isize,
+    pin_stickers: Vec<isize>,
+}
+
+impl WindowRoleState {
+    const fn new() -> Self {
+        Self {
+            main: 0,
+            hover_preview: 0,
+            tray_menu: 0,
+            freeze_curtain: 0,
+            pin_stickers: Vec::new(),
+        }
+    }
+
+    fn role_of(&self, raw: isize) -> Option<WindowRole> {
+        if raw == 0 {
+            return None;
+        }
+        if self.main == raw {
+            Some(WindowRole::Main)
+        } else if self.hover_preview == raw {
+            Some(WindowRole::HoverPreview)
+        } else if self.tray_menu == raw {
+            Some(WindowRole::TrayMenu)
+        } else if self.freeze_curtain == raw {
+            Some(WindowRole::FreezeCurtain)
+        } else if self.pin_stickers.contains(&raw) {
+            Some(WindowRole::PinSticker)
+        } else {
+            None
+        }
+    }
+
+    fn clear_from_all_roles(&mut self, raw: isize) {
+        if self.main == raw {
+            self.main = 0;
+        }
+        if self.hover_preview == raw {
+            self.hover_preview = 0;
+        }
+        if self.tray_menu == raw {
+            self.tray_menu = 0;
+        }
+        if self.freeze_curtain == raw {
+            self.freeze_curtain = 0;
+        }
+        self.pin_stickers.retain(|&h| h != raw);
+    }
+}
+
+struct WindowRoleRegistry {
+    state: Mutex<WindowRoleState>,
+}
+
+impl WindowRoleRegistry {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(WindowRoleState::new()),
+        }
+    }
+
+    fn register_with_liveness<F>(&self, role: WindowRole, raw: isize, is_live: F)
+    where
+        F: FnMut(isize) -> bool,
+    {
+        if raw == 0 {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.clear_from_all_roles(raw);
+            match role {
+                WindowRole::Main => state.main = raw,
+                WindowRole::HoverPreview => state.hover_preview = raw,
+                WindowRole::TrayMenu => state.tray_menu = raw,
+                WindowRole::FreezeCurtain => state.freeze_curtain = raw,
+                WindowRole::PinSticker => {
+                    register_pin_sticker_in(&mut state.pin_stickers, raw, is_live);
+                }
+            }
+        }
+    }
+
+    fn register(&self, role: WindowRole, raw: isize) {
+        self.register_with_liveness(role, raw, is_hwnd_live);
+    }
+
+    fn unregister(&self, role: WindowRole) {
+        if let Ok(mut state) = self.state.lock() {
+            match role {
+                WindowRole::Main => state.main = 0,
+                WindowRole::HoverPreview => state.hover_preview = 0,
+                WindowRole::TrayMenu => state.tray_menu = 0,
+                WindowRole::FreezeCurtain => state.freeze_curtain = 0,
+                WindowRole::PinSticker => state.pin_stickers.clear(),
+            }
+        }
+    }
+
+    fn get(&self, role: WindowRole) -> isize {
+        self.state
+            .lock()
+            .map(|state| match role {
+                WindowRole::Main => state.main,
+                WindowRole::HoverPreview => state.hover_preview,
+                WindowRole::TrayMenu => state.tray_menu,
+                WindowRole::FreezeCurtain => state.freeze_curtain,
+                WindowRole::PinSticker => state.pin_stickers.last().copied().unwrap_or(0),
+            })
+            .unwrap_or(0)
+    }
+
+    fn role_of(&self, raw: isize) -> Option<WindowRole> {
+        if raw == 0 {
+            return None;
+        }
+        self.state.lock().ok().and_then(|state| state.role_of(raw))
+    }
+
+    fn is_reserved_for_other_role(&self, raw: isize, target_role: WindowRole) -> bool {
+        raw != 0
+            && self
+                .role_of(raw)
+                .is_some_and(|existing| existing != target_role)
+    }
+}
+
+static WINDOW_ROLES: WindowRoleRegistry = WindowRoleRegistry::new();
 static CONFIGURED_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 static PREVIEW_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static PREVIEW_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -134,6 +275,14 @@ impl PlatformFfi for WindowsFfi {
         reset_own_window_hwnd();
     }
 
+    fn register_hover_preview_hwnd() {
+        register_hover_preview_hwnd();
+    }
+
+    fn register_tray_popup_hwnd() {
+        register_tray_popup_hwnd();
+    }
+
     fn is_own_process_foreground() -> bool {
         is_own_process_foreground()
     }
@@ -151,7 +300,7 @@ impl PlatformFfi for WindowsFfi {
     }
 
     fn reset_transient_popup_hwnd() {
-        TRAY_POPUP_HWND.store(0, Ordering::Release);
+        WINDOW_ROLES.unregister(WindowRole::TrayMenu);
     }
 
     fn configure_custom_shadow_window(phys_shadow_margin: i32, phys_corner_radius: i32) {
@@ -210,6 +359,18 @@ impl PlatformFfi for WindowsFfi {
 
     fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
         cursor_monitor_work_area()
+    }
+
+    fn foreground_caret_screen_rect() -> Option<(i32, i32, i32, i32)> {
+        foreground_caret_screen_rect()
+    }
+
+    fn monitor_work_area_at(phys_x: i32, phys_y: i32) -> Option<(i32, i32, i32, i32)> {
+        monitor_work_area_at(phys_x, phys_y)
+    }
+
+    fn all_monitor_work_areas() -> Vec<(i32, i32, i32, i32)> {
+        all_monitor_work_areas()
     }
 
     fn apply_own_window_visual_bounds(
@@ -323,6 +484,10 @@ impl PlatformFfi for WindowsFfi {
 
     fn send_native_paste() -> Option<Result<(), PlatformError>> {
         Some(send_native_ctrl_v())
+    }
+
+    fn send_native_key_tap(key: SimulatedKey) -> Option<Result<(), PlatformError>> {
+        Some(send_native_key_tap_impl(key))
     }
 }
 
@@ -662,6 +827,15 @@ fn corner_radius_for_hwnd(hwnd: HWND) -> i32 {
     }
 }
 
+fn is_hwnd_live(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    // SAFETY: `IsWindow` is a read-only Win32 liveness check.
+    unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
 fn register_pin_sticker_in<F>(list: &mut Vec<isize>, raw: isize, mut is_live: F)
 where
     F: FnMut(isize) -> bool,
@@ -672,42 +846,15 @@ where
     }
 }
 
-fn register_pin_sticker_hwnd(raw: isize) {
-    if raw == 0 {
-        return;
-    }
-    if let Ok(mut list) = PIN_STICKER_HWNDS.lock() {
-        register_pin_sticker_in(&mut list, raw, |h| {
-            let hwnd = HWND(h as *mut core::ffi::c_void);
-            // SAFETY: `IsWindow` is a read-only Win32 liveness check.
-            unsafe { IsWindow(Some(hwnd)).as_bool() }
-        });
-    }
-}
-
-fn is_pin_sticker_hwnd(raw: isize) -> bool {
-    if raw == 0 {
-        return false;
-    }
-    PIN_STICKER_HWNDS
-        .lock()
-        .map(|list| list.contains(&raw))
-        .unwrap_or(false)
-}
-
-fn is_freeze_curtain_hwnd(raw: isize) -> bool {
-    raw != 0 && FREEZE_CURTAIN_HWND.load(Ordering::Acquire) == raw
-}
-
 fn reset_own_window_hwnd() {
     hide_freeze_curtain();
-    OWN_WINDOW_HWND.store(0, Ordering::Release);
+    WINDOW_ROLES.unregister(WindowRole::Main);
     SUBCLASSED_HWND.store(0, Ordering::Release);
     ORIG_WNDPROC.store(0, Ordering::Release);
 }
 
-fn build_ctrl_v_inputs() -> [INPUT; 4] {
-    let make_key = |vk: VIRTUAL_KEY, key_up: bool| INPUT {
+fn make_keyboard_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -722,12 +869,26 @@ fn build_ctrl_v_inputs() -> [INPUT; 4] {
                 dwExtraInfo: 0,
             },
         },
+    }
+}
+
+fn build_ctrl_v_inputs() -> [INPUT; 4] {
+    [
+        make_keyboard_input(VK_CONTROL, false),
+        make_keyboard_input(VK_V, false),
+        make_keyboard_input(VK_V, true),
+        make_keyboard_input(VK_CONTROL, true),
+    ]
+}
+
+fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
+    let vk = match key {
+        SimulatedKey::Tab => VK_TAB,
+        SimulatedKey::Enter => VK_RETURN,
     };
     [
-        make_key(VK_CONTROL, false),
-        make_key(VK_V, false),
-        make_key(VK_V, true),
-        make_key(VK_CONTROL, true),
+        make_keyboard_input(vk, false),
+        make_keyboard_input(vk, true),
     ]
 }
 
@@ -739,6 +900,20 @@ fn send_native_ctrl_v() -> Result<(), PlatformError> {
     if sent != inputs.len() as u32 {
         return Err(PlatformError::InputSimulation(format!(
             "SendInput(Ctrl+V) injected {sent}/{} events",
+            inputs.len()
+        )));
+    }
+    Ok(())
+}
+
+fn send_native_key_tap_impl(key: SimulatedKey) -> Result<(), PlatformError> {
+    let inputs = build_key_tap_inputs(key);
+    // SAFETY: `inputs` is a fully initialized 2-element `INPUT_KEYBOARD` stack array whose
+    // element size matches `size_of::<INPUT>()`; atomic injection guarantees paired keydown/keyup.
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err(PlatformError::InputSimulation(format!(
+            "SendInput({key:?}) injected {sent}/{} events",
             inputs.len()
         )));
     }
@@ -765,21 +940,23 @@ fn is_substantial_visible_hwnd(hwnd: HWND) -> Option<i64> {
     }
 }
 
+fn is_layered_window(hwnd: HWND) -> bool {
+    // SAFETY: `GetWindowLongPtrW` is a read-only extended style query on `hwnd`.
+    unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize) != 0 }
+}
+
 fn remember_own_window_hwnd() {
-    let cached = OWN_WINDOW_HWND.load(Ordering::Acquire);
+    let cached = WINDOW_ROLES.get(WindowRole::Main);
     if cached != 0 {
         let cached_hwnd = HWND(cached as *mut core::ffi::c_void);
-        if !is_pin_sticker_hwnd(cached)
-            && !is_freeze_curtain_hwnd(cached)
+        if !WINDOW_ROLES.is_reserved_for_other_role(cached, WindowRole::Main)
             && is_substantial_visible_hwnd(cached_hwnd).is_some()
         {
             return;
         }
-        OWN_WINDOW_HWND.store(0, Ordering::Release);
+        WINDOW_ROLES.unregister(WindowRole::Main);
     }
 
-    let preview_raw = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
-    let tray_raw = TRAY_POPUP_HWND.load(Ordering::Acquire);
     let self_pid = std::process::id();
 
     // SAFETY: Queries the active/foreground window of the current process and validates
@@ -791,15 +968,11 @@ fn remember_own_window_hwnd() {
         }
         if !hwnd.0.is_null() {
             let raw = hwnd.0 as isize;
-            if raw != preview_raw
-                && raw != tray_raw
-                && !is_pin_sticker_hwnd(raw)
-                && !is_freeze_curtain_hwnd(raw)
-            {
+            if !WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::Main) {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 if pid == self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
-                    OWN_WINDOW_HWND.store(raw, Ordering::Release);
+                    WINDOW_ROLES.register(WindowRole::Main, raw);
                     return;
                 }
             }
@@ -810,8 +983,6 @@ fn remember_own_window_hwnd() {
     // enumerate visible top-level windows of our own process and pick the main panel HWND.
     struct MainFinder {
         self_pid: u32,
-        exclude_a: isize,
-        exclude_b: isize,
         best_hwnd: isize,
         best_area: i64,
     }
@@ -820,11 +991,7 @@ fn remember_own_window_hwnd() {
         // SAFETY: `lparam` points to the stack-pinned `MainFinder` for the duration of `EnumWindows`.
         let finder = unsafe { &mut *(lparam.0 as *mut MainFinder) };
         let raw = hwnd.0 as isize;
-        if raw == finder.exclude_a
-            || raw == finder.exclude_b
-            || is_pin_sticker_hwnd(raw)
-            || is_freeze_curtain_hwnd(raw)
-        {
+        if WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::Main) {
             return BOOL(1);
         }
         let mut pid: u32 = 0;
@@ -846,8 +1013,6 @@ fn remember_own_window_hwnd() {
 
     let mut finder = MainFinder {
         self_pid,
-        exclude_a: preview_raw,
-        exclude_b: tray_raw,
         best_hwnd: 0,
         best_area: 0,
     };
@@ -859,7 +1024,7 @@ fn remember_own_window_hwnd() {
         )
     };
     if finder.best_hwnd != 0 {
-        OWN_WINDOW_HWND.store(finder.best_hwnd, Ordering::Release);
+        WINDOW_ROLES.register(WindowRole::Main, finder.best_hwnd);
     }
 }
 
@@ -871,39 +1036,39 @@ fn is_own_process_foreground() -> bool {
             return false;
         }
         let raw = hwnd.0 as isize;
-        if is_pin_sticker_hwnd(raw) || is_freeze_curtain_hwnd(raw) {
+        if matches!(
+            WINDOW_ROLES.role_of(raw),
+            Some(WindowRole::PinSticker | WindowRole::FreezeCurtain)
+        ) {
             return false;
         }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let is_own = pid == std::process::id();
         if is_own
-            && OWN_WINDOW_HWND.load(Ordering::Acquire) == 0
-            && raw != HOVER_PREVIEW_HWND.load(Ordering::Acquire)
-            && raw != TRAY_POPUP_HWND.load(Ordering::Acquire)
+            && WINDOW_ROLES.get(WindowRole::Main) == 0
+            && !WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::Main)
             && is_substantial_visible_hwnd(hwnd).is_some()
         {
-            OWN_WINDOW_HWND.store(raw, Ordering::Release);
+            WINDOW_ROLES.register(WindowRole::Main, raw);
         }
         is_own
     }
 }
 
 fn resolve_own_hwnd() -> Option<HWND> {
-    let raw = OWN_WINDOW_HWND.load(Ordering::Acquire);
+    let raw = WINDOW_ROLES.get(WindowRole::Main);
     if raw == 0 {
         remember_own_window_hwnd();
     }
-    let raw = OWN_WINDOW_HWND.load(Ordering::Acquire);
+    let raw = WINDOW_ROLES.get(WindowRole::Main);
     if raw == 0 {
         return None;
     }
-    let hwnd = HWND(raw as *mut core::ffi::c_void);
-    // SAFETY: `IsWindow` safely validates whether a cached HWND still refers to a live window.
-    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
-        Some(hwnd)
+    if is_hwnd_live(raw) {
+        Some(HWND(raw as *mut core::ffi::c_void))
     } else {
-        OWN_WINDOW_HWND.store(0, Ordering::Release);
+        WINDOW_ROLES.unregister(WindowRole::Main);
         None
     }
 }
@@ -1107,6 +1272,82 @@ fn configure_custom_shadow_window(phys_shadow_margin: i32, phys_corner_radius: i
     }
 }
 
+fn resolve_or_register_tray_popup_hwnd() -> Option<HWND> {
+    let cached = WINDOW_ROLES.get(WindowRole::TrayMenu);
+    if cached != 0 {
+        if !WINDOW_ROLES.is_reserved_for_other_role(cached, WindowRole::TrayMenu)
+            && is_hwnd_live(cached)
+        {
+            return Some(HWND(cached as *mut core::ffi::c_void));
+        }
+        WINDOW_ROLES.unregister(WindowRole::TrayMenu);
+    }
+
+    let self_pid = std::process::id();
+
+    // SAFETY: Checks the active/foreground window first, then falls back to `EnumWindows`,
+    // always consulting `WINDOW_ROLES.is_reserved_for_other_role` so no other role is matched.
+    unsafe {
+        let mut candidate = GetActiveWindow();
+        if candidate.0.is_null() {
+            candidate = GetForegroundWindow();
+        }
+        if !candidate.0.is_null() {
+            let raw = candidate.0 as isize;
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(candidate, Some(&mut pid));
+            if pid == self_pid
+                && !is_layered_window(candidate)
+                && !WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::TrayMenu)
+            {
+                WINDOW_ROLES.register(WindowRole::TrayMenu, raw);
+                return Some(candidate);
+            }
+        }
+
+        struct PopupFinder {
+            self_pid: u32,
+            found: isize,
+        }
+        unsafe extern "system" fn enum_popup(h: HWND, lp: LPARAM) -> BOOL {
+            // SAFETY: `lp` points to stack-pinned `PopupFinder` during `EnumWindows`.
+            let f = unsafe { &mut *(lp.0 as *mut PopupFinder) };
+            let raw = h.0 as isize;
+            if WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::TrayMenu) {
+                return BOOL(1);
+            }
+            let mut pid: u32 = 0;
+            // SAFETY: `pid` is a valid stack mutable u32.
+            unsafe {
+                GetWindowThreadProcessId(h, Some(&mut pid));
+            }
+            if pid == f.self_pid
+                && !is_layered_window(h)
+                && is_substantial_visible_hwnd(h).is_some()
+            {
+                f.found = raw;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut finder = PopupFinder { self_pid, found: 0 };
+        let _ = EnumWindows(
+            Some(enum_popup),
+            LPARAM(&mut finder as *mut PopupFinder as isize),
+        );
+        if finder.found != 0 {
+            WINDOW_ROLES.register(WindowRole::TrayMenu, finder.found);
+            Some(HWND(finder.found as *mut core::ffi::c_void))
+        } else {
+            None
+        }
+    }
+}
+
+fn register_tray_popup_hwnd() {
+    let _ = resolve_or_register_tray_popup_hwnd();
+}
+
 fn configure_transient_popup_window(
     phys_anchor_x: i32,
     phys_anchor_y: i32,
@@ -1114,74 +1355,13 @@ fn configure_transient_popup_window(
     phys_visual_h: i32,
     phys_shadow_margin: i32,
 ) {
-    let self_pid = std::process::id();
-    let main_raw = OWN_WINDOW_HWND.load(Ordering::Acquire);
-    let preview_raw = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
+    let Some(hwnd) = resolve_or_register_tray_popup_hwnd() else {
+        return;
+    };
 
-    // SAFETY: Resolves the freshly opened popup HWND belonging to this process (via active
-    // window or `EnumWindows` fallback), disables DWM non-client frame/rounding so custom
-    // GPUI shadows render cleanly, and positions beside `(phys_anchor_x, phys_anchor_y)`.
+    // SAFETY: `hwnd` was resolved and registered under `WindowRole::TrayMenu` after validating
+    // process ownership and role exclusivity; disables DWM frame and clamps to monitor work area.
     unsafe {
-        let mut hwnd = GetActiveWindow();
-        let mut valid = false;
-        if !hwnd.0.is_null() {
-            let raw = hwnd.0 as isize;
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == self_pid
-                && raw != main_raw
-                && raw != preview_raw
-                && !is_pin_sticker_hwnd(raw)
-                && !is_freeze_curtain_hwnd(raw)
-            {
-                valid = true;
-            }
-        }
-        if !valid {
-            struct PopupFinder {
-                self_pid: u32,
-                main_raw: isize,
-                preview_raw: isize,
-                found: isize,
-            }
-            unsafe extern "system" fn enum_popup(h: HWND, lp: LPARAM) -> BOOL {
-                // SAFETY: `lp` points to stack-pinned `PopupFinder` during `EnumWindows`.
-                let f = unsafe { &mut *(lp.0 as *mut PopupFinder) };
-                let raw = h.0 as isize;
-                if raw == f.main_raw
-                    || raw == f.preview_raw
-                    || is_pin_sticker_hwnd(raw)
-                    || is_freeze_curtain_hwnd(raw)
-                {
-                    return BOOL(1);
-                }
-                let mut pid: u32 = 0;
-                // SAFETY: `pid` is a valid stack mutable u32.
-                unsafe {
-                    GetWindowThreadProcessId(h, Some(&mut pid));
-                }
-                if pid == f.self_pid && is_substantial_visible_hwnd(h).is_some() {
-                    f.found = raw;
-                    return BOOL(0);
-                }
-                BOOL(1)
-            }
-            let mut finder = PopupFinder {
-                self_pid,
-                main_raw,
-                preview_raw,
-                found: 0,
-            };
-            let _ = EnumWindows(
-                Some(enum_popup),
-                LPARAM(&mut finder as *mut PopupFinder as isize),
-            );
-            if finder.found == 0 {
-                return;
-            }
-            hwnd = HWND(finder.found as *mut core::ffi::c_void);
-        }
-        TRAY_POPUP_HWND.store(hwnd.0 as isize, Ordering::Release);
         suppress_dwm_frame_and_shadow(hwnd);
 
         let shadow_pad = phys_shadow_margin.max(0);
@@ -1191,29 +1371,21 @@ fn configure_transient_popup_window(
         let total_w = vis_w + shadow_pad * 2 + nc_w;
         let total_h = vis_h + shadow_pad * 2 + nc_h;
 
-        let pt = POINT {
-            x: phys_anchor_x,
-            y: phys_anchor_y,
-        };
-        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (vis_x, vis_y) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let work = info.rcWork;
+        let (vis_x, vis_y) = if let Some((left, top, right, bottom)) =
+            monitor_work_area_at(phys_anchor_x, phys_anchor_y)
+        {
             let gap = 8;
             // Prefer opening upward above the bottom taskbar; fall back downward if near top.
-            let preferred_y = if phys_anchor_y - vis_h - gap >= work.top {
+            let preferred_y = if phys_anchor_y - vis_h - gap >= top {
                 phys_anchor_y - vis_h - gap
             } else {
                 phys_anchor_y + gap
             };
             let preferred_x = phys_anchor_x - vis_w / 2;
-            let min_x = work.left + gap;
-            let max_x = (work.right - vis_w - gap).max(min_x);
-            let min_y = work.top + gap;
-            let max_y = (work.bottom - vis_h - gap).max(min_y);
+            let min_x = left + gap;
+            let max_x = (right - vis_w - gap).max(min_x);
+            let min_y = top + gap;
+            let max_y = (bottom - vis_h - gap).max(min_y);
             (
                 preferred_x.clamp(min_x, max_x),
                 preferred_y.clamp(min_y, max_y),
@@ -1236,25 +1408,21 @@ fn configure_transient_popup_window(
 
 fn configure_pin_sticker_window() {
     let self_pid = std::process::id();
-    let main_raw = OWN_WINDOW_HWND.load(Ordering::Acquire);
-    let preview_raw = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
-    let tray_raw = TRAY_POPUP_HWND.load(Ordering::Acquire);
 
-    // SAFETY: Validates process ownership and excludes the cached main/preview/tray HWNDs before
-    // applying idempotent DWM frame/border/rounding suppression to active pin-sticker windows.
+    // SAFETY: Validates process ownership and queries `WINDOW_ROLES.is_reserved_for_other_role`
+    // before applying idempotent DWM frame/border/rounding suppression to active pin-sticker windows.
     unsafe {
         let active = GetActiveWindow();
         if !active.0.is_null() {
             let raw = active.0 as isize;
-            if raw != main_raw
-                && raw != preview_raw
-                && raw != tray_raw
-                && !is_freeze_curtain_hwnd(raw)
-            {
+            if !WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::PinSticker) {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(active, Some(&mut pid));
-                if pid == self_pid && is_substantial_visible_hwnd(active).is_some() {
-                    register_pin_sticker_hwnd(raw);
+                if pid == self_pid
+                    && !is_layered_window(active)
+                    && is_substantial_visible_hwnd(active).is_some()
+                {
+                    WINDOW_ROLES.register(WindowRole::PinSticker, raw);
                     suppress_dwm_frame_and_shadow(active);
                     return;
                 }
@@ -1263,23 +1431,16 @@ fn configure_pin_sticker_window() {
 
         // Fallback when called from a non-focused spawn or with multiple concurrent stickers:
         // apply idempotent DWM frame suppression to every visible sticker window of this process
-        // without mutating any cached main/preview/tray HWND globals.
+        // while skipping every HWND reserved for another role.
         struct StickerSuppressor {
             self_pid: u32,
-            main_raw: isize,
-            preview_raw: isize,
-            tray_raw: isize,
         }
 
         unsafe extern "system" fn enum_stickers(hwnd: HWND, lparam: LPARAM) -> BOOL {
             // SAFETY: `lparam` points to stack-pinned `StickerSuppressor` for `EnumWindows`.
             let ctx = unsafe { &*(lparam.0 as *const StickerSuppressor) };
             let raw = hwnd.0 as isize;
-            if raw == ctx.main_raw
-                || raw == ctx.preview_raw
-                || raw == ctx.tray_raw
-                || is_freeze_curtain_hwnd(raw)
-            {
+            if WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::PinSticker) {
                 return BOOL(1);
             }
             let mut pid: u32 = 0;
@@ -1287,8 +1448,11 @@ fn configure_pin_sticker_window() {
             unsafe {
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
-            if pid == ctx.self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
-                register_pin_sticker_hwnd(raw);
+            if pid == ctx.self_pid
+                && !is_layered_window(hwnd)
+                && is_substantial_visible_hwnd(hwnd).is_some()
+            {
+                WINDOW_ROLES.register(WindowRole::PinSticker, raw);
                 // SAFETY: `hwnd` is a validated live window owned by the current process.
                 unsafe {
                     suppress_dwm_frame_and_shadow(hwnd);
@@ -1297,12 +1461,7 @@ fn configure_pin_sticker_window() {
             BOOL(1)
         }
 
-        let ctx = StickerSuppressor {
-            self_pid,
-            main_raw,
-            preview_raw,
-            tray_raw,
-        };
+        let ctx = StickerSuppressor { self_pid };
         let _ = EnumWindows(
             Some(enum_stickers),
             LPARAM(&ctx as *const StickerSuppressor as isize),
@@ -1405,8 +1564,76 @@ fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
 
 fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
     let (cx, cy) = cursor_screen_pos()?;
-    let pt = POINT { x: cx, y: cy };
-    // SAFETY: Read-only Win32 monitor query for the current physical cursor point.
+    monitor_work_area_at(cx, cy)
+}
+
+fn validate_and_normalize_caret_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    const MAX_CARET_WIDTH_PHYS: i32 = 200;
+    const MAX_CARET_HEIGHT_PHYS: i32 = 400;
+
+    if left == 0 && top == 0 && right == 0 && bottom == 0 {
+        return None;
+    }
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    if width < 0 || height <= 0 || width > MAX_CARET_WIDTH_PHYS || height > MAX_CARET_HEIGHT_PHYS {
+        return None;
+    }
+    Some((left, top, right.max(left.saturating_add(1)), bottom))
+}
+
+fn foreground_caret_screen_rect() -> Option<(i32, i32, i32, i32)> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `GetGUIThreadInfo(0, &mut info)` queries the foreground GUI thread atomically
+    // into a stack-allocated `GUITHREADINFO` whose `cbSize` matches the struct byte size.
+    let ok = unsafe { GetGUIThreadInfo(0, &mut info).is_ok() };
+    if !ok || info.hwndCaret.0.is_null() {
+        return None;
+    }
+    // SAFETY: `IsWindow` is a read-only Win32 liveness check on `hwndCaret`.
+    if !unsafe { IsWindow(Some(info.hwndCaret)).as_bool() } {
+        return None;
+    }
+    let rc = info.rcCaret;
+    let (l, t, r, b) = validate_and_normalize_caret_rect(rc.left, rc.top, rc.right, rc.bottom)?;
+
+    let mut top_left = POINT { x: l, y: t };
+    let mut bottom_right = POINT { x: r, y: b };
+    // SAFETY: `info.hwndCaret` was validated by `IsWindow`; `ClientToScreen` converts the
+    // caret's client coordinates into physical screen pixels.
+    let converted = unsafe {
+        ClientToScreen(info.hwndCaret, &mut top_left).as_bool()
+            && ClientToScreen(info.hwndCaret, &mut bottom_right).as_bool()
+    };
+    if !converted {
+        return None;
+    }
+    // Guard against minimized/off-screen hidden caret coordinates (Windows parks minimized windows at -32000).
+    if top_left.x <= -30_000 || top_left.y <= -30_000 || bottom_right.y <= top_left.y {
+        return None;
+    }
+    Some((
+        top_left.x,
+        top_left.y,
+        bottom_right.x.max(top_left.x.saturating_add(1)),
+        bottom_right.y,
+    ))
+}
+
+fn monitor_work_area_at(phys_x: i32, phys_y: i32) -> Option<(i32, i32, i32, i32)> {
+    let pt = POINT {
+        x: phys_x,
+        y: phys_y,
+    };
+    // SAFETY: Read-only Win32 monitor query for the requested physical screen point.
     unsafe {
         let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -1420,6 +1647,42 @@ fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
             None
         }
     }
+}
+
+fn all_monitor_work_areas() -> Vec<(i32, i32, i32, i32)> {
+    unsafe extern "system" fn enum_monitors_cb(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `lparam` points to the stack-pinned `Vec` for the duration of `EnumDisplayMonitors`.
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<(i32, i32, i32, i32)>) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Read-only `GetMonitorInfoW` query on the enumerated `hmonitor`.
+        if unsafe { GetMonitorInfoW(hmonitor, &mut info).as_bool() } {
+            let w = info.rcWork;
+            if w.right > w.left && w.bottom > w.top {
+                out.push((w.left, w.top, w.right, w.bottom));
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut areas: Vec<(i32, i32, i32, i32)> = Vec::new();
+    // SAFETY: `enum_monitors_cb` runs synchronously while `areas` stays pinned on stack.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitors_cb),
+            LPARAM(&mut areas as *mut Vec<(i32, i32, i32, i32)> as isize),
+        )
+    };
+    areas
 }
 
 fn apply_own_window_visual_bounds(
@@ -1484,14 +1747,12 @@ unsafe extern "system" fn freeze_curtain_wndproc(
 }
 
 fn ensure_freeze_curtain_hwnd() -> Option<HWND> {
-    let cached = FREEZE_CURTAIN_HWND.load(Ordering::Acquire);
+    let cached = WINDOW_ROLES.get(WindowRole::FreezeCurtain);
     if cached != 0 {
-        let hwnd = HWND(cached as *mut core::ffi::c_void);
-        // SAFETY: `IsWindow` safely validates the cached curtain HWND before reuse.
-        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
-            return Some(hwnd);
+        if is_hwnd_live(cached) {
+            return Some(HWND(cached as *mut core::ffi::c_void));
         }
-        FREEZE_CURTAIN_HWND.store(0, Ordering::Release);
+        WINDOW_ROLES.unregister(WindowRole::FreezeCurtain);
     }
 
     static CLASS_NAME_UTF16: [u16; 28] = [
@@ -1561,7 +1822,7 @@ fn ensure_freeze_curtain_hwnd() -> Option<HWND> {
         if hwnd.0.is_null() {
             return None;
         }
-        FREEZE_CURTAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
+        WINDOW_ROLES.register(WindowRole::FreezeCurtain, hwnd.0 as isize);
         Some(hwnd)
     }
 }
@@ -1582,7 +1843,7 @@ fn set_window_cloaked(hwnd: HWND, cloaked: bool) -> bool {
 }
 
 fn hide_freeze_curtain() {
-    let cached = FREEZE_CURTAIN_HWND.load(Ordering::Acquire);
+    let cached = WINDOW_ROLES.get(WindowRole::FreezeCurtain);
     if cached == 0 {
         return;
     }
@@ -1592,7 +1853,7 @@ fn hide_freeze_curtain() {
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         } else {
-            FREEZE_CURTAIN_HWND.store(0, Ordering::Release);
+            WINDOW_ROLES.unregister(WindowRole::FreezeCurtain);
         }
     }
 }
@@ -1823,12 +2084,12 @@ fn finish_atomic_window_transition(wait_vsync: bool) {
 }
 
 fn hide_hover_preview_popup() {
-    let cached = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
+    let cached = WINDOW_ROLES.get(WindowRole::HoverPreview);
     if cached == 0 {
         return;
     }
-    if is_freeze_curtain_hwnd(cached) || is_pin_sticker_hwnd(cached) {
-        HOVER_PREVIEW_HWND.store(0, Ordering::Release);
+    if WINDOW_ROLES.is_reserved_for_other_role(cached, WindowRole::HoverPreview) {
+        WINDOW_ROLES.unregister(WindowRole::HoverPreview);
         return;
     }
     let hwnd = HWND(cached as *mut core::ffi::c_void);
@@ -1837,13 +2098,13 @@ fn hide_hover_preview_popup() {
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         } else {
-            HOVER_PREVIEW_HWND.store(0, Ordering::Release);
+            WINDOW_ROLES.unregister(WindowRole::HoverPreview);
         }
     }
 }
 
 fn reset_hover_preview_popup_hwnd() {
-    HOVER_PREVIEW_HWND.store(0, Ordering::Release);
+    WINDOW_ROLES.unregister(WindowRole::HoverPreview);
     CONFIGURED_PREVIEW_HWND.store(0, Ordering::Release);
     PREVIEW_SUBCLASSED_HWND.store(0, Ordering::Release);
 }
@@ -1898,7 +2159,7 @@ unsafe extern "system" fn preview_passthrough_wndproc(
 }
 
 fn is_cursor_over_hover_preview() -> Option<bool> {
-    let cached = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
+    let cached = WINDOW_ROLES.get(WindowRole::HoverPreview);
     if cached == 0 {
         return Some(false);
     }
@@ -1934,23 +2195,39 @@ fn local_utc_offset_seconds() -> i32 {
 }
 
 fn resolve_hover_preview_hwnd() -> Option<HWND> {
-    let cached = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
+    let cached = WINDOW_ROLES.get(WindowRole::HoverPreview);
     if cached != 0 {
-        let hwnd = HWND(cached as *mut core::ffi::c_void);
-        // SAFETY: `IsWindow` validates the cached HWND.
-        if !is_pin_sticker_hwnd(cached)
-            && !is_freeze_curtain_hwnd(cached)
-            && unsafe { IsWindow(Some(hwnd)).as_bool() }
+        if !WINDOW_ROLES.is_reserved_for_other_role(cached, WindowRole::HoverPreview)
+            && is_hwnd_live(cached)
         {
-            return Some(hwnd);
+            return Some(HWND(cached as *mut core::ffi::c_void));
         }
-        HOVER_PREVIEW_HWND.store(0, Ordering::Release);
+        WINDOW_ROLES.unregister(WindowRole::HoverPreview);
+    }
+
+    let self_pid = std::process::id();
+
+    // Fast path: if the freshly created preview window became active, register it immediately.
+    // SAFETY: Read-only Win32 queries validating process ownership and role exclusivity.
+    unsafe {
+        let active = GetActiveWindow();
+        if !active.0.is_null() {
+            let raw = active.0 as isize;
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(active, Some(&mut pid));
+            if pid == self_pid
+                && !is_layered_window(active)
+                && !WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::HoverPreview)
+                && is_substantial_visible_hwnd(active).is_some()
+            {
+                WINDOW_ROLES.register(WindowRole::HoverPreview, raw);
+                return Some(active);
+            }
+        }
     }
 
     struct Finder {
         self_pid: u32,
-        main_hwnd: isize,
-        tray_hwnd: isize,
         found: isize,
     }
 
@@ -1958,42 +2235,39 @@ fn resolve_hover_preview_hwnd() -> Option<HWND> {
         // SAFETY: `lparam` points to the stack-pinned `Finder` for the duration of `EnumWindows`.
         let finder = unsafe { &mut *(lparam.0 as *mut Finder) };
         let raw = hwnd.0 as isize;
-        if raw == finder.main_hwnd
-            || raw == finder.tray_hwnd
-            || is_pin_sticker_hwnd(raw)
-            || is_freeze_curtain_hwnd(raw)
-        {
+        if WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::HoverPreview) {
             return BOOL(1);
         }
         let mut pid: u32 = 0;
-        // SAFETY: `pid` is a valid stack mutable u32; `GetWindowLongPtrW` is read-only.
-        let is_layered = unsafe {
+        // SAFETY: `pid` is a valid stack mutable u32.
+        unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize) != 0
-        };
+        }
         // GPUI hover preview windows use DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) rather
         // than legacy `WS_EX_LAYERED` surfaces (used by the native freeze curtain).
-        if pid == finder.self_pid && !is_layered && is_substantial_visible_hwnd(hwnd).is_some() {
+        if pid == finder.self_pid
+            && !is_layered_window(hwnd)
+            && is_substantial_visible_hwnd(hwnd).is_some()
+        {
             finder.found = raw;
             return BOOL(0);
         }
         BOOL(1)
     }
 
-    let mut finder = Finder {
-        self_pid: std::process::id(),
-        main_hwnd: OWN_WINDOW_HWND.load(Ordering::Acquire),
-        tray_hwnd: TRAY_POPUP_HWND.load(Ordering::Acquire),
-        found: 0,
-    };
+    let mut finder = Finder { self_pid, found: 0 };
     // SAFETY: `enum_find` runs synchronously while `finder` lives on the stack.
     let _ = unsafe { EnumWindows(Some(enum_find), LPARAM(&mut finder as *mut Finder as isize)) };
     if finder.found != 0 {
-        HOVER_PREVIEW_HWND.store(finder.found, Ordering::Release);
+        WINDOW_ROLES.register(WindowRole::HoverPreview, finder.found);
         Some(HWND(finder.found as *mut core::ffi::c_void))
     } else {
         None
     }
+}
+
+fn register_hover_preview_hwnd() {
+    let _ = resolve_hover_preview_hwnd();
 }
 
 fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
@@ -2590,7 +2864,10 @@ mod tests {
         let Some(curtain) = ensure_freeze_curtain_hwnd() else {
             return;
         };
-        assert!(is_freeze_curtain_hwnd(curtain.0 as isize));
+        assert_eq!(
+            WINDOW_ROLES.role_of(curtain.0 as isize),
+            Some(WindowRole::FreezeCurtain)
+        );
 
         // Verify the exact 32bpp top-down DIB + `UpdateLayeredWindow(ULW_ALPHA, AlphaFormat=0)`
         // + `DWMWA_CLOAK` roundtrip on the real Win32 desktop compositor while keeping the
@@ -2668,5 +2945,99 @@ mod tests {
         assert!(!is_topmost_after_demote);
 
         hide_freeze_curtain();
+    }
+
+    #[test]
+    fn window_role_registry_enforces_mutual_exclusion_across_all_five_roles() {
+        let reg = WindowRoleRegistry::new();
+        reg.register_with_liveness(WindowRole::Main, 1001, |_| true);
+        reg.register_with_liveness(WindowRole::HoverPreview, 2002, |_| true);
+        reg.register_with_liveness(WindowRole::TrayMenu, 3003, |_| true);
+        reg.register_with_liveness(WindowRole::FreezeCurtain, 4004, |_| true);
+        reg.register_with_liveness(WindowRole::PinSticker, 5005, |_| true);
+        reg.register_with_liveness(WindowRole::PinSticker, 5006, |_| true);
+
+        assert_eq!(reg.role_of(1001), Some(WindowRole::Main));
+        assert_eq!(reg.role_of(2002), Some(WindowRole::HoverPreview));
+        assert_eq!(reg.role_of(3003), Some(WindowRole::TrayMenu));
+        assert_eq!(reg.role_of(4004), Some(WindowRole::FreezeCurtain));
+        assert_eq!(reg.role_of(5005), Some(WindowRole::PinSticker));
+        assert_eq!(reg.role_of(5006), Some(WindowRole::PinSticker));
+        assert_eq!(reg.role_of(9999), None);
+
+        // Every other role must recognize handles reserved by any other role.
+        assert!(reg.is_reserved_for_other_role(2002, WindowRole::Main));
+        assert!(reg.is_reserved_for_other_role(3003, WindowRole::Main));
+        assert!(reg.is_reserved_for_other_role(4004, WindowRole::Main));
+        assert!(reg.is_reserved_for_other_role(5005, WindowRole::Main));
+        assert!(!reg.is_reserved_for_other_role(1001, WindowRole::Main));
+        assert!(!reg.is_reserved_for_other_role(9999, WindowRole::Main));
+
+        // Re-registering an OS-recycled HWND into a new role automatically evicts the prior role.
+        reg.register_with_liveness(WindowRole::TrayMenu, 5005, |_| true);
+        assert_eq!(reg.role_of(5005), Some(WindowRole::TrayMenu));
+        assert!(reg.is_reserved_for_other_role(5005, WindowRole::PinSticker));
+        assert!(!reg.is_reserved_for_other_role(5005, WindowRole::TrayMenu));
+
+        // Unregistering frees the handle cleanly.
+        reg.unregister(WindowRole::TrayMenu);
+        assert_eq!(reg.role_of(5005), None);
+        assert!(!reg.is_reserved_for_other_role(5005, WindowRole::Main));
+
+        // Prunes stale pin stickers when registering a new one.
+        reg.register_with_liveness(WindowRole::PinSticker, 5007, |h| h != 5006);
+        assert_eq!(reg.role_of(5006), None);
+        assert_eq!(reg.role_of(5007), Some(WindowRole::PinSticker));
+    }
+
+    #[test]
+    fn caret_rect_validator_filters_synthetic_zero_and_oversized_rects() {
+        assert_eq!(validate_and_normalize_caret_rect(0, 0, 0, 0), None);
+        assert_eq!(validate_and_normalize_caret_rect(50, 20, 40, 40), None);
+        assert_eq!(validate_and_normalize_caret_rect(10, 20, 12, 20), None);
+        assert_eq!(validate_and_normalize_caret_rect(0, 0, 800, 600), None);
+        assert_eq!(validate_and_normalize_caret_rect(0, 0, 250, 20), None);
+
+        // Zero-width vertical bar caret normalizes width to at least 1px.
+        assert_eq!(
+            validate_and_normalize_caret_rect(120, 44, 120, 62),
+            Some((120, 44, 121, 62))
+        );
+        // Standard caret rectangle passes through untouched.
+        assert_eq!(
+            validate_and_normalize_caret_rect(120, 44, 122, 62),
+            Some((120, 44, 122, 62))
+        );
+    }
+
+    #[test]
+    fn monitor_work_areas_and_point_lookup_agree_on_live_desktop() {
+        let areas = all_monitor_work_areas();
+        assert!(!areas.is_empty());
+        for &(l, t, r, b) in &areas {
+            assert!(r > l);
+            assert!(b > t);
+            let cx = l + (r - l) / 2;
+            let cy = t + (b - t) / 2;
+            assert_eq!(monitor_work_area_at(cx, cy), Some((l, t, r, b)));
+        }
+    }
+
+    #[test]
+    fn native_key_tap_input_batch_is_atomic_for_tab_and_enter() {
+        for (key, expected_vk) in [
+            (SimulatedKey::Tab, VK_TAB),
+            (SimulatedKey::Enter, VK_RETURN),
+        ] {
+            let inputs = build_key_tap_inputs(key);
+            assert_eq!(inputs.len(), 2);
+            // SAFETY: `build_key_tap_inputs` initializes both entries as `INPUT_KEYBOARD` (`ki`).
+            unsafe {
+                assert_eq!(inputs[0].Anonymous.ki.wVk, expected_vk);
+                assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+                assert_eq!(inputs[1].Anonymous.ki.wVk, expected_vk);
+                assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            }
+        }
     }
 }

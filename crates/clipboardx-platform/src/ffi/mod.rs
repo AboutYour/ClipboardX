@@ -6,6 +6,7 @@
 //! narrowest possible OS FFI scope with an explicit `// SAFETY:` invariant comment.
 
 pub(crate) mod hotkey_hook;
+pub mod native_drag;
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -22,7 +23,13 @@ mod linux;
 #[cfg(all(unix, not(target_os = "macos")))]
 type ActiveFfi = linux::LinuxFfi;
 
-use clipboardx_model::{ForegroundWindowToken, PlatformError};
+use clipboardx_model::{ForegroundWindowToken, PlatformError, SimulatedKey};
+
+pub use native_drag::{
+    DROPFILES_HEADER_BYTES, NativeDragData, NativeDragOutcome, cleanup_stale_temp_drag_pngs,
+    cleanup_temp_drag_dir_older_than, encode_drop_files, encode_unicode_text, start_native_drag,
+    temp_drag_dir, write_temp_drag_png, write_temp_drag_png_in,
+};
 
 #[derive(Debug, Clone)]
 pub struct ActiveWindowInfo {
@@ -72,6 +79,8 @@ pub(super) trait PlatformFfi {
     fn begin_native_window_resize(edge: WindowResizeEdge);
     fn remember_own_window_hwnd();
     fn reset_own_window_hwnd();
+    fn register_hover_preview_hwnd();
+    fn register_tray_popup_hwnd();
     fn is_own_process_foreground() -> bool;
     fn is_cursor_over_own_window() -> Option<bool>;
     fn set_own_window_topmost(topmost: bool);
@@ -94,6 +103,9 @@ pub(super) trait PlatformFfi {
     fn move_own_window_visual_to(phys_visual_x: i32, phys_visual_y: i32) -> bool;
     fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)>;
     fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)>;
+    fn foreground_caret_screen_rect() -> Option<(i32, i32, i32, i32)>;
+    fn monitor_work_area_at(phys_x: i32, phys_y: i32) -> Option<(i32, i32, i32, i32)>;
+    fn all_monitor_work_areas() -> Vec<(i32, i32, i32, i32)>;
     fn apply_own_window_visual_bounds(
         phys_vis_x: i32,
         phys_vis_y: i32,
@@ -134,6 +146,7 @@ pub(super) trait PlatformFfi {
     fn try_acquire_single_instance() -> Option<Self::SingleInstanceHandle>;
     fn release_single_instance(handle: &mut Self::SingleInstanceHandle);
     fn send_native_paste() -> Option<Result<(), PlatformError>>;
+    fn send_native_key_tap(key: SimulatedKey) -> Option<Result<(), PlatformError>>;
 }
 
 /// Checks if the OS clipboard currently holds a confidential/password-manager marker.
@@ -202,6 +215,18 @@ pub fn remember_own_window_hwnd() {
 /// Clears the cached main floating window HWND and subclass state (e.g. when the panel closes).
 pub fn reset_own_window_hwnd() {
     ActiveFfi::reset_own_window_hwnd();
+}
+
+/// Explicitly registers the newly created/focused hover preview popup window handle under
+/// `WindowRole::HoverPreview` so subsequent window operations never cross-match roles.
+pub fn register_hover_preview_hwnd() {
+    ActiveFfi::register_hover_preview_hwnd();
+}
+
+/// Explicitly registers the newly created/focused tray context menu popup window handle under
+/// `WindowRole::TrayMenu` so subsequent window operations never cross-match roles.
+pub fn register_tray_popup_hwnd() {
+    ActiveFfi::register_tray_popup_hwnd();
 }
 
 /// Returns `true` when the currently focused OS foreground window belongs to this process.
@@ -309,6 +334,25 @@ pub fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
 /// monitor currently hosting the OS mouse cursor (multi-monitor aware).
 pub fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
     ActiveFfi::cursor_monitor_work_area()
+}
+
+/// Queries the foreground native text caret rectangle `(left, top, right, bottom)` in physical
+/// screen pixels (Windows `GetGUIThreadInfo(0, ..)` + `ClientToScreen`). Returns `None` for
+/// custom-rendered browser/Electron carets or unsupported platforms so callers fall back to cursor.
+pub fn foreground_caret_screen_rect() -> Option<(i32, i32, i32, i32)> {
+    ActiveFfi::foreground_caret_screen_rect()
+}
+
+/// Returns the monitor work area `(left, top, right, bottom)` in physical screen pixels for the
+/// monitor containing or nearest to the physical point `(phys_x, phys_y)`.
+pub fn monitor_work_area_at(phys_x: i32, phys_y: i32) -> Option<(i32, i32, i32, i32)> {
+    ActiveFfi::monitor_work_area_at(phys_x, phys_y)
+}
+
+/// Returns the physical work areas `(left, top, right, bottom)` of all currently active monitors
+/// for display hot-plug handling and off-screen saved-position protection.
+pub fn all_monitor_work_areas() -> Vec<(i32, i32, i32, i32)> {
+    ActiveFfi::all_monitor_work_areas()
 }
 
 /// Atomically applies exact physical visual bounds `(phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h)`
@@ -509,6 +553,12 @@ pub(crate) fn send_native_paste() -> Option<Result<(), PlatformError>> {
     ActiveFfi::send_native_paste()
 }
 
+/// Sends an OS-native atomic single-key tap (`Tab` / `Enter`) when supported (Windows `SendInput`),
+/// returning `None` on platforms that delegate to the cross-platform input backend.
+pub(crate) fn send_native_key_tap(key: SimulatedKey) -> Option<Result<(), PlatformError>> {
+    ActiveFfi::send_native_key_tap(key)
+}
+
 #[cfg(any(not(target_os = "windows"), test))]
 pub(super) fn parse_utc_offset_z(raw: &str) -> i32 {
     let trimmed = raw.trim();
@@ -573,6 +623,8 @@ mod tests {
         let _: fn(WindowResizeEdge) = T::begin_native_window_resize;
         let _: fn() = T::remember_own_window_hwnd;
         let _: fn() = T::reset_own_window_hwnd;
+        let _: fn() = T::register_hover_preview_hwnd;
+        let _: fn() = T::register_tray_popup_hwnd;
         let _: fn() -> bool = T::is_own_process_foreground;
         let _: fn() -> Option<bool> = T::is_cursor_over_own_window;
         let _: fn(bool) = T::set_own_window_topmost;
@@ -589,6 +641,9 @@ mod tests {
         let _: fn(i32, i32) -> bool = T::move_own_window_visual_to;
         let _: fn() -> Option<ScreenRect> = T::own_window_monitor_work_area;
         let _: fn() -> Option<ScreenRect> = T::cursor_monitor_work_area;
+        let _: fn() -> Option<ScreenRect> = T::foreground_caret_screen_rect;
+        let _: fn(i32, i32) -> Option<ScreenRect> = T::monitor_work_area_at;
+        let _: fn() -> Vec<ScreenRect> = T::all_monitor_work_areas;
         let _: fn(i32, i32, i32, i32, Option<bool>) -> bool = T::apply_own_window_visual_bounds;
         let _: fn(HoverPopupPlacement) -> bool = T::position_hover_preview_popup;
         let _: fn() -> Option<bool> = T::is_cursor_over_hover_preview;
@@ -606,6 +661,7 @@ mod tests {
         let _: fn() -> Option<T::SingleInstanceHandle> = T::try_acquire_single_instance;
         let _: fn(&mut T::SingleInstanceHandle) = T::release_single_instance;
         let _: fn() -> Option<Result<(), PlatformError>> = T::send_native_paste;
+        let _: fn(SimulatedKey) -> Option<Result<(), PlatformError>> = T::send_native_key_tap;
     }
 
     #[test]
@@ -617,6 +673,10 @@ mod tests {
         assert!(linux::LinuxFfi::is_left_mouse_button_down());
         assert!(!linux::LinuxFfi::is_any_mouse_button_down());
         assert!(linux::LinuxFfi::is_accessibility_trusted());
+        assert_eq!(linux::LinuxFfi::foreground_caret_screen_rect(), None);
+        assert_eq!(linux::LinuxFfi::monitor_work_area_at(0, 0), None);
+        assert!(linux::LinuxFfi::all_monitor_work_areas().is_empty());
+        assert!(linux::LinuxFfi::send_native_key_tap(SimulatedKey::Tab).is_none());
         assert!(linux::LinuxFfi::position_hover_preview_popup(
             HoverPopupPlacement {
                 phys_canvas_w: 320,

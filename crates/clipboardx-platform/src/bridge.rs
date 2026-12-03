@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_os = "windows"))]
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 use clipboardx_model::{
     ClipboardPayload, ForegroundWindowToken, PlatformBridge, PlatformError, SimulatedKey,
 };
+#[cfg(not(target_os = "windows"))]
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
 use crate::clipboard::{clear_clipboard, read_payload_snapshot, write_clipboard_payload};
@@ -17,6 +19,7 @@ use crate::privacy::SelfWriteSuppressor;
 #[derive(Clone)]
 pub struct DesktopPlatformBridge {
     suppressor: SelfWriteSuppressor,
+    #[cfg(not(target_os = "windows"))]
     enigo: Arc<Mutex<Option<Enigo>>>,
 }
 
@@ -24,6 +27,7 @@ impl DesktopPlatformBridge {
     pub fn new(suppressor: SelfWriteSuppressor) -> Self {
         Self {
             suppressor,
+            #[cfg(not(target_os = "windows"))]
             enigo: Arc::new(Mutex::new(None)),
         }
     }
@@ -32,6 +36,7 @@ impl DesktopPlatformBridge {
         &self.suppressor
     }
 
+    #[cfg(not(target_os = "windows"))]
     fn with_enigo<F>(&self, f: F) -> Result<(), PlatformError>
     where
         F: FnOnce(&mut Enigo) -> Result<(), PlatformError>,
@@ -96,24 +101,33 @@ impl PlatformBridge for DesktopPlatformBridge {
             return native_res;
         }
 
-        self.with_enigo(|enigo| {
-            #[cfg(target_os = "macos")]
-            let modifier = Key::Meta;
-            #[cfg(not(target_os = "macos"))]
-            let modifier = Key::Control;
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.with_enigo(|enigo| {
+                #[cfg(target_os = "macos")]
+                let modifier = Key::Meta;
+                #[cfg(not(target_os = "macos"))]
+                let modifier = Key::Control;
 
-            enigo
-                .key(modifier, Direction::Press)
-                .map_err(|e| PlatformError::InputSimulation(e.to_string()))?;
-            let click_res = enigo
-                .key(Key::Unicode('v'), Direction::Click)
-                .map_err(|e| PlatformError::InputSimulation(e.to_string()));
-            let release_res = enigo
-                .key(modifier, Direction::Release)
-                .map_err(|e| PlatformError::InputSimulation(e.to_string()));
-            click_res?;
-            release_res
-        })
+                enigo
+                    .key(modifier, Direction::Press)
+                    .map_err(|e| PlatformError::InputSimulation(e.to_string()))?;
+                let click_res = enigo
+                    .key(Key::Unicode('v'), Direction::Click)
+                    .map_err(|e| PlatformError::InputSimulation(e.to_string()));
+                let release_res = enigo
+                    .key(modifier, Direction::Release)
+                    .map_err(|e| PlatformError::InputSimulation(e.to_string()));
+                click_res?;
+                release_res
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Err(PlatformError::Unsupported(
+                "native Windows paste backend unavailable".to_owned(),
+            ))
+        }
     }
 
     fn simulate_key_tap(&self, key: SimulatedKey) -> Result<(), PlatformError> {
@@ -123,16 +137,29 @@ impl PlatformBridge for DesktopPlatformBridge {
             ));
         }
 
-        let target = match key {
-            SimulatedKey::Tab => Key::Tab,
-            SimulatedKey::Enter => Key::Return,
-        };
+        if let Some(native_res) = ffi::send_native_key_tap(key) {
+            return native_res;
+        }
 
-        self.with_enigo(|enigo| {
-            enigo
-                .key(target, Direction::Click)
-                .map_err(|e| PlatformError::InputSimulation(e.to_string()))
-        })
+        #[cfg(not(target_os = "windows"))]
+        {
+            let target = match key {
+                SimulatedKey::Tab => Key::Tab,
+                SimulatedKey::Enter => Key::Return,
+            };
+
+            self.with_enigo(|enigo| {
+                enigo
+                    .key(target, Direction::Click)
+                    .map_err(|e| PlatformError::InputSimulation(e.to_string()))
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Err(PlatformError::Unsupported(
+                "native Windows key-tap backend unavailable".to_owned(),
+            ))
+        }
     }
 
     fn is_hotkey_modifier_held(&self, hotkey_spec: &str) -> bool {

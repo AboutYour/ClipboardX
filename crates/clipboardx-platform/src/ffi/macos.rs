@@ -4,7 +4,7 @@
 //! possible scope with an explicit `// SAFETY:` invariant comment. All window/input queries carry
 //! complete, signature-verified implementations matching the cross-platform contract.
 
-use clipboardx_model::{ForegroundWindowToken, PlatformError};
+use clipboardx_model::{ForegroundWindowToken, PlatformError, SimulatedKey};
 
 use super::{
     ActiveWindowInfo, HoverPopupPlacement, PlatformFfi, WindowResizeEdge,
@@ -71,6 +71,10 @@ impl PlatformFfi for MacOsFfi {
     fn remember_own_window_hwnd() {}
 
     fn reset_own_window_hwnd() {}
+
+    fn register_hover_preview_hwnd() {}
+
+    fn register_tray_popup_hwnd() {}
 
     fn is_own_process_foreground() -> bool {
         false
@@ -143,6 +147,19 @@ impl PlatformFfi for MacOsFfi {
 
     fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
         None
+    }
+
+    fn foreground_caret_screen_rect() -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    fn monitor_work_area_at(phys_x: i32, phys_y: i32) -> Option<(i32, i32, i32, i32)> {
+        let _ = (phys_x, phys_y);
+        None
+    }
+
+    fn all_monitor_work_areas() -> Vec<(i32, i32, i32, i32)> {
+        Vec::new()
     }
 
     fn apply_own_window_visual_bounds(
@@ -250,6 +267,11 @@ impl PlatformFfi for MacOsFfi {
     fn release_single_instance(_handle: &mut Self::SingleInstanceHandle) {}
 
     fn send_native_paste() -> Option<Result<(), PlatformError>> {
+        None
+    }
+
+    fn send_native_key_tap(key: SimulatedKey) -> Option<Result<(), PlatformError>> {
+        let _ = key;
         None
     }
 }
