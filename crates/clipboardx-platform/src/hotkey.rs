@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "windows", test))]
+use std::time::Duration;
 use std::time::Instant;
 
 use clipboardx_model::{HotkeyEventKind, HotkeyTriggerMode, PlatformError};
@@ -152,13 +154,19 @@ impl HookDecision {
     };
 }
 
+/// Maximum time a swallowed virtual-key stays latched without seeing its paired `KEYUP`.
+/// If UAC, lock-screen, or an elevated window drops the `KEYUP`, the entry self-evicts so the
+/// global shortcut never stays permanently swallowed.
+#[cfg(any(target_os = "windows", test))]
+const SWALLOWED_VK_TTL: Duration = Duration::from_secs(3);
+
 /// Pure-Rust runtime hook state machine: matches overridden `Win+*` shortcuts, suppresses
 /// auto-repeat and paired `KEYUP`, skips self-injected masks, and never blocks security keys.
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct HookDecisionEngine {
     bindings: Vec<HookBinding>,
-    swallowed_vks: Vec<u32>,
+    swallowed_vks: Vec<(u32, Instant)>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -171,16 +179,27 @@ impl HookDecisionEngine {
     }
 
     pub(crate) fn process(&mut self, input: RawKeyInput) -> HookDecision {
+        self.process_at(input, Instant::now())
+    }
+
+    pub(crate) fn process_at(&mut self, input: RawKeyInput, now: Instant) -> HookDecision {
         if input.is_injected_self {
             return HookDecision::PASS;
         }
+
+        self.swallowed_vks
+            .retain(|(_, since)| now.saturating_duration_since(*since) < SWALLOWED_VK_TTL);
 
         if is_reserved_system_key(input.physical_mods, input.vk) {
             return HookDecision::PASS;
         }
 
         if !input.is_key_down {
-            if let Some(pos) = self.swallowed_vks.iter().position(|&vk| vk == input.vk) {
+            if let Some(pos) = self
+                .swallowed_vks
+                .iter()
+                .position(|&(vk, _)| vk == input.vk)
+            {
                 self.swallowed_vks.swap_remove(pos);
                 return HookDecision {
                     suppress: true,
@@ -203,8 +222,13 @@ impl HookDecisionEngine {
             return HookDecision::PASS;
         };
 
-        if self.swallowed_vks.contains(&input.vk) {
-            // Suppress OS auto-repeat while the user holds the shortcut key down.
+        if let Some((_, since)) = self
+            .swallowed_vks
+            .iter_mut()
+            .find(|(vk, _)| *vk == input.vk)
+        {
+            // Suppress OS auto-repeat while the user holds the shortcut key down and refresh latch.
+            *since = now;
             return HookDecision {
                 suppress: true,
                 send_win_mask: false,
@@ -212,7 +236,7 @@ impl HookDecisionEngine {
             };
         }
 
-        self.swallowed_vks.push(input.vk);
+        self.swallowed_vks.push((input.vk, now));
         HookDecision {
             suppress: true,
             send_win_mask: binding.modifiers.win,
@@ -253,7 +277,7 @@ impl CaptureDecision {
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Default, Clone)]
 pub(crate) struct CaptureDecisionEngine {
-    swallowed_vks: Vec<u32>,
+    swallowed_vks: Vec<(u32, Instant)>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -265,12 +289,23 @@ impl CaptureDecisionEngine {
     }
 
     pub(crate) fn process(&mut self, input: RawKeyInput) -> CaptureDecision {
+        self.process_at(input, Instant::now())
+    }
+
+    pub(crate) fn process_at(&mut self, input: RawKeyInput, now: Instant) -> CaptureDecision {
         if input.is_injected_self {
             return CaptureDecision::PASS;
         }
 
+        self.swallowed_vks
+            .retain(|(_, since)| now.saturating_duration_since(*since) < SWALLOWED_VK_TTL);
+
         if !input.is_key_down {
-            if let Some(pos) = self.swallowed_vks.iter().position(|&vk| vk == input.vk) {
+            if let Some(pos) = self
+                .swallowed_vks
+                .iter()
+                .position(|&(vk, _)| vk == input.vk)
+            {
                 self.swallowed_vks.swap_remove(pos);
                 return CaptureDecision {
                     suppress: true,
@@ -296,7 +331,12 @@ impl CaptureDecisionEngine {
             };
         }
 
-        if self.swallowed_vks.contains(&input.vk) {
+        if let Some((_, since)) = self
+            .swallowed_vks
+            .iter_mut()
+            .find(|(vk, _)| *vk == input.vk)
+        {
+            *since = now;
             return CaptureDecision {
                 suppress: true,
                 send_win_mask: false,
@@ -304,7 +344,7 @@ impl CaptureDecisionEngine {
             };
         }
 
-        self.swallowed_vks.push(input.vk);
+        self.swallowed_vks.push((input.vk, now));
 
         if input.vk == VK_ESCAPE {
             return CaptureDecision {
@@ -1455,5 +1495,53 @@ mod tests {
         assert!(err_res.is_err());
         assert_eq!(rolled_back_ids, vec![toggle_hk.id(), compact_hk.id()]);
         Ok(())
+    }
+
+    #[test]
+    fn hook_engine_self_evicts_swallowed_vk_after_lost_keyup_ttl() {
+        let mut engine = HookDecisionEngine::new(vec![HookBinding {
+            event: HotkeyEventKind::TogglePanelPressed,
+            modifiers: WIN_ONLY,
+            vk: 0x56, // V
+        }]);
+        let t0 = Instant::now();
+
+        // Initial Win+V triggers normally.
+        let first = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                is_injected_self: false,
+                physical_mods: WIN_ONLY,
+            },
+            t0,
+        );
+        assert_eq!(first.emit, Some(HotkeyEventKind::TogglePanelPressed));
+
+        // Short repeat within TTL is still suppressed.
+        let repeat = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                is_injected_self: false,
+                physical_mods: WIN_ONLY,
+            },
+            t0 + Duration::from_millis(200),
+        );
+        assert!(repeat.suppress);
+        assert_eq!(repeat.emit, None);
+
+        // Simulate UAC / lock screen dropping KEYUP: after SWALLOWED_VK_TTL elapses,
+        // the stale latch self-evicts and Win+V recovers automatically.
+        let recovered = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                is_injected_self: false,
+                physical_mods: WIN_ONLY,
+            },
+            t0 + Duration::from_millis(200) + SWALLOWED_VK_TTL,
+        );
+        assert_eq!(recovered.emit, Some(HotkeyEventKind::TogglePanelPressed));
     }
 }

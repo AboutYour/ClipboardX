@@ -90,6 +90,12 @@ impl PlatformBridge for DesktopPlatformBridge {
             thread::sleep(Duration::from_millis(8));
         }
 
+        // Prefer OS-native atomic virtual-key injection on Windows so active IME composition
+        // cannot swallow `Key::Unicode('v')` and `Ctrl` can never stay stuck down on error.
+        if let Some(native_res) = ffi::send_native_paste() {
+            return native_res;
+        }
+
         self.with_enigo(|enigo| {
             #[cfg(target_os = "macos")]
             let modifier = Key::Meta;
@@ -99,13 +105,14 @@ impl PlatformBridge for DesktopPlatformBridge {
             enigo
                 .key(modifier, Direction::Press)
                 .map_err(|e| PlatformError::InputSimulation(e.to_string()))?;
-            enigo
+            let click_res = enigo
                 .key(Key::Unicode('v'), Direction::Click)
-                .map_err(|e| PlatformError::InputSimulation(e.to_string()))?;
-            enigo
+                .map_err(|e| PlatformError::InputSimulation(e.to_string()));
+            let release_res = enigo
                 .key(modifier, Direction::Release)
-                .map_err(|e| PlatformError::InputSimulation(e.to_string()))?;
-            Ok(())
+                .map_err(|e| PlatformError::InputSimulation(e.to_string()));
+            click_res?;
+            release_res
         })
     }
 

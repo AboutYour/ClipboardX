@@ -70,6 +70,8 @@ impl PlatformFfi for MacOsFfi {
 
     fn remember_own_window_hwnd() {}
 
+    fn reset_own_window_hwnd() {}
+
     fn is_own_process_foreground() -> bool {
         false
     }
@@ -231,4 +233,8 @@ impl PlatformFfi for MacOsFfi {
     }
 
     fn release_single_instance(_handle: &mut Self::SingleInstanceHandle) {}
+
+    fn send_native_paste() -> Option<Result<(), PlatformError>> {
+        None
+    }
 }

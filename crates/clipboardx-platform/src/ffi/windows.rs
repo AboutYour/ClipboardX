@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use clipboardx_model::{ForegroundWindowToken, PlatformError};
 use windows::Win32::Foundation::{
@@ -23,7 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
@@ -33,8 +34,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetAsyncKeyState, ReleaseCapture, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON,
-    VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
+    GetActiveWindow, GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
+    KEYBDINPUT, KEYEVENTF_KEYUP, ReleaseCapture, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON,
+    VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect,
@@ -48,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR};
 
 use super::{ActiveWindowInfo, HoverPopupPlacement, PlatformFfi, WindowResizeEdge};
 use crate::hotkey::{HotkeyModifiers, parse_hotkey_spec};
@@ -60,6 +62,7 @@ pub(super) struct SingleInstanceHandle(isize);
 static OWN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOVER_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
+static PIN_STICKER_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static CONFIGURED_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 static PREVIEW_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static PREVIEW_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -70,8 +73,10 @@ static PREVIEW_CARD_REL_B: AtomicI32 = AtomicI32::new(0);
 static PREVIEW_CARD_RADIUS_PHYS: AtomicI32 = AtomicI32::new(10);
 static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
-static SHADOW_MARGIN_PHYS: AtomicI32 = AtomicI32::new(0);
-static CORNER_RADIUS_PHYS: AtomicI32 = AtomicI32::new(0);
+static SHADOW_MARGIN_LOGICAL_X100: AtomicI32 = AtomicI32::new(-1);
+static CORNER_RADIUS_LOGICAL_X100: AtomicI32 = AtomicI32::new(-1);
+static SHADOW_MARGIN_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
+static CORNER_RADIUS_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
 
 impl PlatformFfi for WindowsFfi {
     type SingleInstanceHandle = SingleInstanceHandle;
@@ -118,6 +123,10 @@ impl PlatformFfi for WindowsFfi {
 
     fn remember_own_window_hwnd() {
         remember_own_window_hwnd();
+    }
+
+    fn reset_own_window_hwnd() {
+        reset_own_window_hwnd();
     }
 
     fn is_own_process_foreground() -> bool {
@@ -288,6 +297,10 @@ impl PlatformFfi for WindowsFfi {
             close_mutex_handle(handle.0);
             handle.0 = 0;
         }
+    }
+
+    fn send_native_paste() -> Option<Result<(), PlatformError>> {
+        Some(send_native_ctrl_v())
     }
 }
 
@@ -554,6 +567,157 @@ fn are_any_modifiers_held() -> bool {
     .any(is_vk_down)
 }
 
+const BASE_DPI: u32 = 96;
+
+fn phys_to_logical_x100(phys: i32, dpi: u32) -> i32 {
+    let safe_dpi = i64::from(if dpi == 0 { BASE_DPI } else { dpi });
+    let numer = i64::from(phys.max(0)) * i64::from(BASE_DPI) * 100 + safe_dpi / 2;
+    (numer / safe_dpi) as i32
+}
+
+fn logical_x100_to_phys(logical_x100: i32, dpi: u32) -> i32 {
+    let safe_dpi = i64::from(if dpi == 0 { BASE_DPI } else { dpi });
+    let denom = i64::from(BASE_DPI) * 100;
+    let numer = i64::from(logical_x100.max(0)) * safe_dpi + denom / 2;
+    (numer / denom) as i32
+}
+
+fn query_window_dpi(hwnd: HWND) -> u32 {
+    type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+    static GET_DPI_FOR_WINDOW: OnceLock<Option<GetDpiForWindowFn>> = OnceLock::new();
+
+    let func = *GET_DPI_FOR_WINDOW.get_or_init(|| {
+        const USER32_UTF16: &[u16] = &[
+            b'u' as u16,
+            b's' as u16,
+            b'e' as u16,
+            b'r' as u16,
+            b'3' as u16,
+            b'2' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        // SAFETY: `user32.dll` is always loaded in GUI processes; `GetDpiForWindow` matches the
+        // documented `UINT WINAPI GetDpiForWindow(HWND)` signature on Windows 10 1607+.
+        unsafe {
+            let module = GetModuleHandleW(PCWSTR(USER32_UTF16.as_ptr())).ok()?;
+            let proc = GetProcAddress(module, PCSTR(c"GetDpiForWindow".as_ptr().cast()))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetDpiForWindowFn,
+            >(proc))
+        }
+    });
+
+    match func {
+        Some(f) => {
+            // SAFETY: `f` is `user32!GetDpiForWindow`; Win32 returns 0 for invalid handles.
+            let dpi = unsafe { f(hwnd) };
+            if dpi == 0 { BASE_DPI } else { dpi }
+        }
+        None => BASE_DPI,
+    }
+}
+
+fn shadow_margin_for_hwnd(hwnd: HWND) -> i32 {
+    let logical_x100 = SHADOW_MARGIN_LOGICAL_X100.load(Ordering::Acquire);
+    if logical_x100 >= 0 {
+        logical_x100_to_phys(logical_x100, query_window_dpi(hwnd))
+    } else {
+        SHADOW_MARGIN_FALLBACK_PHYS.load(Ordering::Acquire).max(0)
+    }
+}
+
+fn corner_radius_for_hwnd(hwnd: HWND) -> i32 {
+    let logical_x100 = CORNER_RADIUS_LOGICAL_X100.load(Ordering::Acquire);
+    if logical_x100 >= 0 {
+        logical_x100_to_phys(logical_x100, query_window_dpi(hwnd))
+    } else {
+        CORNER_RADIUS_FALLBACK_PHYS.load(Ordering::Acquire).max(0)
+    }
+}
+
+fn register_pin_sticker_in<F>(list: &mut Vec<isize>, raw: isize, mut is_live: F)
+where
+    F: FnMut(isize) -> bool,
+{
+    list.retain(|&h| h != 0 && is_live(h));
+    if raw != 0 && !list.contains(&raw) {
+        list.push(raw);
+    }
+}
+
+fn register_pin_sticker_hwnd(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    if let Ok(mut list) = PIN_STICKER_HWNDS.lock() {
+        register_pin_sticker_in(&mut list, raw, |h| {
+            let hwnd = HWND(h as *mut core::ffi::c_void);
+            // SAFETY: `IsWindow` is a read-only Win32 liveness check.
+            unsafe { IsWindow(Some(hwnd)).as_bool() }
+        });
+    }
+}
+
+fn is_pin_sticker_hwnd(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    PIN_STICKER_HWNDS
+        .lock()
+        .map(|list| list.contains(&raw))
+        .unwrap_or(false)
+}
+
+fn reset_own_window_hwnd() {
+    OWN_WINDOW_HWND.store(0, Ordering::Release);
+    SUBCLASSED_HWND.store(0, Ordering::Release);
+    ORIG_WNDPROC.store(0, Ordering::Release);
+}
+
+fn build_ctrl_v_inputs() -> [INPUT; 4] {
+    let make_key = |vk: VIRTUAL_KEY, key_up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    [
+        make_key(VK_CONTROL, false),
+        make_key(VK_V, false),
+        make_key(VK_V, true),
+        make_key(VK_CONTROL, true),
+    ]
+}
+
+fn send_native_ctrl_v() -> Result<(), PlatformError> {
+    let inputs = build_ctrl_v_inputs();
+    // SAFETY: `inputs` is a fully initialized 4-element `INPUT_KEYBOARD` stack array whose
+    // element size matches `size_of::<INPUT>()`; atomic injection guarantees paired keydown/keyup.
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err(PlatformError::InputSimulation(format!(
+            "SendInput(Ctrl+V) injected {sent}/{} events",
+            inputs.len()
+        )));
+    }
+    Ok(())
+}
+
 fn is_substantial_visible_hwnd(hwnd: HWND) -> Option<i64> {
     // SAFETY: `IsWindow`, `IsWindowVisible`, and `GetWindowRect` are read-only Win32 queries.
     unsafe {
@@ -578,7 +742,7 @@ fn remember_own_window_hwnd() {
     let cached = OWN_WINDOW_HWND.load(Ordering::Acquire);
     if cached != 0 {
         let cached_hwnd = HWND(cached as *mut core::ffi::c_void);
-        if is_substantial_visible_hwnd(cached_hwnd).is_some() {
+        if !is_pin_sticker_hwnd(cached) && is_substantial_visible_hwnd(cached_hwnd).is_some() {
             return;
         }
         OWN_WINDOW_HWND.store(0, Ordering::Release);
@@ -597,7 +761,7 @@ fn remember_own_window_hwnd() {
         }
         if !hwnd.0.is_null() {
             let raw = hwnd.0 as isize;
-            if raw != preview_raw && raw != tray_raw {
+            if raw != preview_raw && raw != tray_raw && !is_pin_sticker_hwnd(raw) {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 if pid == self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
@@ -622,7 +786,7 @@ fn remember_own_window_hwnd() {
         // SAFETY: `lparam` points to the stack-pinned `MainFinder` for the duration of `EnumWindows`.
         let finder = unsafe { &mut *(lparam.0 as *mut MainFinder) };
         let raw = hwnd.0 as isize;
-        if raw == finder.exclude_a || raw == finder.exclude_b {
+        if raw == finder.exclude_a || raw == finder.exclude_b || is_pin_sticker_hwnd(raw) {
             return BOOL(1);
         }
         let mut pid: u32 = 0;
@@ -668,17 +832,20 @@ fn is_own_process_foreground() -> bool {
         if hwnd.0.is_null() {
             return false;
         }
+        let raw = hwnd.0 as isize;
+        if is_pin_sticker_hwnd(raw) {
+            return false;
+        }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let is_own = pid == std::process::id();
-        if is_own && OWN_WINDOW_HWND.load(Ordering::Acquire) == 0 {
-            let raw = hwnd.0 as isize;
-            if raw != HOVER_PREVIEW_HWND.load(Ordering::Acquire)
-                && raw != TRAY_POPUP_HWND.load(Ordering::Acquire)
-                && is_substantial_visible_hwnd(hwnd).is_some()
-            {
-                OWN_WINDOW_HWND.store(raw, Ordering::Release);
-            }
+        if is_own
+            && OWN_WINDOW_HWND.load(Ordering::Acquire) == 0
+            && raw != HOVER_PREVIEW_HWND.load(Ordering::Acquire)
+            && raw != TRAY_POPUP_HWND.load(Ordering::Acquire)
+            && is_substantial_visible_hwnd(hwnd).is_some()
+        {
+            OWN_WINDOW_HWND.store(raw, Ordering::Release);
         }
         is_own
     }
@@ -754,14 +921,14 @@ impl RoundedBox {
     }
 }
 
-fn point_inside_visual_rounded_rect(rect: &RECT, screen_x: i32, screen_y: i32) -> bool {
-    let margin = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+fn point_inside_visual_rounded_rect(hwnd: HWND, rect: &RECT, screen_x: i32, screen_y: i32) -> bool {
+    let margin = shadow_margin_for_hwnd(hwnd);
     RoundedBox {
         left: rect.left + margin,
         top: rect.top + margin,
         right: rect.right - margin,
         bottom: rect.bottom - margin,
-        radius: CORNER_RADIUS_PHYS.load(Ordering::Acquire),
+        radius: corner_radius_for_hwnd(hwnd),
     }
     .contains_point(screen_x, screen_y, true)
 }
@@ -792,7 +959,7 @@ unsafe extern "system" fn shadow_passthrough_wndproc(
         let mut rect = RECT::default();
         // SAFETY: `GetWindowRect` is a read-only Win32 query on the live `hwnd`.
         if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() }
-            && !point_inside_visual_rounded_rect(&rect, sx, sy)
+            && !point_inside_visual_rounded_rect(hwnd, &rect, sx, sy)
         {
             return LRESULT(HTTRANSPARENT as isize);
         }
@@ -845,11 +1012,16 @@ unsafe fn suppress_dwm_frame_and_shadow(hwnd: HWND) {
 }
 
 fn configure_custom_shadow_window(phys_shadow_margin: i32, phys_corner_radius: i32) {
-    SHADOW_MARGIN_PHYS.store(phys_shadow_margin.max(0), Ordering::Release);
-    CORNER_RADIUS_PHYS.store(phys_corner_radius.max(0), Ordering::Release);
+    let clamped_margin = phys_shadow_margin.max(0);
+    let clamped_radius = phys_corner_radius.max(0);
+    SHADOW_MARGIN_FALLBACK_PHYS.store(clamped_margin, Ordering::Release);
+    CORNER_RADIUS_FALLBACK_PHYS.store(clamped_radius, Ordering::Release);
     let Some(hwnd) = resolve_own_hwnd() else {
         return;
     };
+    let dpi = query_window_dpi(hwnd);
+    SHADOW_MARGIN_LOGICAL_X100.store(phys_to_logical_x100(clamped_margin, dpi), Ordering::Release);
+    CORNER_RADIUS_LOGICAL_X100.store(phys_to_logical_x100(clamped_radius, dpi), Ordering::Release);
     let hwnd_raw = hwnd.0 as isize;
     if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd_raw {
         return;
@@ -918,7 +1090,8 @@ fn configure_transient_popup_window(
             let raw = hwnd.0 as isize;
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == self_pid && raw != main_raw && raw != preview_raw {
+            if pid == self_pid && raw != main_raw && raw != preview_raw && !is_pin_sticker_hwnd(raw)
+            {
                 valid = true;
             }
         }
@@ -933,7 +1106,7 @@ fn configure_transient_popup_window(
                 // SAFETY: `lp` points to stack-pinned `PopupFinder` during `EnumWindows`.
                 let f = unsafe { &mut *(lp.0 as *mut PopupFinder) };
                 let raw = h.0 as isize;
-                if raw == f.main_raw || raw == f.preview_raw {
+                if raw == f.main_raw || raw == f.preview_raw || is_pin_sticker_hwnd(raw) {
                     return BOOL(1);
                 }
                 let mut pid: u32 = 0;
@@ -1031,6 +1204,7 @@ fn configure_pin_sticker_window() {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(active, Some(&mut pid));
                 if pid == self_pid && is_substantial_visible_hwnd(active).is_some() {
+                    register_pin_sticker_hwnd(raw);
                     suppress_dwm_frame_and_shadow(active);
                     return;
                 }
@@ -1060,6 +1234,7 @@ fn configure_pin_sticker_window() {
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
             if pid == ctx.self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
+                register_pin_sticker_hwnd(raw);
                 // SAFETY: `hwnd` is a validated live window owned by the current process.
                 unsafe {
                     suppress_dwm_frame_and_shadow(hwnd);
@@ -1090,7 +1265,7 @@ fn is_cursor_over_own_window() -> Option<bool> {
         let mut pt = POINT::default();
         let mut rect = RECT::default();
         if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
-            Some(point_inside_visual_rounded_rect(&rect, pt.x, pt.y))
+            Some(point_inside_visual_rounded_rect(hwnd, &rect, pt.x, pt.y))
         } else {
             None
         }
@@ -1099,7 +1274,7 @@ fn is_cursor_over_own_window() -> Option<bool> {
 
 fn own_window_visual_rect() -> Option<(i32, i32, i32, i32)> {
     let hwnd = resolve_own_hwnd()?;
-    let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+    let shadow_pad = shadow_margin_for_hwnd(hwnd);
     let (nc_w, nc_h) = non_client_size_delta(hwnd);
     let mut rect = RECT::default();
     // SAFETY: `hwnd` was validated by `IsWindow`; `GetWindowRect` populates `rect`.
@@ -1139,7 +1314,7 @@ fn move_own_window_visual_to(phys_visual_x: i32, phys_visual_y: i32) -> bool {
     let Some(hwnd) = resolve_own_hwnd() else {
         return false;
     };
-    let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+    let shadow_pad = shadow_margin_for_hwnd(hwnd);
     // SAFETY: `hwnd` was validated by `IsWindow`; `SetWindowPos` translates the outer window
     // origin without altering size, z-order, or active focus (`SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE`).
     unsafe {
@@ -1161,7 +1336,7 @@ fn snap_capsule_after_drag(
     snap_threshold_phys: i32,
 ) -> Option<(i32, i32, Option<bool>)> {
     let hwnd = resolve_own_hwnd()?;
-    let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+    let shadow_pad = shadow_margin_for_hwnd(hwnd);
     let (nc_w, nc_h) = non_client_size_delta(hwnd);
     let edge_margin = phys_margin.max(0);
     let threshold = snap_threshold_phys.max(0);
@@ -1289,7 +1464,7 @@ fn apply_own_window_visual_bounds(
     let Some(hwnd) = resolve_own_hwnd() else {
         return false;
     };
-    let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+    let shadow_pad = shadow_margin_for_hwnd(hwnd);
     let (nc_w, nc_h) = non_client_size_delta(hwnd);
     let total_w = phys_vis_w.max(24) + shadow_pad * 2 + nc_w;
     let total_h = phys_vis_h.max(24) + shadow_pad * 2 + nc_h;
@@ -1430,7 +1605,7 @@ fn resolve_hover_preview_hwnd() -> Option<HWND> {
     if cached != 0 {
         let hwnd = HWND(cached as *mut core::ffi::c_void);
         // SAFETY: `IsWindow` validates the cached HWND.
-        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        if !is_pin_sticker_hwnd(cached) && unsafe { IsWindow(Some(hwnd)).as_bool() } {
             return Some(hwnd);
         }
         HOVER_PREVIEW_HWND.store(0, Ordering::Release);
@@ -1447,7 +1622,7 @@ fn resolve_hover_preview_hwnd() -> Option<HWND> {
         // SAFETY: `lparam` points to the stack-pinned `Finder` for the duration of `EnumWindows`.
         let finder = unsafe { &mut *(lparam.0 as *mut Finder) };
         let raw = hwnd.0 as isize;
-        if raw == finder.main_hwnd || raw == finder.tray_hwnd {
+        if raw == finder.main_hwnd || raw == finder.tray_hwnd || is_pin_sticker_hwnd(raw) {
             return BOOL(1);
         }
         let mut pid: u32 = 0;
@@ -1613,7 +1788,7 @@ fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
 
 fn own_window_visual_origin() -> Option<(i32, i32)> {
     let hwnd = resolve_own_hwnd()?;
-    let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+    let shadow_pad = shadow_margin_for_hwnd(hwnd);
     let mut rect = RECT::default();
     // SAFETY: `hwnd` was validated by `IsWindow`; `GetWindowRect` populates `rect`.
     if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
@@ -1647,7 +1822,7 @@ fn predict_clamped_visual_origin(
     phys_edge_margin: i32,
 ) -> Option<(i32, i32)> {
     let hwnd = resolve_own_hwnd()?;
-    let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+    let shadow_pad = shadow_margin_for_hwnd(hwnd);
     let vis_w = phys_visual_width.max(24);
     let vis_h = phys_visual_height.max(24);
     let edge_margin = phys_edge_margin.max(0);
@@ -1687,7 +1862,7 @@ fn resize_own_window_clamped(
     phys_edge_margin: i32,
 ) -> Option<(i32, i32)> {
     let hwnd = resolve_own_hwnd()?;
-    let shadow_pad = SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+    let shadow_pad = shadow_margin_for_hwnd(hwnd);
     let (nc_w, nc_h) = non_client_size_delta(hwnd);
     let vis_w = phys_visual_width.max(24);
     let vis_h = phys_visual_height.max(24);
@@ -2008,5 +2183,49 @@ mod tests {
         assert!(!rbox.contains_point(10, 10, true));
         // Pixel just inside the arc at top-left.
         assert!(rbox.contains_point(24, 10, true));
+    }
+
+    #[test]
+    fn dpi_logical_shadow_margin_converts_accurately_across_monitors() {
+        // Configured on a 150% (144 DPI) primary monitor with 78px physical shadow (52px logical).
+        let logical_margin = phys_to_logical_x100(78, 144);
+        assert_eq!(logical_margin, 5200);
+        // Dragging onto 100% (96 DPI), 125% (120 DPI), 150% (144 DPI), and 200% (192 DPI) screens.
+        assert_eq!(logical_x100_to_phys(logical_margin, 96), 52);
+        assert_eq!(logical_x100_to_phys(logical_margin, 120), 65);
+        assert_eq!(logical_x100_to_phys(logical_margin, 144), 78);
+        assert_eq!(logical_x100_to_phys(logical_margin, 192), 104);
+
+        // Zero DPI gracefully falls back to 96 DPI without division by zero.
+        assert_eq!(phys_to_logical_x100(52, 0), 5200);
+        assert_eq!(logical_x100_to_phys(5200, 0), 52);
+    }
+
+    #[test]
+    fn pin_sticker_registry_dedups_and_prunes_stale_handles() {
+        let mut reg = vec![101, 202];
+        register_pin_sticker_in(&mut reg, 303, |h| h != 101);
+        assert_eq!(reg, vec![202, 303]);
+
+        // Duplicate handle is not inserted twice.
+        register_pin_sticker_in(&mut reg, 303, |_| true);
+        assert_eq!(reg, vec![202, 303]);
+    }
+
+    #[test]
+    fn native_ctrl_v_input_batch_is_atomic_and_uses_vk_codes() {
+        let inputs = build_ctrl_v_inputs();
+        assert_eq!(inputs.len(), 4);
+        // SAFETY: `build_ctrl_v_inputs` initializes all 4 entries as `INPUT_KEYBOARD` (`ki`).
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[1].Anonymous.ki.wVk, super::VK_V);
+            assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[2].Anonymous.ki.wVk, super::VK_V);
+            assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
     }
 }

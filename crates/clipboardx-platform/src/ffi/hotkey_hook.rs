@@ -68,6 +68,7 @@ mod windows_impl {
 
     use std::cell::RefCell;
     use std::mem::size_of;
+    use std::sync::OnceLock;
     use std::sync::mpsc::{self, Receiver, SyncSender};
     use std::thread::{self, JoinHandle};
 
@@ -321,6 +322,24 @@ mod windows_impl {
         (state as u16 & 0x8000) != 0
     }
 
+    fn schedule_win_menu_mask() {
+        static MASK_TX: OnceLock<SyncSender<()>> = OnceLock::new();
+        let tx = MASK_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<()>(8);
+            let _ = thread::Builder::new()
+                .name("clipboardx-win-mask".to_owned())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        send_win_menu_mask();
+                    }
+                });
+            tx
+        });
+        // Non-blocking handoff keeps `WH_KEYBOARD_LL` callback sub-millisecond so Windows
+        // `LowLevelHooksTimeout` can never silently unhook our keyboard listener under load.
+        let _ = tx.try_send(());
+    }
+
     fn send_win_menu_mask() {
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
@@ -364,7 +383,7 @@ mod windows_impl {
 
             if let Some(dec) = decision {
                 if dec.send_win_mask {
-                    send_win_menu_mask();
+                    schedule_win_menu_mask();
                 }
                 if dec.suppress {
                     return LRESULT(1);
@@ -398,7 +417,7 @@ mod windows_impl {
 
             if let Some(dec) = decision {
                 if dec.send_win_mask {
-                    send_win_menu_mask();
+                    schedule_win_menu_mask();
                 }
                 if dec.suppress {
                     return LRESULT(1);

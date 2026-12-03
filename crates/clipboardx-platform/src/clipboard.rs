@@ -1,10 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::io::Cursor;
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,8 +20,61 @@ use sha2::{Digest, Sha256};
 use crate::ffi;
 use crate::privacy::{CaptureGate, SelfWriteSuppressor};
 
+const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;
+const CLIPBOARD_LOCK_RETRY_DELAY: Duration = Duration::from_millis(15);
+
+fn retry_clipboard_op<T, E, F>(mut op: F) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+{
+    retry_clipboard_op_with(
+        CLIPBOARD_LOCK_MAX_ATTEMPTS,
+        CLIPBOARD_LOCK_RETRY_DELAY,
+        &mut op,
+        thread::sleep,
+    )
+}
+
+fn retry_clipboard_op_with<T, E, F, S>(
+    max_attempts: usize,
+    delay: Duration,
+    mut op: F,
+    mut sleep_fn: S,
+) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+    S: FnMut(Duration),
+{
+    let attempts = max_attempts.max(1);
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= attempts {
+                    return Err(err);
+                }
+                sleep_fn(delay);
+            }
+        }
+    }
+}
+
+const fn next_watcher_backoff_ms(attempt: u32) -> u64 {
+    match attempt {
+        0 => 250,
+        1 => 500,
+        2 => 1_000,
+        _ => 2_000,
+    }
+}
+
 enum WatcherBackend {
-    Native(WatcherShutdown),
+    Native {
+        stop_flag: Arc<AtomicBool>,
+        shutdown_slot: Arc<Mutex<Option<WatcherShutdown>>>,
+    },
     #[cfg(target_os = "linux")]
     WaylandPolling(Arc<AtomicBool>),
 }
@@ -36,7 +87,17 @@ pub struct ClipboardWatcherHandle {
 impl Drop for ClipboardWatcherHandle {
     fn drop(&mut self) {
         match self.backend.take() {
-            Some(WatcherBackend::Native(shutdown)) => shutdown.stop(),
+            Some(WatcherBackend::Native {
+                stop_flag,
+                shutdown_slot,
+            }) => {
+                stop_flag.store(true, Ordering::Release);
+                if let Ok(mut slot) = shutdown_slot.lock()
+                    && let Some(shutdown) = slot.take()
+                {
+                    shutdown.stop();
+                }
+            }
             #[cfg(target_os = "linux")]
             Some(WatcherBackend::WaylandPolling(stop_flag)) => {
                 stop_flag.store(true, Ordering::Release);
@@ -46,29 +107,34 @@ impl Drop for ClipboardWatcherHandle {
     }
 }
 
+#[derive(Clone)]
 struct HandlerAdapter {
     gate: CaptureGate,
     suppressor: SelfWriteSuppressor,
-    on_event: ClipboardEventHandler,
+    on_event: Arc<ClipboardEventHandler>,
 }
 
 impl ClipboardHandler for HandlerAdapter {
     fn on_clipboard_change(&mut self) {
-        let Ok(ctx) = ClipboardContext::new() else {
-            return;
-        };
-        let formats = ctx.available_formats().unwrap_or_default();
         let win_info = ffi::query_active_window_info();
+        let captured = retry_clipboard_op(|| {
+            let ctx = ClipboardContext::new().map_err(|err| err.to_string())?;
+            let formats = ctx.available_formats().unwrap_or_default();
+            if self.gate.should_skip_capture(
+                win_info.app_name.as_deref(),
+                win_info.app_id.as_deref(),
+                &formats,
+            ) {
+                return Ok(None);
+            }
+            let payload_and_hash = read_clipboard_payload(&ctx);
+            if payload_and_hash.is_none() && !formats.is_empty() {
+                return Err("transient empty clipboard read while formats advertised".to_owned());
+            }
+            Ok(payload_and_hash)
+        });
 
-        if self.gate.should_skip_capture(
-            win_info.app_name.as_deref(),
-            win_info.app_id.as_deref(),
-            &formats,
-        ) {
-            return;
-        }
-
-        let Some((payload, hash)) = read_clipboard_payload(&ctx) else {
+        let Ok(Some((payload, hash))) = captured else {
             return;
         };
 
@@ -90,7 +156,22 @@ impl ClipboardHandler for HandlerAdapter {
     }
 }
 
-/// Starts the background OS clipboard watcher thread.
+fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
+    const SLICE_MS: u64 = 50;
+    let mut slept = 0u64;
+    while slept < total_ms {
+        if stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = (total_ms - slept).min(SLICE_MS);
+        thread::sleep(Duration::from_millis(step));
+        slept += step;
+    }
+    !stop_flag.load(Ordering::Acquire)
+}
+
+/// Starts the background OS clipboard watcher thread with automatic recovery if the OS watcher
+/// exits unexpectedly (e.g. RDP switch, Explorer restart, or sleep/resume).
 pub fn start_clipboard_watcher(
     gate: CaptureGate,
     suppressor: SelfWriteSuppressor,
@@ -103,24 +184,92 @@ pub fn start_clipboard_watcher(
         return start_wayland_polling_watcher(initial_ctx, gate, suppressor, on_event);
     }
 
-    let mut watcher = ClipboardWatcherContext::new()
-        .map_err(|err| PlatformError::Clipboard(format!("init clipboard watcher failed: {err}")))?;
-    let shutdown = watcher.get_shutdown_channel();
-    watcher.add_handler(HandlerAdapter {
+    let handler = HandlerAdapter {
         gate,
         suppressor,
-        on_event,
-    });
+        on_event: Arc::new(on_event),
+    };
+    let mut initial_watcher = ClipboardWatcherContext::new()
+        .map_err(|err| PlatformError::Clipboard(format!("init clipboard watcher failed: {err}")))?;
+    let initial_shutdown = initial_watcher.get_shutdown_channel();
+    initial_watcher.add_handler(handler.clone());
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let shutdown_slot = Arc::new(Mutex::new(Some(initial_shutdown)));
+    let worker_stop = Arc::clone(&stop_flag);
+    let worker_shutdown = Arc::clone(&shutdown_slot);
 
     thread::Builder::new()
         .name("clipboardx-watcher".to_owned())
         .spawn(move || {
-            watcher.start_watch();
+            let mut next_watcher = Some(initial_watcher);
+            let mut restart_attempt: u32 = 0;
+
+            while !worker_stop.load(Ordering::Acquire) {
+                let mut watcher = match next_watcher.take() {
+                    Some(w) => w,
+                    None => match ClipboardWatcherContext::new() {
+                        Ok(mut w) => {
+                            let shutdown = w.get_shutdown_channel();
+                            w.add_handler(handler.clone());
+                            if let Ok(mut slot) = worker_shutdown.lock() {
+                                *slot = Some(shutdown);
+                            }
+                            if worker_stop.load(Ordering::Acquire) {
+                                if let Ok(mut slot) = worker_shutdown.lock()
+                                    && let Some(s) = slot.take()
+                                {
+                                    s.stop();
+                                }
+                                break;
+                            }
+                            w
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                attempt = restart_attempt,
+                                error = %err,
+                                "failed to reinitialize clipboard watcher; retrying"
+                            );
+                            let delay = next_watcher_backoff_ms(restart_attempt);
+                            restart_attempt = restart_attempt.saturating_add(1);
+                            if !sleep_interruptible(&worker_stop, delay) {
+                                break;
+                            }
+                            continue;
+                        }
+                    },
+                };
+
+                let started_at = std::time::Instant::now();
+                watcher.start_watch();
+
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
+
+                // Reset backoff when the watcher ran stably for at least 10 seconds before exiting.
+                if started_at.elapsed() >= Duration::from_secs(10) {
+                    restart_attempt = 0;
+                }
+                let delay = next_watcher_backoff_ms(restart_attempt);
+                restart_attempt = restart_attempt.saturating_add(1);
+                tracing::warn!(
+                    retry_delay_ms = delay,
+                    "clipboard watcher exited unexpectedly; restarting"
+                );
+                if !sleep_interruptible(&worker_stop, delay) {
+                    break;
+                }
+            }
         })
         .map_err(|err| PlatformError::Clipboard(format!("spawn watcher thread failed: {err}")))?;
 
     Ok(ClipboardWatcherHandle {
-        backend: Some(WatcherBackend::Native(shutdown)),
+        backend: Some(WatcherBackend::Native {
+            stop_flag,
+            shutdown_slot,
+        }),
     })
 }
 
@@ -140,7 +289,7 @@ fn start_wayland_polling_watcher(
     let mut handler = HandlerAdapter {
         gate,
         suppressor,
-        on_event,
+        on_event: Arc::new(on_event),
     };
 
     thread::Builder::new()
@@ -257,56 +406,63 @@ fn compute_probe_fingerprint(formats: &[String], buffers: &[(&str, &[u8])]) -> O
 }
 
 pub fn read_payload_snapshot() -> Result<Option<ClipboardPayload>, PlatformError> {
-    let ctx = ClipboardContext::new()
-        .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
-    Ok(read_clipboard_payload(&ctx).map(|(payload, _)| payload))
+    retry_clipboard_op(|| {
+        let ctx = ClipboardContext::new()
+            .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
+        Ok(read_clipboard_payload(&ctx).map(|(payload, _)| payload))
+    })
 }
 
 pub fn clear_clipboard() -> Result<(), PlatformError> {
-    let ctx = ClipboardContext::new()
-        .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
-    ctx.clear()
-        .map_err(|err| PlatformError::Clipboard(format!("clear clipboard failed: {err}")))
+    retry_clipboard_op(|| {
+        let ctx = ClipboardContext::new()
+            .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
+        ctx.clear()
+            .map_err(|err| PlatformError::Clipboard(format!("clear clipboard failed: {err}")))
+    })
 }
 
 pub fn write_clipboard_payload(
     payload: &ClipboardPayload,
     suppressor: &SelfWriteSuppressor,
 ) -> Result<(), PlatformError> {
-    let ctx = ClipboardContext::new()
-        .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
-
     let hash = payload_hash(payload);
     suppressor.suppress_for(hash, Duration::from_millis(800));
 
-    match payload {
-        ClipboardPayload::Text { plain } => ctx
-            .set_text(plain.clone())
-            .map_err(|err| PlatformError::Clipboard(format!("set text failed: {err}")))?,
-        ClipboardPayload::RichText { plain, html, rtf } => {
-            let mut contents = vec![clipboard_rs::ClipboardContent::Text(plain.clone())];
-            if let Some(h) = html {
-                contents.push(clipboard_rs::ClipboardContent::Html(h.clone()));
-            }
-            if let Some(r) = rtf {
-                contents.push(clipboard_rs::ClipboardContent::Rtf(r.clone()));
-            }
-            ctx.set(contents)
-                .map_err(|err| PlatformError::Clipboard(format!("set rich text failed: {err}")))?;
-        }
-        ClipboardPayload::Image { png_bytes, .. } => {
-            let img = RustImageData::from_bytes(png_bytes)
-                .map_err(|err| PlatformError::Clipboard(format!("decode png failed: {err}")))?;
-            ctx.set_image(img)
-                .map_err(|err| PlatformError::Clipboard(format!("set image failed: {err}")))?;
-        }
-        ClipboardPayload::Files { paths } => {
-            ctx.set_files(paths.clone())
-                .map_err(|err| PlatformError::Clipboard(format!("set files failed: {err}")))?;
-        }
-    }
+    retry_clipboard_op(|| {
+        let ctx = ClipboardContext::new()
+            .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
 
-    Ok(())
+        match payload {
+            ClipboardPayload::Text { plain } => ctx
+                .set_text(plain.clone())
+                .map_err(|err| PlatformError::Clipboard(format!("set text failed: {err}")))?,
+            ClipboardPayload::RichText { plain, html, rtf } => {
+                let mut contents = vec![clipboard_rs::ClipboardContent::Text(plain.clone())];
+                if let Some(h) = html {
+                    contents.push(clipboard_rs::ClipboardContent::Html(h.clone()));
+                }
+                if let Some(r) = rtf {
+                    contents.push(clipboard_rs::ClipboardContent::Rtf(r.clone()));
+                }
+                ctx.set(contents).map_err(|err| {
+                    PlatformError::Clipboard(format!("set rich text failed: {err}"))
+                })?;
+            }
+            ClipboardPayload::Image { png_bytes, .. } => {
+                let img = RustImageData::from_bytes(png_bytes)
+                    .map_err(|err| PlatformError::Clipboard(format!("decode png failed: {err}")))?;
+                ctx.set_image(img)
+                    .map_err(|err| PlatformError::Clipboard(format!("set image failed: {err}")))?;
+            }
+            ClipboardPayload::Files { paths } => {
+                ctx.set_files(paths.clone())
+                    .map_err(|err| PlatformError::Clipboard(format!("set files failed: {err}")))?;
+            }
+        }
+
+        Ok(())
+    })
 }
 
 /// Decides whether simultaneous `Text + (HTML | RTF)` clipboard representations (such as
@@ -534,5 +690,47 @@ mod tests {
         let collision_a = compute_probe_fingerprint(&formats_a, &[("a", b"bc")]);
         let collision_b = compute_probe_fingerprint(&formats_a, &[("ab", b"c")]);
         assert_ne!(collision_a, collision_b);
+    }
+
+    #[test]
+    fn clipboard_retry_recovers_from_transient_lock_and_bounds_attempts() {
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let ok = retry_clipboard_op_with(
+            CLIPBOARD_LOCK_MAX_ATTEMPTS,
+            CLIPBOARD_LOCK_RETRY_DELAY,
+            || {
+                calls += 1;
+                if calls < 4 { Err("busy") } else { Ok("ready") }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(ok, Ok("ready"));
+        assert_eq!(calls, 4);
+        assert_eq!(sleeps, vec![CLIPBOARD_LOCK_RETRY_DELAY; 3]);
+
+        let mut fail_calls = 0usize;
+        let mut fail_sleeps = 0usize;
+        let err: Result<(), &str> = retry_clipboard_op_with(
+            CLIPBOARD_LOCK_MAX_ATTEMPTS,
+            CLIPBOARD_LOCK_RETRY_DELAY,
+            || {
+                fail_calls += 1;
+                Err("locked")
+            },
+            |_| fail_sleeps += 1,
+        );
+        assert_eq!(err, Err("locked"));
+        assert_eq!(fail_calls, CLIPBOARD_LOCK_MAX_ATTEMPTS);
+        assert_eq!(fail_sleeps, CLIPBOARD_LOCK_MAX_ATTEMPTS - 1);
+    }
+
+    #[test]
+    fn watcher_restart_backoff_scales_and_caps() {
+        assert_eq!(next_watcher_backoff_ms(0), 250);
+        assert_eq!(next_watcher_backoff_ms(1), 500);
+        assert_eq!(next_watcher_backoff_ms(2), 1_000);
+        assert_eq!(next_watcher_backoff_ms(3), 2_000);
+        assert_eq!(next_watcher_backoff_ms(99), 2_000);
     }
 }

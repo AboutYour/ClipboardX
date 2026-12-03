@@ -71,6 +71,7 @@ pub(super) trait PlatformFfi {
     fn begin_native_window_drag();
     fn begin_native_window_resize(edge: WindowResizeEdge);
     fn remember_own_window_hwnd();
+    fn reset_own_window_hwnd();
     fn is_own_process_foreground() -> bool;
     fn is_cursor_over_own_window() -> Option<bool>;
     fn set_own_window_topmost(topmost: bool);
@@ -127,6 +128,7 @@ pub(super) trait PlatformFfi {
     fn trim_process_working_set();
     fn try_acquire_single_instance() -> Option<Self::SingleInstanceHandle>;
     fn release_single_instance(handle: &mut Self::SingleInstanceHandle);
+    fn send_native_paste() -> Option<Result<(), PlatformError>>;
 }
 
 /// Checks if the OS clipboard currently holds a confidential/password-manager marker.
@@ -190,6 +192,11 @@ pub fn begin_native_window_resize(edge: WindowResizeEdge) {
 /// Records the active native window handle belonging to the current process for edge docking.
 pub fn remember_own_window_hwnd() {
     ActiveFfi::remember_own_window_hwnd();
+}
+
+/// Clears the cached main floating window HWND and subclass state (e.g. when the panel closes).
+pub fn reset_own_window_hwnd() {
+    ActiveFfi::reset_own_window_hwnd();
 }
 
 /// Returns `true` when the currently focused OS foreground window belongs to this process.
@@ -434,6 +441,12 @@ pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
     ActiveFfi::try_acquire_single_instance().map(|inner| SingleInstanceGuard { inner })
 }
 
+/// Sends an OS-native atomic paste chord when supported (Windows `SendInput`), returning `None`
+/// on platforms that delegate to the cross-platform input backend.
+pub(crate) fn send_native_paste() -> Option<Result<(), PlatformError>> {
+    ActiveFfi::send_native_paste()
+}
+
 #[cfg(any(not(target_os = "windows"), test))]
 pub(super) fn parse_utc_offset_z(raw: &str) -> i32 {
     let trimmed = raw.trim();
@@ -498,6 +511,7 @@ mod tests {
         let _: fn() = T::begin_native_window_drag;
         let _: fn(WindowResizeEdge) = T::begin_native_window_resize;
         let _: fn() = T::remember_own_window_hwnd;
+        let _: fn() = T::reset_own_window_hwnd;
         let _: fn() -> bool = T::is_own_process_foreground;
         let _: fn() -> Option<bool> = T::is_cursor_over_own_window;
         let _: fn(bool) = T::set_own_window_topmost;
@@ -531,6 +545,7 @@ mod tests {
         let _: fn() = T::trim_process_working_set;
         let _: fn() -> Option<T::SingleInstanceHandle> = T::try_acquire_single_instance;
         let _: fn(&mut T::SingleInstanceHandle) = T::release_single_instance;
+        let _: fn() -> Option<Result<(), PlatformError>> = T::send_native_paste;
     }
 
     #[test]
