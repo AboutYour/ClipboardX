@@ -948,23 +948,39 @@ impl HistoryStore {
         Ok(true)
     }
 
-    /// Deletes a single item and garbage-collects unreferenced encrypted blobs.
+    /// Deletes a single item, compacts remaining top-pin slots if the deleted item was top-pinned,
+    /// and garbage-collects unreferenced encrypted blobs.
     pub fn delete_item(&self, id: ClipItemId) -> Result<(), StorageError> {
         let orphaned = {
-            let conn = self.lock_conn()?;
-            let refs: Option<(Option<String>, Option<String>)> = conn
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction()
+                .map_err(|err| StorageError::Database(format!("delete_item tx failed: {err}")))?;
+            let refs: Option<(Option<String>, Option<String>, Option<i64>)> = tx
                 .query_row(
-                    "SELECT blob_ref, thumb_ref FROM clip_items WHERE id = ?1",
+                    "SELECT blob_ref, thumb_ref, pin_order FROM clip_items WHERE id = ?1",
                     params![id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|err| StorageError::Database(format!("read blob refs failed: {err}")))?;
 
-            conn.execute("DELETE FROM clip_items WHERE id = ?1", params![id.0])
+            tx.execute("DELETE FROM clip_items WHERE id = ?1", params![id.0])
                 .map_err(|err| StorageError::Database(format!("delete_item failed: {err}")))?;
 
-            refs
+            if refs
+                .as_ref()
+                .is_some_and(|(_, _, pin_order)| pin_order.is_some())
+            {
+                let remaining = load_pinned_ids_tx(&tx)?;
+                rewrite_pin_orders_tx(&tx, &remaining)?;
+            }
+
+            tx.commit().map_err(|err| {
+                StorageError::Database(format!("delete_item commit failed: {err}"))
+            })?;
+
+            refs.map(|(blob_ref, thumb_ref, _)| (blob_ref, thumb_ref))
         };
 
         if let Some((blob_ref, thumb_ref)) = orphaned {

@@ -377,3 +377,69 @@ fn cbx_archive_preserves_pin_order_and_deserializes_legacy_summary_without_pin_o
     let _ = fs::remove_dir_all(dst_dir);
     Ok(())
 }
+
+#[test]
+fn oversized_png_slims_to_webp_at_rest_but_load_payload_returns_lossless_png() -> TestResult {
+    let (dir, svc) = make_service("png_webp_roundtrip")?;
+    let cfg = AppConfig::default();
+
+    // Build a >256KB PNG with structured gradient + pattern that compresses well into lossless WebP.
+    let mut img = image::RgbaImage::new(512, 512);
+    for y in 0..512u32 {
+        for x in 0..512u32 {
+            let r = ((x.wrapping_mul(7) ^ y.wrapping_mul(13)) & 0xFF) as u8;
+            let g = ((x + y * 3) & 0xFF) as u8;
+            let b = ((x ^ (y >> 1)) & 0xFF) as u8;
+            img.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        }
+    }
+    let original_rgba = img.clone().into_raw();
+    let mut png_cursor = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut png_cursor, image::ImageFormat::Png)?;
+    let png_bytes = png_cursor.into_inner();
+    assert!(png_bytes.len() > 256 * 1024);
+
+    let Some(img_id) = svc.ingest_event(
+        CapturedClipboardEvent {
+            payload: ClipboardPayload::Image {
+                png_bytes,
+                width: 512,
+                height: 512,
+            },
+            source_app_name: Some("SnippingTool".to_owned()),
+            source_app_id: None,
+            captured_at_ms: 42_000,
+        },
+        &cfg,
+    )?
+    else {
+        return Err("expected image item to be inserted".into());
+    };
+
+    let stored_item = svc.get_item(img_id)?;
+    let meta: serde_json::Value = serde_json::from_str(&stored_item.summary.meta_json)?;
+    assert_eq!(meta["format"].as_str(), Some("WEBP"));
+
+    // Downstream paste/OCR/drag contract: load_payload_for_paste MUST return valid PNG bytes with identical pixels.
+    let loaded = svc.load_payload_for_paste(img_id, false)?;
+    match loaded {
+        ClipboardPayload::Image {
+            png_bytes: out_png,
+            width,
+            height,
+        } => {
+            assert_eq!(width, 512);
+            assert_eq!(height, 512);
+            assert!(
+                out_png.starts_with(b"\x89PNG\r\n\x1A\n"),
+                "expected valid PNG magic header from load_payload_for_paste"
+            );
+            let decoded_rgba = image::load_from_memory(&out_png)?.to_rgba8().into_raw();
+            assert_eq!(decoded_rgba, original_rgba);
+        }
+        other => return Err(format!("expected Image payload, got {other:?}").into()),
+    }
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}

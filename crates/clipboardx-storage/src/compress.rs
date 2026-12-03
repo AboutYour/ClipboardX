@@ -25,6 +25,10 @@ pub fn compress_lz77(input: &[u8]) -> Option<Vec<u8>> {
     if input.is_empty() {
         return Some(out);
     }
+    if input.len() < MIN_MATCH {
+        emit_literals(&mut out, input);
+        return Some(out);
+    }
 
     let mut table = [u32::MAX; HASH_SIZE];
     let mut pos = 0usize;
@@ -215,6 +219,17 @@ mod tests {
     fn lz77_handles_empty_incompressible_and_overlapping_rle() {
         let empty = compress_lz77(b"").unwrap_or_default();
         assert_eq!(decompress_lz77(&empty).ok().as_deref(), Some(&b""[..]));
+
+        for short in [
+            &b"a"[..],
+            &b"ab"[..],
+            &b"abc"[..],
+            &b"abcd"[..],
+            &b"abcde"[..],
+        ] {
+            let comp = compress_lz77(short).unwrap_or_default();
+            assert_eq!(decompress_lz77(&comp).ok().as_deref(), Some(short));
+        }
 
         let rle = vec![b'A'; 4096];
         let comp_rle = compress_lz77(&rle).unwrap_or_default();

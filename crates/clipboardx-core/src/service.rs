@@ -566,7 +566,7 @@ impl ClipboardService {
                 let blob = item.blob_ref.ok_or_else(|| {
                     ClipboardXError::Validation("missing image blob_ref".to_owned())
                 })?;
-                let png_bytes = self.store.blobs().get_bytes(&blob)?;
+                let png_bytes = self.store.blobs().get_image_png_bytes(&blob)?;
                 let meta: serde_json::Value =
                     serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
                 let width = meta["width"].as_u64().unwrap_or(0) as u32;

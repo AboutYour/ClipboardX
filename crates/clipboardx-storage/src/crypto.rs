@@ -214,6 +214,27 @@ impl BlobStore {
         Ok((hash, stored_len, format_tag))
     }
 
+    /// Reads an image blob and guarantees PNG output bytes.
+    /// Already-PNG blobs pass through with zero re-encoding; lossless WebP-slimmed blobs
+    /// are decoded and losslessly re-encoded back to PNG so downstream PNG consumers
+    /// (clipboard write-back, OCR, native `.png` drag export) receive valid PNG bytes.
+    pub fn get_image_png_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError> {
+        let raw = self.get_bytes(hash)?;
+        if raw.starts_with(b"\x89PNG\r\n\x1A\n") {
+            return Ok(raw);
+        }
+        let decoded = image::load_from_memory(&raw).map_err(|err| {
+            StorageError::BlobIo(format!("decode slimmed image blob {hash} failed: {err}"))
+        })?;
+        let mut out = Cursor::new(Vec::new());
+        decoded
+            .write_to(&mut out, ImageFormat::Png)
+            .map_err(|err| {
+                StorageError::BlobIo(format!("re-encode image blob to PNG failed: {err}"))
+            })?;
+        Ok(out.into_inner())
+    }
+
     /// Generates and stores an encrypted PNG thumbnail (max edge 320px) for image payloads.
     pub fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError> {
         let decoded = image::load_from_memory(png_bytes)

@@ -115,6 +115,11 @@ fn pin_ordering_compaction_moves_and_eviction_exemption() -> TestResult {
     assert_eq!(store.clear_unpinned()?, 1);
     assert_eq!(store.list_pinned_ids()?, vec![id_b, id_c]);
 
+    // Deleting a top-pinned item compacts remaining pin_order slots with no gaps (#1, #2 -> #1).
+    store.delete_item(id_b)?;
+    assert_eq!(store.list_pinned_ids()?, vec![id_c]);
+    assert_eq!(store.get_item(id_c)?.summary.pin_order, Some(1));
+
     let _ = fs::remove_dir_all(dir);
     Ok(())
 }
