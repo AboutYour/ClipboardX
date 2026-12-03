@@ -84,6 +84,7 @@ pub(super) trait PlatformFfi {
         phys_visual_h: i32,
         phys_shadow_margin: i32,
     );
+    fn configure_pin_sticker_window();
     fn own_window_visual_rect() -> Option<(i32, i32, i32, i32)>;
     fn cursor_screen_y() -> Option<i32>;
     fn cursor_screen_pos() -> Option<(i32, i32)>;
@@ -244,6 +245,12 @@ pub fn configure_transient_popup_window(
         phys_visual_h,
         phys_shadow_margin,
     );
+}
+
+/// Disables OS DWM non-client frame, default 1px border, and system rounding on active
+/// desktop pin-sticker popup windows without touching cached main, hover-preview, or tray HWNDs.
+pub fn configure_pin_sticker_window() {
+    ActiveFfi::configure_pin_sticker_window();
 }
 
 /// Returns the current physical screen visual rect `(left, top, right, bottom)` of the main
@@ -498,6 +505,7 @@ mod tests {
         let _: fn() = T::reset_transient_popup_hwnd;
         let _: fn(i32, i32) = T::configure_custom_shadow_window;
         let _: fn(i32, i32, i32, i32, i32) = T::configure_transient_popup_window;
+        let _: fn() = T::configure_pin_sticker_window;
         let _: fn() -> Option<ScreenRect> = T::own_window_visual_rect;
         let _: fn() -> Option<i32> = T::cursor_screen_y;
         let _: fn() -> Option<ScreenPoint> = T::cursor_screen_pos;

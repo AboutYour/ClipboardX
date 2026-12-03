@@ -105,6 +105,8 @@ impl PlatformFfi for LinuxFfi {
         );
     }
 
+    fn configure_pin_sticker_window() {}
+
     fn own_window_visual_rect() -> Option<(i32, i32, i32, i32)> {
         None
     }

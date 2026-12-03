@@ -160,6 +160,10 @@ impl PlatformFfi for WindowsFfi {
         );
     }
 
+    fn configure_pin_sticker_window() {
+        configure_pin_sticker_window();
+    }
+
     fn own_window_visual_rect() -> Option<(i32, i32, i32, i32)> {
         own_window_visual_rect()
     }
@@ -1007,6 +1011,72 @@ fn configure_transient_popup_window(
             total_w,
             total_h,
             SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+fn configure_pin_sticker_window() {
+    let self_pid = std::process::id();
+    let main_raw = OWN_WINDOW_HWND.load(Ordering::Acquire);
+    let preview_raw = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
+    let tray_raw = TRAY_POPUP_HWND.load(Ordering::Acquire);
+
+    // SAFETY: Validates process ownership and excludes the cached main/preview/tray HWNDs before
+    // applying idempotent DWM frame/border/rounding suppression to active pin-sticker windows.
+    unsafe {
+        let active = GetActiveWindow();
+        if !active.0.is_null() {
+            let raw = active.0 as isize;
+            if raw != main_raw && raw != preview_raw && raw != tray_raw {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(active, Some(&mut pid));
+                if pid == self_pid && is_substantial_visible_hwnd(active).is_some() {
+                    suppress_dwm_frame_and_shadow(active);
+                    return;
+                }
+            }
+        }
+
+        // Fallback when called from a non-focused spawn or with multiple concurrent stickers:
+        // apply idempotent DWM frame suppression to every visible sticker window of this process
+        // without mutating any cached main/preview/tray HWND globals.
+        struct StickerSuppressor {
+            self_pid: u32,
+            main_raw: isize,
+            preview_raw: isize,
+            tray_raw: isize,
+        }
+
+        unsafe extern "system" fn enum_stickers(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to stack-pinned `StickerSuppressor` for `EnumWindows`.
+            let ctx = unsafe { &*(lparam.0 as *const StickerSuppressor) };
+            let raw = hwnd.0 as isize;
+            if raw == ctx.main_raw || raw == ctx.preview_raw || raw == ctx.tray_raw {
+                return BOOL(1);
+            }
+            let mut pid: u32 = 0;
+            // SAFETY: `pid` is a valid stack mutable u32.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid == ctx.self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
+                // SAFETY: `hwnd` is a validated live window owned by the current process.
+                unsafe {
+                    suppress_dwm_frame_and_shadow(hwnd);
+                }
+            }
+            BOOL(1)
+        }
+
+        let ctx = StickerSuppressor {
+            self_pid,
+            main_raw,
+            preview_raw,
+            tray_raw,
+        };
+        let _ = EnumWindows(
+            Some(enum_stickers),
+            LPARAM(&ctx as *const StickerSuppressor as isize),
         );
     }
 }
