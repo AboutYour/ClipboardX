@@ -24,7 +24,7 @@ use rust_i18n::t;
 
 use crate::history::preview::{
     PreparedPreview, PreviewCallbacks, PreviewRenderProps, build_query_highlights,
-    decode_base64_bytes, format_relative_time, render_preview_card,
+    clamp_textarea_preview_text, decode_base64_bytes, format_relative_time, render_preview_card,
 };
 use crate::icons::{
     AppIcon, allows_search_focus, app_icon, handle_hotkey_key_down, input_shield,
@@ -309,10 +309,12 @@ impl HistoryPanel {
         let alias_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("preview.alias_placeholder").to_string())
         });
-        let group_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("输入新分组名称，回车新建并归类..."));
-        let content_input =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("编辑剪贴板文本内容..."));
+        let group_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("groups.create_placeholder").to_string())
+        });
+        let content_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(t!("editor.placeholder").to_string())
+        });
         let preview_textarea = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true));
 
         let vault_ui = VaultUiState::new(
@@ -655,13 +657,29 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// Releases cached preview items and decoded image handles while resting in capsule/tray standby.
-    pub fn reclaim_idle_caches(&mut self) -> Option<Arc<Image>> {
+    /// Tier-1 (10s standby) reclamation: drops `item_cache` parsed previews, active preview
+    /// state, and read-only/editor text buffers while preserving GPU thumbnail handles for instant
+    /// re-open within the 10s–60s window.
+    pub fn reclaim_light_idle_caches(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.item_cache.clear();
         self.item_cache.shrink_to_fit();
         self.prepared_preview = None;
         self.selected_item = None;
         self.selected_vault = None;
+        sync_readonly_textarea(&self.preview_textarea, "", window, cx);
+        if self.content_editing_id.is_none() {
+            sync_readonly_textarea(&self.content_input, "", window, cx);
+        }
+    }
+
+    /// Tier-2 (60s deep standby) reclamation: runs Tier-1 cleanup and also releases any retained
+    /// `Arc<Image>` preview handle so the shell can drop its GPU sprite atlas texture explicitly.
+    pub fn reclaim_deep_idle_caches(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Arc<Image>> {
+        self.reclaim_light_idle_caches(window, cx);
         self.cached_image.take().map(|(_, img)| img)
     }
 
@@ -676,6 +694,12 @@ impl HistoryPanel {
             .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
         self.alias_input.update(cx, |s, cx| {
             s.set_placeholder(t!("preview.alias_placeholder").to_string(), window, cx)
+        });
+        self.group_input.update(cx, |s, cx| {
+            s.set_placeholder(t!("groups.create_placeholder").to_string(), window, cx)
+        });
+        self.content_input.update(cx, |s, cx| {
+            s.set_placeholder(t!("editor.placeholder").to_string(), window, cx)
         });
         cx.notify();
     }
@@ -1626,6 +1650,7 @@ impl HistoryPanel {
 
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.runtime.flush_evicted_gpu_images(Some(window), cx);
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
         let drawer_open = self
@@ -1656,7 +1681,8 @@ impl Render for HistoryPanel {
                 _ => None,
             };
             if let Some(text) = text_opt {
-                sync_readonly_textarea(&self.preview_textarea, text, window, cx);
+                let bounded = clamp_textarea_preview_text(text);
+                sync_readonly_textarea(&self.preview_textarea, &bounded, window, cx);
             }
         }
 
@@ -3831,7 +3857,7 @@ impl HistoryPanel {
                                     .line_height(px(17.0))
                                     .font_weight(ui_weight_bold())
                                     .text_color(palette.text_primary)
-                                    .child("编辑内容"),
+                                    .child(t!("editor.title").to_string()),
                             )
                             .child(
                                 div()
@@ -3870,7 +3896,7 @@ impl HistoryPanel {
                                             this.format_content_editor(win, cx);
                                         }
                                     }))
-                                    .child("格式化"),
+                                    .child(t!("editor.format").to_string()),
                             )
                             .child(
                                 div()
@@ -3890,7 +3916,7 @@ impl HistoryPanel {
                                             this.trim_content_editor(win, cx);
                                         }
                                     }))
-                                    .child("去首尾空格"),
+                                    .child(t!("editor.trim").to_string()),
                             ),
                     ),
             )
@@ -3937,14 +3963,17 @@ impl HistoryPanel {
                             .text_size(px(10.0))
                             .line_height(px(13.0))
                             .text_color(palette.accent_blue)
-                            .child(format!("编辑中 · {line_count} 行 · {char_count} 字符")),
+                            .child(
+                                t!("editor.status", lines = line_count, chars = char_count)
+                                    .to_string(),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(px(10.0))
                             .line_height(px(13.0))
                             .text_color(palette.text_muted)
-                            .child("Esc 放弃 · Ctrl+Enter 保存"),
+                            .child(t!("editor.shortcut_hint").to_string()),
                     ),
             )
             .child(
@@ -4518,7 +4547,7 @@ fn build_context_menu_items(row: &RowEntry) -> Vec<ContextMenuItem> {
                 items.push(ContextMenuItem {
                     id: "ctx-edit-content",
                     icon: IconName::FileCode,
-                    label: "编辑内容".to_owned(),
+                    label: t!("context_menu.edit_content").to_string(),
                     tone: ContextMenuTone::Primary,
                     action: ContextMenuAction::ClipEditContent,
                 });

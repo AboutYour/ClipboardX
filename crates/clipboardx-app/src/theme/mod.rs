@@ -258,12 +258,6 @@ impl MotionSpec {
     pub const CAPSULE_HOVER_ICON_SCALE: f32 = 1.14;
     /// Panel to mini-capsule collapse duration.
     pub const CAPSULE_COLLAPSE_MS: f32 = 180.0;
-    /// Two-phase landing bounce (`90ms: 1.0->0.94`, `120ms: 0.94->1.0`).
-    pub const CAPSULE_SETTLE_DOWN_MS: f32 = 90.0;
-    pub const CAPSULE_SETTLE_UP_MS: f32 = 120.0;
-    pub const CAPSULE_SETTLE_TOTAL_MS: f32 =
-        Self::CAPSULE_SETTLE_DOWN_MS + Self::CAPSULE_SETTLE_UP_MS;
-    pub const CAPSULE_SETTLE_MIN_SCALE: f32 = 0.94;
 
     /// Mini-capsule to main panel expansion duration.
     pub const FULL_EXPAND_MS: f32 = 180.0;
@@ -486,7 +480,6 @@ mod tests {
         assert_eq!(MotionSpec::DRAWER_EXPAND_MS, 180.0);
         assert_eq!(MotionSpec::FULL_EXPAND_MS, 180.0);
         assert_eq!(MotionSpec::CAPSULE_COLLAPSE_MS, 180.0);
-        assert_eq!(MotionSpec::CAPSULE_SETTLE_TOTAL_MS, 210.0);
         assert_eq!(MotionSpec::THEME_CROSSFADE_MS, 280.0);
         assert_eq!(MotionSpec::IMAGE_HOVER_ENTER_MS, 150.0);
         assert_eq!(MotionSpec::IMAGE_HOVER_SLIDE_X, 6.0);

@@ -21,6 +21,42 @@ use crate::theme::{
     ui_weight_bold,
 };
 
+/// Maximum UTF-8 byte window loaded into UI preview widgets & `TextareaState` (`64 KiB`),
+/// preventing multi-megabyte log/JSON clips from spiking UI memory while full lossless payloads
+/// remain in encrypted SQLite for paste operations.
+pub const MAX_PREVIEW_TEXT_BYTES: usize = 64 * 1024;
+
+/// Returns a UTF-8 char-boundary-safe prefix slice capped at `max_bytes`, plus a flag indicating
+/// whether truncation occurred.
+pub fn slice_utf8_preview_window(input: &str, max_bytes: usize) -> (&str, bool) {
+    if input.len() <= max_bytes {
+        return (input, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&input[..end], true)
+}
+
+/// Caps text loaded into read-only `TextareaState` widgets strictly to `MAX_PREVIEW_TEXT_BYTES`
+/// (appending an ellipsis when truncated while keeping total byte length `<= 64 KiB`).
+pub fn clamp_textarea_preview_text(input: &str) -> String {
+    let (prefix, truncated) = slice_utf8_preview_window(input, MAX_PREVIEW_TEXT_BYTES);
+    if !truncated {
+        return prefix.to_owned();
+    }
+    let ellipsis = "…";
+    let (tight, _) = slice_utf8_preview_window(
+        prefix,
+        MAX_PREVIEW_TEXT_BYTES.saturating_sub(ellipsis.len()),
+    );
+    let mut out = String::with_capacity(tight.len() + ellipsis.len());
+    out.push_str(tight);
+    out.push_str(ellipsis);
+    out
+}
+
 /// Shared callback aliases for preview card interactive actions.
 pub type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type AppAction = Rc<dyn Fn(&mut App)>;
@@ -184,7 +220,11 @@ impl PreparedPreview {
                 }
                 SmartSubtype::Base64 => {
                     let raw = item.full_text.trim();
-                    let decoded_opt = decode_base64_utf8(raw);
+                    let decoded_opt = if raw.len() <= MAX_PREVIEW_TEXT_BYTES * 2 {
+                        decode_base64_utf8(raw)
+                    } else {
+                        None
+                    };
                     let decoded_display =
                         decoded_opt.as_deref().unwrap_or("<binary base64 payload>");
                     prep.base64_decoded_truncated =
@@ -194,12 +234,28 @@ impl PreparedPreview {
                 }
                 SmartSubtype::Json | SmartSubtype::Code => {
                     let is_json = item.summary.subtype == SmartSubtype::Json;
-                    let formatted = if is_json && item.full_text.len() <= 64 * 1024 {
-                        serde_json::from_str::<serde_json::Value>(item.full_text.trim())
-                            .and_then(|v| serde_json::to_string_pretty(&v))
-                            .unwrap_or_else(|_| item.full_text.clone())
+                    let total_lines = if item.full_text.is_empty() {
+                        1
                     } else {
-                        item.full_text.clone()
+                        item.full_text
+                            .as_bytes()
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count()
+                            + 1
+                    };
+                    let formatted = if item.full_text.len() <= MAX_PREVIEW_TEXT_BYTES {
+                        if is_json {
+                            let pretty =
+                                serde_json::from_str::<serde_json::Value>(item.full_text.trim())
+                                    .and_then(|v| serde_json::to_string_pretty(&v))
+                                    .unwrap_or_else(|_| item.full_text.clone());
+                            clamp_textarea_preview_text(&pretty)
+                        } else {
+                            item.full_text.clone()
+                        }
+                    } else {
+                        clamp_textarea_preview_text(&item.full_text)
                     };
                     let visible = truncate_preview_block(&formatted, 400, 32_000);
                     let vis_lines = visible.lines().count().max(1);
@@ -208,13 +264,19 @@ impl PreparedPreview {
                         .map(|n| n.to_string())
                         .collect::<Vec<_>>()
                         .join("\n");
-                    prep.code_total_lines = formatted.lines().count().max(1);
+                    prep.code_total_lines = if item.full_text.len() <= MAX_PREVIEW_TEXT_BYTES {
+                        formatted.lines().count().max(1)
+                    } else {
+                        total_lines
+                    };
                     prep.code_tokens = tokenize_syntax(&visible, is_json);
                     prep.code_visible = visible;
                     prep.code_formatted = formatted;
                 }
                 SmartSubtype::Plain => {
-                    prep.plain_truncated = truncate_preview_block(&item.full_text, 500, 24_000);
+                    let (windowed, _) =
+                        slice_utf8_preview_window(&item.full_text, MAX_PREVIEW_TEXT_BYTES);
+                    prep.plain_truncated = truncate_preview_block(windowed, 500, 24_000);
                 }
             },
         }
@@ -2046,7 +2108,11 @@ fn render_clean_top_meta(
         ClipKind::Text | ClipKind::RichText => match summary.subtype {
             SmartSubtype::Json | SmartSubtype::Code => {
                 let cb = Rc::clone(&callbacks.on_copy_snippet);
-                let text = prep.code_formatted.clone();
+                let text = if item.full_text.len() > MAX_PREVIEW_TEXT_BYTES {
+                    item.full_text.clone()
+                } else {
+                    prep.code_formatted.clone()
+                };
                 let show_copied = copied_badge == Some("top-code-copy-chip");
                 Some(
                     div()
@@ -2497,25 +2563,26 @@ pub fn format_relative_time(timestamp_ms: i64) -> String {
 }
 
 pub(crate) fn truncate_preview_block(input: &str, max_lines: usize, max_chars: usize) -> String {
+    let (windowed, byte_capped) = slice_utf8_preview_window(input, MAX_PREVIEW_TEXT_BYTES);
     let mut lines = Vec::new();
     let mut more_lines = false;
-    for (idx, line) in input.lines().enumerate() {
+    for (idx, line) in windowed.lines().enumerate() {
         if idx >= max_lines {
             more_lines = true;
             break;
         }
         lines.push(line);
     }
-    if more_lines {
+    if more_lines || byte_capped {
         lines.push("...");
     }
     let out = lines.join("\n");
     if out.chars().count() > max_chars {
         let mut s: String = out.chars().take(max_chars).collect();
         s.push('…');
-        return s;
+        return clamp_textarea_preview_text(&s);
     }
-    out
+    clamp_textarea_preview_text(&out)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3054,5 +3121,53 @@ mod tests {
             prep_url.url_parts.as_ref().map(|p| p.host.as_str()),
             Some("example.com")
         );
+    }
+
+    #[test]
+    fn large_text_and_code_previews_cap_at_64kb_utf8_boundary() {
+        use clipboardx_model::ClipSummary;
+
+        // Multi-byte CJK string well over 64 KiB (~120 KiB)
+        let huge_cjk = "剪贴板超大日志测试内容\n".repeat(3600);
+        assert!(huge_cjk.len() > MAX_PREVIEW_TEXT_BYTES);
+
+        let (sliced, truncated) = slice_utf8_preview_window(&huge_cjk, MAX_PREVIEW_TEXT_BYTES);
+        assert!(truncated);
+        assert!(sliced.len() <= MAX_PREVIEW_TEXT_BYTES);
+        assert!(huge_cjk.is_char_boundary(sliced.len()));
+
+        let clamped = clamp_textarea_preview_text(&huge_cjk);
+        assert!(clamped.len() <= MAX_PREVIEW_TEXT_BYTES);
+        assert!(clamped.ends_with('…'));
+
+        let big_code_item = ClipItem {
+            summary: ClipSummary {
+                id: ClipItemId(99),
+                kind: ClipKind::Text,
+                subtype: SmartSubtype::Code,
+                content_hash: "big".to_owned(),
+                preview_text: "log".to_owned(),
+                alias: String::new(),
+                ocr_text: String::new(),
+                source_app_name: None,
+                byte_size: huge_cjk.len() as u64,
+                is_pinned: false,
+                group_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                use_count: 1,
+                thumb_ref: None,
+                detected_lang: Some("log".to_owned()),
+                meta_json: "{}".to_owned(),
+                match_snippet: None,
+            },
+            full_text: huge_cjk,
+            payload_inline: None,
+            blob_ref: None,
+        };
+        let prep = PreparedPreview::from_item(&big_code_item);
+        assert!(prep.code_formatted.len() <= MAX_PREVIEW_TEXT_BYTES);
+        assert!(prep.code_visible.len() <= MAX_PREVIEW_TEXT_BYTES);
+        assert!(prep.code_total_lines >= 3600);
     }
 }

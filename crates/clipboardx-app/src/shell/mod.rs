@@ -1,7 +1,9 @@
 pub mod capsule;
 pub mod dock;
+pub mod hover_aim;
 pub mod hover_preview_popup;
 pub mod pin_sticker;
+pub mod spring;
 pub mod tray_menu;
 
 use std::cell::{Cell, RefCell};
@@ -58,9 +60,11 @@ use crate::shell::capsule::{
     render_idle_mini_capsule,
 };
 use crate::shell::dock::{
-    CapsulePlacement, ScreenRect, compute_capsule_collapse_plan, compute_capsule_snap_after_drag,
-    compute_panel_bounds_from_capsule, update_placement_after_panel_drag,
+    CapsulePlacement, DragVelocityTracker, ScreenRect, compute_capsule_collapse_plan,
+    compute_capsule_snap_after_drag_with_velocity, compute_panel_bounds_from_capsule,
+    snap_to_physical_px, update_placement_after_panel_drag,
 };
+use crate::shell::hover_aim::{HoverAimTracker, HoverCardRect};
 use crate::shell::hover_preview_popup::{
     HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
     HoverPreviewPopupView, HoverPreviewSpec, compute_spec_geometry_with_height,
@@ -69,8 +73,9 @@ use crate::shell::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, next_cascade_offset,
     pin_window_total_size,
 };
+use crate::shell::spring::{SpringConfig, SpringState};
 use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuView};
-use crate::state::{AppRuntime, UiEvent};
+use crate::state::{AppRuntime, UiEvent, release_gpu_image};
 use crate::theme::{
     MotionSpec, ThemePalette, ThemeSignature, ease_out_expo_cubic, lerp_f32, spring_overshoot,
     sync_component_theme,
@@ -85,6 +90,12 @@ const CAPSULE_LEAVE_COLLAPSE_MS: u64 = 650;
 const HOVER_OPEN_DEBOUNCE_MS: u64 = 110;
 const HOVER_SCRUB_COALESCE_MS: u64 = 20;
 const HOVER_BRIDGE_GRACE_MS: u64 = 140;
+/// Tier-1 standby reclamation threshold (`10s` quiet capsule/tray): clears lazy settings view,
+/// `item_cache` parsed previews, and text buffers.
+const IDLE_LIGHT_RECLAIM_SECS: u64 = 10;
+/// Tier-2 deep standby reclamation threshold (`60s` quiet capsule/tray): destroys hidden hover
+/// preview HWND swapchain, releases all GPU thumbnail textures, shrinks SQLite memory & OS working set.
+const IDLE_DEEP_RECLAIM_SECS: u64 = 60;
 
 /// Generous `52px` outer transparent margin around the visual rounded surface on Windows so
 /// multi-layer diffused ambient shadows decay completely to `0.0` alpha well before reaching the
@@ -171,6 +182,10 @@ struct ShellMorphAnim {
     hold_at_start: bool,
     glide_window: Option<((i32, i32), (i32, i32))>,
     completion: MorphCompletion,
+    /// Optional critically damped second-order spring driving normalized progress `0.0 -> 1.0`
+    /// with exact real-time velocity inheritance on mid-flight slim <-> dual drawer reversals.
+    spring: Option<SpringState>,
+    last_step_at: Instant,
     started_at: Instant,
     duration_ms: f32,
 }
@@ -188,7 +203,92 @@ impl ShellMorphAnim {
         matches!(self.completion, MorphCompletion::ShrinkToCapsuleIdle { .. })
     }
 
+    /// Evaluates the current spring velocity (in normalized progress units/sec) for seamless
+    /// momentum inheritance when reversing an in-flight drawer transition.
+    fn current_velocity(&self, now: Instant) -> f32 {
+        if self.hold_at_start {
+            return 0.0;
+        }
+        if let Some(mut spring) = self.spring {
+            let dt = now
+                .saturating_duration_since(self.last_step_at)
+                .as_secs_f32();
+            if dt > 0.0 {
+                spring.step(dt);
+            }
+            return spring.velocity;
+        }
+        0.0
+    }
+
+    /// Advances the optional physical spring in-place up to `now` and returns the sampled frame.
+    fn advance(&mut self, now: Instant) -> (f32, f32, f32, f32, f32, f32, bool) {
+        if self.hold_at_start {
+            self.last_step_at = now;
+            return (
+                self.from_x,
+                self.from_y,
+                self.from_w,
+                self.from_h,
+                self.from_r,
+                0.0,
+                false,
+            );
+        }
+        if let Some(spring) = self.spring.as_mut() {
+            let dt = now
+                .saturating_duration_since(self.last_step_at)
+                .as_secs_f32();
+            self.last_step_at = now;
+            let p = spring.step(dt).clamp(0.0, 1.0);
+            let done = spring.is_settled()
+                || now.saturating_duration_since(self.started_at).as_secs_f32() >= 1.2;
+            return (
+                lerp_f32(self.from_x, self.to_x, p),
+                lerp_f32(self.from_y, self.to_y, p),
+                lerp_f32(self.from_w, self.to_w, p),
+                lerp_f32(self.from_h, self.to_h, p),
+                lerp_f32(self.from_r, self.to_r, p),
+                p,
+                done,
+            );
+        }
+        self.sample(now)
+    }
+
     fn sample(&self, now: Instant) -> (f32, f32, f32, f32, f32, f32, bool) {
+        if self.hold_at_start {
+            return (
+                self.from_x,
+                self.from_y,
+                self.from_w,
+                self.from_h,
+                self.from_r,
+                0.0,
+                false,
+            );
+        }
+        if let Some(mut spring) = self.spring {
+            let dt = now
+                .saturating_duration_since(self.last_step_at)
+                .as_secs_f32();
+            let p = if dt > 0.0 {
+                spring.step(dt).clamp(0.0, 1.0)
+            } else {
+                spring.position.clamp(0.0, 1.0)
+            };
+            let done = spring.is_settled()
+                || now.saturating_duration_since(self.started_at).as_secs_f32() >= 1.2;
+            return (
+                lerp_f32(self.from_x, self.to_x, p),
+                lerp_f32(self.from_y, self.to_y, p),
+                lerp_f32(self.from_w, self.to_w, p),
+                lerp_f32(self.from_h, self.to_h, p),
+                lerp_f32(self.from_r, self.to_r, p),
+                p,
+                done,
+            );
+        }
         let raw = self.raw_progress(now);
         let p = ease_out_expo_cubic(raw);
         (
@@ -580,6 +680,7 @@ struct ThemeTransition {
 enum ShellAction {
     Panel(PanelRequest),
     CapsuleExpandFull,
+    WakeStandby,
 }
 
 fn sync_native_shadow_region(window: &Window, visual_radius: f32) {
@@ -632,6 +733,7 @@ pub struct AppWorkspaceView {
     history: Entity<HistoryPanel>,
     settings: Option<Entity<SettingsView>>,
     drag: BlindDragTracker,
+    drag_velocity: DragVelocityTracker,
 
     window_geom_task: Option<Task<()>>,
     hover_open_task: Option<Task<()>>,
@@ -649,7 +751,7 @@ pub struct AppWorkspaceView {
 
     shell_morph: Option<ShellMorphAnim>,
     capsule_hover_pop_start: Option<Instant>,
-    capsule_settle_bounce_start: Option<Instant>,
+    capsule_scale_spring: Option<(SpringState, Instant)>,
     capsule_pulse_start: Option<Instant>,
 
     active_theme_sig: ThemeSignature,
@@ -707,6 +809,7 @@ impl AppWorkspaceView {
             history,
             settings: None,
             drag: BlindDragTracker,
+            drag_velocity: DragVelocityTracker::new(),
             window_geom_task: None,
             hover_open_task: None,
             geom_gen: 0,
@@ -726,7 +829,7 @@ impl AppWorkspaceView {
             frame_scheduled: false,
             shell_morph: None,
             capsule_hover_pop_start: None,
-            capsule_settle_bounce_start: None,
+            capsule_scale_spring: None,
             capsule_pulse_start: None,
             active_theme_sig,
             active_ui_scale_percent: cfg.normalized_ui_scale_percent(),
@@ -894,7 +997,10 @@ impl AppWorkspaceView {
         pinned
     }
 
-    pub fn finish_blind_drag(&mut self, window: &Window) -> bool {
+    pub fn finish_blind_drag(&mut self, window: &Window, cx: &mut Context<'_, Self>) -> bool {
+        let now = Instant::now();
+        let release_velocity = self.drag_velocity.velocity_px_per_sec(now);
+        self.drag_velocity.reset();
         let was_dragging = self.drag.on_mouse_up();
         if was_dragging {
             self.hover_entered_at = None;
@@ -911,13 +1017,15 @@ impl AppWorkspaceView {
                 if let (Some(cur_rect), Some(work)) =
                     (own_window_visual_rect(), own_window_monitor_work_area())
                 {
-                    let outcome = compute_capsule_snap_after_drag(
+                    let outcome = compute_capsule_snap_after_drag_with_velocity(
                         ScreenRect::from_tuple(cur_rect),
                         ScreenRect::from_tuple(work),
                         phys_margin,
                         snap_phys,
                         scale,
+                        release_velocity,
                     );
+                    let moved_to_snap = cur_rect.0 != outcome.vis_x || cur_rect.1 != outcome.vis_y;
                     let size_changed = (cur_rect.2 - cur_rect.0) != outcome.phys_w
                         || (cur_rect.3 - cur_rect.1) != outcome.phys_h;
                     if size_changed {
@@ -934,6 +1042,18 @@ impl AppWorkspaceView {
                     }
                     self.free_capsule_panel_offset = None;
                     self.capsule_placement = outcome.placement;
+                    if moved_to_snap || size_changed {
+                        self.capsule_scale_spring = Some((
+                            SpringState::with_velocity(
+                                1.0,
+                                1.0,
+                                -2.2,
+                                SpringConfig::capsule_bounce(),
+                            ),
+                            now,
+                        ));
+                        self.schedule_animation_frame(window, cx);
+                    }
                 }
             } else if let Some((pl, pt, pr, pb)) = own_window_visual_rect() {
                 // Silently persist last manually dragged panel position for `WindowPopupPosition::RememberLast`
@@ -962,7 +1082,7 @@ impl AppWorkspaceView {
             || self.theme_transition.is_some()
             || self.page_transition.is_some()
             || self.capsule_hover_pop_start.is_some()
-            || self.capsule_settle_bounce_start.is_some()
+            || self.capsule_scale_spring.is_some()
             || self.capsule_pulse_start.is_some()
     }
 
@@ -1008,8 +1128,8 @@ impl AppWorkspaceView {
         }
 
         // 2. Unified zero-reflow GPU shell morph.
-        if let Some(morph) = self.shell_morph {
-            let (_, _, _, _, _, p, done) = morph.sample(now);
+        if let Some(mut morph) = self.shell_morph {
+            let (_, _, _, _, _, p, done) = morph.advance(now);
             if !done {
                 if let Some(drawer_vis) = morph.sample_drawer_visual(now) {
                     self.history
@@ -1020,6 +1140,7 @@ impl AppWorkspaceView {
                     let gy = (sy as f32 + (ey - sy) as f32 * p).round() as i32;
                     let _ = move_own_window_visual_to(gx, gy);
                 }
+                self.shell_morph = Some(morph);
             } else {
                 self.shell_morph = None;
                 if morph.fluid_drawer.is_some() {
@@ -1063,7 +1184,15 @@ impl AppWorkspaceView {
                                     ws.stage = FloatingStage::MiniCapsuleIdle;
                                     ws.locked_shell_rect = None;
                                     ws.locked_shell_hide_content = false;
-                                    ws.capsule_settle_bounce_start = Some(Instant::now());
+                                    ws.capsule_scale_spring = Some((
+                                        SpringState::with_velocity(
+                                            1.0,
+                                            1.0,
+                                            -2.5,
+                                            SpringConfig::capsule_bounce(),
+                                        ),
+                                        Instant::now(),
+                                    ));
                                     if let Ok(mut sm) = ws.runtime.trigger_sm.lock() {
                                         sm.mark_hidden();
                                     }
@@ -1216,18 +1345,21 @@ impl AppWorkspaceView {
             }
         }
 
-        // 3. Capsule micro animations (hover spring, landing bounce, capture pulse).
+        // 3. Capsule micro animations (hover spring, physical settle/snap spring, capture pulse).
         if let Some(s) = self.capsule_hover_pop_start
             && now.saturating_duration_since(s).as_secs_f32() * 1000.0
                 >= MotionSpec::CAPSULE_HOVER_SPRING_MS
         {
             self.capsule_hover_pop_start = None;
         }
-        if let Some(s) = self.capsule_settle_bounce_start
-            && now.saturating_duration_since(s).as_secs_f32() * 1000.0
-                >= MotionSpec::CAPSULE_SETTLE_TOTAL_MS
-        {
-            self.capsule_settle_bounce_start = None;
+        if let Some((mut spring, last_at)) = self.capsule_scale_spring {
+            let dt = now.saturating_duration_since(last_at).as_secs_f32();
+            spring.step(dt);
+            if spring.is_settled() {
+                self.capsule_scale_spring = None;
+            } else {
+                self.capsule_scale_spring = Some((spring, now));
+            }
         }
         if let Some(s) = self.capsule_pulse_start
             && now.saturating_duration_since(s).as_secs_f32() * 1000.0 >= CAPSULE_PULSE_MS
@@ -1350,9 +1482,15 @@ impl AppWorkspaceView {
             let _ = self.cancel_pending_geometry();
             let target_w = m.from_w.max(mw);
             let total_span = (target_w - m.to_w).abs().max(1.0);
-            let remaining_ratio = ((target_w - mw).abs() / total_span).clamp(0.38, 1.0);
+            let remaining_span = (target_w - mw).abs().max(1.0);
+            let remaining_ratio = (remaining_span / total_span).clamp(0.38, 1.0);
             let from_open = m.sample_drawer_visual(now).map_or(0.5, |d| d.open);
             let spec_slim_w = m.fluid_drawer.map_or(slim_w, |f| f.slim_w);
+            // Inherit physical velocity along the width axis and convert to normalized progress
+            // units/sec for the reversed trajectory so momentum decelerates naturally before reversing.
+            let old_span = (m.to_w - m.from_w).abs();
+            let width_vel = -m.current_velocity(now) * old_span;
+            let inherited_vel = (width_vel / remaining_span).clamp(-12.0, 12.0);
             let morph = ShellMorphAnim {
                 from_x: mx,
                 from_y: my,
@@ -1376,6 +1514,13 @@ impl AppWorkspaceView {
                 hold_at_start: false,
                 glide_window: None,
                 completion: MorphCompletion::None,
+                spring: Some(SpringState::with_velocity(
+                    0.0,
+                    1.0,
+                    inherited_vel,
+                    SpringConfig::drawer(),
+                )),
+                last_step_at: now,
                 started_at: now,
                 duration_ms: (MotionSpec::DRAWER_EXPAND_MS * remaining_ratio).max(70.0),
             };
@@ -1445,6 +1590,8 @@ impl AppWorkspaceView {
                         target_height: cur_h,
                         apply_slim: Some(false),
                     },
+                    spring: Some(SpringState::new(0.0, 1.0, SpringConfig::drawer())),
+                    last_step_at: now,
                     started_at: now,
                     duration_ms: MotionSpec::DRAWER_EXPAND_MS,
                 };
@@ -1566,6 +1713,8 @@ impl AppWorkspaceView {
                                 hold_at_start,
                                 glide_window: None,
                                 completion: MorphCompletion::None,
+                                spring: Some(SpringState::new(0.0, 1.0, SpringConfig::drawer())),
+                                last_step_at: Instant::now(),
                                 started_at: Instant::now(),
                                 duration_ms: MotionSpec::DRAWER_EXPAND_MS,
                             });
@@ -1612,8 +1761,10 @@ impl AppWorkspaceView {
                             return;
                         }
                         if let Some(morph) = ws.shell_morph.as_mut() {
+                            let release_at = Instant::now();
                             morph.hold_at_start = false;
-                            morph.started_at = Instant::now();
+                            morph.started_at = release_at;
+                            morph.last_step_at = release_at;
                         }
                         ws.schedule_animation_frame(window, cx);
                         cx.notify();
@@ -1726,15 +1877,19 @@ impl AppWorkspaceView {
             }
 
             // If interrupting an in-flight `Slim -> Dual` expand morph, start collapsing seamlessly
-            // from the currently rendered intermediate rect instead of snapping to full width.
-            let (from_x, from_y, from_w, from_h, from_r, from_open, duration_ms) =
+            // from the currently rendered intermediate rect while inheriting physical spring velocity.
+            let (from_x, from_y, from_w, from_h, from_r, from_open, duration_ms, inherited_vel) =
                 match interrupted_morph {
                     Some((m, (mx, my, mw, mh, mr, _, _)))
                         if !m.hold_at_start && matches!(m.completion, MorphCompletion::None) =>
                     {
                         let total_span = (start_dual_w - slim_w).abs().max(1.0);
-                        let remaining_ratio = ((mw - slim_w).abs() / total_span).clamp(0.38, 1.0);
+                        let remaining_span = (mw - slim_w).abs().max(1.0);
+                        let remaining_ratio = (remaining_span / total_span).clamp(0.38, 1.0);
                         let cur_open = m.sample_drawer_visual(now).map_or(0.5, |d| d.open);
+                        let old_span = (m.to_w - m.from_w).abs();
+                        let vel = (-m.current_velocity(now) * old_span / remaining_span)
+                            .clamp(-12.0, 12.0);
                         (
                             mx,
                             my,
@@ -1743,6 +1898,7 @@ impl AppWorkspaceView {
                             mr,
                             cur_open,
                             (MotionSpec::DRAWER_COLLAPSE_MS * remaining_ratio).max(70.0),
+                            vel,
                         )
                     }
                     _ => (
@@ -1753,6 +1909,7 @@ impl AppWorkspaceView {
                         LayoutSpec::WINDOW_RADIUS,
                         1.0,
                         MotionSpec::DRAWER_COLLAPSE_MS,
+                        0.0,
                     ),
                 };
 
@@ -1784,6 +1941,13 @@ impl AppWorkspaceView {
                     target_height: cur_h,
                     apply_slim: Some(true),
                 },
+                spring: Some(SpringState::with_velocity(
+                    0.0,
+                    1.0,
+                    inherited_vel,
+                    SpringConfig::drawer(),
+                )),
+                last_step_at: now,
                 started_at: now,
                 duration_ms,
             };
@@ -2011,6 +2175,8 @@ impl AppWorkspaceView {
                             hold_at_start,
                             glide_window: None,
                             completion: MorphCompletion::None,
+                            spring: Some(SpringState::new(0.0, 1.0, SpringConfig::drawer())),
+                            last_step_at: Instant::now(),
                             started_at: Instant::now(),
                             duration_ms: MotionSpec::DRAWER_EXPAND_MS,
                         });
@@ -2055,8 +2221,10 @@ impl AppWorkspaceView {
                             return;
                         }
                         if let Some(morph) = ws.shell_morph.as_mut() {
+                            let release_at = Instant::now();
                             morph.hold_at_start = false;
-                            morph.started_at = Instant::now();
+                            morph.started_at = release_at;
+                            morph.last_step_at = release_at;
                         }
                         ws.schedule_animation_frame(window, cx);
                         cx.notify();
@@ -2145,6 +2313,8 @@ impl AppWorkspaceView {
                     target_height: cur_h,
                     apply_slim: None,
                 },
+                spring: Some(SpringState::new(0.0, 1.0, SpringConfig::drawer())),
+                last_step_at: Instant::now(),
                 started_at: Instant::now(),
                 duration_ms: MotionSpec::DRAWER_COLLAPSE_MS,
             });
@@ -2266,6 +2436,8 @@ impl AppWorkspaceView {
                 capsule_w: cap_w,
                 capsule_h: cap_h,
             },
+            spring: None,
+            last_step_at: now,
             started_at: now,
             duration_ms: MotionSpec::CAPSULE_COLLAPSE_MS,
         });
@@ -2279,16 +2451,33 @@ impl AppWorkspaceView {
             && !self.is_pointer_over
             && self.shell_morph.is_none()
             && self.capsule_hover_pop_start.is_none()
+            && self.capsule_scale_spring.is_none()
             && self.capsule_pulse_start.is_none()
             && self.page_transition.is_none()
     }
 
-    /// Drops transient preview caches and lazy views held while resting in capsule/tray standby.
-    pub fn reclaim_idle_caches(&mut self, cx: &mut Context<'_, Self>) -> Option<Arc<Image>> {
+    /// Tier-1 (10s standby) reclamation: drops lazy `SettingsView`, `HistoryPanel` parsed preview
+    /// `item_cache`, and text editor buffers.
+    pub fn reclaim_light_idle_caches(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.page == ActivePage::History {
             self.settings = None;
         }
-        self.history.update(cx, |h, _| h.reclaim_idle_caches())
+        self.history
+            .update(cx, |h, cx| h.reclaim_light_idle_caches(window, cx));
+    }
+
+    /// Tier-2 (60s deep standby) reclamation: runs Tier-1 cleanup and returns any retained preview
+    /// `Arc<Image>` handle for explicit GPU atlas release.
+    pub fn reclaim_deep_idle_caches(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Arc<Image>> {
+        if self.page == ActivePage::History {
+            self.settings = None;
+        }
+        self.history
+            .update(cx, |h, cx| h.reclaim_deep_idle_caches(window, cx))
     }
 
     /// Expands cleanly from the `38x58` mini-capsule directly into the full slim (`328x420`)
@@ -2309,7 +2498,7 @@ impl AppWorkspaceView {
         self.hover_entered_at = None;
         self.hover_left_at = None;
         self.capsule_hover_pop_start = None;
-        self.capsule_settle_bounce_start = None;
+        self.capsule_scale_spring = None;
 
         // If currently morphing back down to the mini-capsule (or awaiting the post-morph
         // microtask while `locked_shell_rect` is still set), cancel and reverse seamlessly in place.
@@ -2365,6 +2554,8 @@ impl AppWorkspaceView {
                 hold_at_start: false,
                 glide_window: None,
                 completion: MorphCompletion::None,
+                spring: None,
+                last_step_at: now,
                 started_at: now,
                 duration_ms: MotionSpec::FULL_EXPAND_MS,
             });
@@ -2473,6 +2664,8 @@ impl AppWorkspaceView {
                         hold_at_start: false,
                         glide_window: None,
                         completion: MorphCompletion::None,
+                        spring: None,
+                        last_step_at: Instant::now(),
                         started_at: Instant::now(),
                         duration_ms: MotionSpec::FULL_EXPAND_MS,
                     });
@@ -2550,7 +2743,7 @@ impl AppWorkspaceView {
                         && !self.pending_stage_transition
                     {
                         self.capsule_hover_pop_start = Some(now);
-                        self.capsule_settle_bounce_start = None;
+                        self.capsule_scale_spring = None;
                         self.schedule_animation_frame(window, cx);
                     } else if self.stage == FloatingStage::FullPanel
                         && self.capsule_expand_trigger == CapsuleExpandTrigger::Hover
@@ -2741,21 +2934,9 @@ impl Render for AppWorkspaceView {
                     / MotionSpec::CAPSULE_HOVER_SPRING_MS)
                     .clamp(0.0, 1.0);
                 1.0 + (MotionSpec::CAPSULE_HOVER_ICON_SCALE - 1.0) * spring_overshoot(t)
-            } else if let Some(bounce_start) = self.capsule_settle_bounce_start {
-                let ms = now.saturating_duration_since(bounce_start).as_secs_f32() * 1000.0;
-                if ms < MotionSpec::CAPSULE_SETTLE_DOWN_MS {
-                    let p = ease_out_expo_cubic(
-                        (ms / MotionSpec::CAPSULE_SETTLE_DOWN_MS).clamp(0.0, 1.0),
-                    );
-                    lerp_f32(1.0, MotionSpec::CAPSULE_SETTLE_MIN_SCALE, p)
-                } else {
-                    let p = ease_out_expo_cubic(
-                        ((ms - MotionSpec::CAPSULE_SETTLE_DOWN_MS)
-                            / MotionSpec::CAPSULE_SETTLE_UP_MS)
-                            .clamp(0.0, 1.0),
-                    );
-                    lerp_f32(MotionSpec::CAPSULE_SETTLE_MIN_SCALE, 1.0, p)
-                }
+            } else if let Some((mut spring, last_at)) = self.capsule_scale_spring {
+                let dt = now.saturating_duration_since(last_at).as_secs_f32();
+                spring.step(dt).clamp(0.88, 1.12)
             } else {
                 1.0
             }
@@ -2892,22 +3073,30 @@ impl Render for AppWorkspaceView {
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui_kit::MouseDownEvent, window, _| {
                     this.hover_open_task = None;
+                    this.drag_velocity.reset();
+                    if let Some(pos) = cursor_screen_pos() {
+                        this.drag_velocity.record(pos, Instant::now());
+                    }
                     this.drag.on_mouse_down(ev.position, window.scale_factor());
+                    (this.on_action)(ShellAction::WakeStandby);
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev, window, cx| {
-                if this.drag.on_mouse_move(ev, window)
-                    && (this.shell_morph.is_some() || this.hover_open_task.is_some())
-                {
-                    let _ = this.cancel_pending_geometry();
-                    this.history
-                        .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+                if this.drag.on_mouse_move(ev, window) {
+                    if let Some(pos) = cursor_screen_pos() {
+                        this.drag_velocity.record(pos, Instant::now());
+                    }
+                    if this.shell_morph.is_some() || this.hover_open_task.is_some() {
+                        let _ = this.cancel_pending_geometry();
+                        this.history
+                            .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+                    }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, _| {
-                    this.finish_blind_drag(window);
+                cx.listener(|this, _, window, cx| {
+                    this.finish_blind_drag(window, cx);
                 }),
             )
             .child(
@@ -2929,6 +3118,8 @@ impl Render for AppWorkspaceView {
             let now = Instant::now();
             if *hovered {
                 if this.stage == FloatingStage::MiniCapsuleIdle {
+                    this.runtime.remember_foreground_window();
+                    (this.on_action)(ShellAction::WakeStandby);
                     this.is_pointer_over = true;
                     if !this.suppress_hover_until_leave
                         && !this.pending_stage_transition
@@ -2937,7 +3128,7 @@ impl Render for AppWorkspaceView {
                         this.hover_entered_at = Some(now);
                         this.hover_left_at = None;
                         this.capsule_hover_pop_start = Some(now);
-                        this.capsule_settle_bounce_start = None;
+                        this.capsule_scale_spring = None;
                         this.schedule_animation_frame(window, cx);
                         if this.capsule_expand_trigger == CapsuleExpandTrigger::Hover {
                             let geom_token = this.geom_gen;
@@ -2978,6 +3169,9 @@ impl Render for AppWorkspaceView {
                 this.hover_left_at = Some(now);
                 this.hover_entered_at = None;
                 this.capsule_hover_pop_start = None;
+                if let Some((ref mut spring, _)) = this.capsule_scale_spring {
+                    spring.retarget(1.0);
+                }
                 cx.notify();
             } else {
                 #[cfg(not(target_os = "windows"))]
@@ -2991,20 +3185,21 @@ impl Render for AppWorkspaceView {
             }
         }));
 
+        let scale = window.scale_factor().max(0.5);
         if let Some((lx, ly, lw, lh)) = locked_rect {
             shell_el = shell_el
                 .absolute()
-                .left(px(WINDOW_SHADOW_MARGIN + lx))
-                .top(px(WINDOW_SHADOW_MARGIN + ly))
-                .w(px(lw))
-                .h(px(lh));
+                .left(px(snap_to_physical_px(WINDOW_SHADOW_MARGIN + lx, scale)))
+                .top(px(snap_to_physical_px(WINDOW_SHADOW_MARGIN + ly, scale)))
+                .w(px(snap_to_physical_px(lw, scale)))
+                .h(px(snap_to_physical_px(lh, scale)));
         } else if let Some((_, (mx, my, mw, mh, _, _, _))) = morph_sample {
             shell_el = shell_el
                 .absolute()
-                .left(px(WINDOW_SHADOW_MARGIN + mx))
-                .top(px(WINDOW_SHADOW_MARGIN + my))
-                .w(px(mw))
-                .h(px(mh));
+                .left(px(snap_to_physical_px(WINDOW_SHADOW_MARGIN + mx, scale)))
+                .top(px(snap_to_physical_px(WINDOW_SHADOW_MARGIN + my, scale)))
+                .w(px(snap_to_physical_px(mw, scale)))
+                .h(px(snap_to_physical_px(mh, scale)));
         } else {
             shell_el = shell_el.relative().size_full();
         }
@@ -3016,18 +3211,21 @@ impl Render for AppWorkspaceView {
             .p(px(WINDOW_SHADOW_MARGIN))
             .bg(gpui_kit::transparent_black())
             .on_mouse_move(cx.listener(|this, ev, window, cx| {
-                if this.drag.on_mouse_move(ev, window)
-                    && (this.shell_morph.is_some() || this.hover_open_task.is_some())
-                {
-                    let _ = this.cancel_pending_geometry();
-                    this.history
-                        .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+                if this.drag.on_mouse_move(ev, window) {
+                    if let Some(pos) = cursor_screen_pos() {
+                        this.drag_velocity.record(pos, Instant::now());
+                    }
+                    if this.shell_morph.is_some() || this.hover_open_task.is_some() {
+                        let _ = this.cancel_pending_geometry();
+                        this.history
+                            .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+                    }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, _| {
-                    this.finish_blind_drag(window);
+                cx.listener(|this, _, window, cx| {
+                    this.finish_blind_drag(window, cx);
                 }),
             )
             .child(shell_el)
@@ -3124,6 +3322,96 @@ fn resize_handle(
         .into_any_element()
 }
 
+/// Progressive memory reclamation tiers while resting quietly in capsule or tray standby.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleReclaimTier {
+    /// Active panel or quiet for `< 10s`.
+    Active,
+    /// Quiet for `>= 10s`: lazy `SettingsView`, `item_cache` parsed previews, and editor buffers cleared.
+    LightReclaimed,
+    /// Quiet for `>= 60s`: hidden hover preview HWND destroyed, GPU thumbnail atlas dropped,
+    /// SQLite page caches shrunk, and OS working set trimmed.
+    DeepReclaimed,
+}
+
+/// Evaluates whether a quiet standby duration crosses into the next reclamation tier.
+fn next_idle_reclaim_tier(
+    current: IdleReclaimTier,
+    idle_elapsed: Duration,
+) -> Option<IdleReclaimTier> {
+    match current {
+        IdleReclaimTier::Active if idle_elapsed >= Duration::from_secs(IDLE_LIGHT_RECLAIM_SECS) => {
+            Some(IdleReclaimTier::LightReclaimed)
+        }
+        IdleReclaimTier::LightReclaimed
+            if idle_elapsed >= Duration::from_secs(IDLE_DEEP_RECLAIM_SECS) =>
+        {
+            Some(IdleReclaimTier::DeepReclaimed)
+        }
+        _ => None,
+    }
+}
+
+/// Adaptive event-pump interval policy that runs at 60Hz during active pointer/hotkey gestures
+/// and backs off progressively in quiet capsule/tray standby to eliminate idle CPU wakeups.
+fn compute_standby_poll_interval(
+    active_gesture: bool,
+    quiet_standby: bool,
+    tier: IdleReclaimTier,
+) -> Duration {
+    if active_gesture {
+        Duration::from_millis(16)
+    } else if !quiet_standby {
+        Duration::from_millis(32)
+    } else {
+        match tier {
+            IdleReclaimTier::Active => Duration::from_millis(120),
+            IdleReclaimTier::LightReclaimed => Duration::from_millis(240),
+            IdleReclaimTier::DeepReclaimed => Duration::from_millis(360),
+        }
+    }
+}
+
+/// Computes the physical screen rectangle of the hover preview card using the exact same layout
+/// rules as `position_hover_preview_popup` so the Safe Hover Triangle matches the on-screen card.
+fn compute_hover_card_screen_rect(
+    main_rect: (i32, i32, i32, i32),
+    work_area: Option<(i32, i32, i32, i32)>,
+    placement: HoverPopupPlacement,
+    on_left: bool,
+) -> HoverCardRect {
+    let (main_l, main_t, main_r, main_b) = main_rect;
+    let gap = placement.gap_phys.max(0);
+    let canvas_h = placement.phys_canvas_h.max(24);
+    let card_w = placement
+        .phys_card_w
+        .clamp(24, placement.phys_canvas_w.max(24));
+    let card_h = placement.phys_card_h.clamp(24, canvas_h);
+    let pad_y = (canvas_h - card_h).max(0) / 2;
+
+    let card_left = if on_left {
+        main_l - gap - card_w
+    } else {
+        main_r + gap
+    };
+    let anchor_y = placement.phys_row_center_y.clamp(main_t, main_b);
+    let canvas_y = if let Some((_, wt, _, wb)) = work_area {
+        let min_vis_y = wt + 6 - pad_y;
+        let max_vis_y = (wb - 6 - pad_y - card_h).max(min_vis_y);
+        (anchor_y - canvas_h / 2).clamp(min_vis_y, max_vis_y)
+    } else {
+        anchor_y - canvas_h / 2
+    };
+    let card_top = canvas_y + pad_y;
+    HoverCardRect::from_i32(
+        card_left,
+        card_top,
+        card_left + card_w,
+        card_top + card_h,
+        on_left,
+    )
+}
+
 /// Coordinates the single resident borderless floating window, custom shadow passthrough,
 /// docked oval capsule hover/expand lifecycle, non-activating
 /// reusable smart hover preview popup, custom GPUI tray context menu, dual-mode hotkeys, and live UI sync.
@@ -3137,8 +3425,10 @@ pub struct ShellController {
     hover_preview_last_req: Option<HoverPreviewRequest>,
     hover_preview_last_shown_at: Option<Instant>,
     hover_preview_pending: Option<(HoverPreviewRequest, Instant)>,
+    hover_preview_aim_deferred: bool,
     hover_preview_leave_at: Option<Instant>,
     hover_preview_keyboard_pinned: bool,
+    hover_aim: HoverAimTracker,
     action_rx: mpsc::Receiver<ShellAction>,
     action_tx: mpsc::Sender<ShellAction>,
     tray_menu_rx: mpsc::Receiver<TrayAction>,
@@ -3156,7 +3446,7 @@ pub struct ShellController {
     suppress_focus_expand_until: Option<Instant>,
     suppress_blur_until: Option<Instant>,
     quiet_idle_since: Option<Instant>,
-    idle_reclaimed: bool,
+    idle_reclaim_tier: IdleReclaimTier,
     startup_trim_at: Option<Instant>,
 }
 
@@ -3167,6 +3457,7 @@ impl ShellController {
         let (action_tx, action_rx) = mpsc::channel();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
+        let runtime_for_wake = Rc::clone(&runtime);
         let controller = Rc::new(RefCell::new(Self {
             runtime,
             active_window: None,
@@ -3177,8 +3468,10 @@ impl ShellController {
             hover_preview_last_req: None,
             hover_preview_last_shown_at: None,
             hover_preview_pending: None,
+            hover_preview_aim_deferred: false,
             hover_preview_leave_at: None,
             hover_preview_keyboard_pinned: false,
+            hover_aim: HoverAimTracker::new(),
             action_rx,
             action_tx,
             tray_menu_rx,
@@ -3196,7 +3489,7 @@ impl ShellController {
             suppress_focus_expand_until: None,
             suppress_blur_until: Some(Instant::now() + Duration::from_millis(400)),
             quiet_idle_since: None,
-            idle_reclaimed: false,
+            idle_reclaim_tier: IdleReclaimTier::Active,
             startup_trim_at: Some(Instant::now() + Duration::from_millis(450)),
         }));
 
@@ -3221,6 +3514,12 @@ impl ShellController {
                 .detach();
         });
         controller.borrow_mut().wake_drain = wake_drain;
+
+        // Event-driven wakeup flag set by background capture/OCR/maintenance threads.
+        let bg_wake_tx = controller.borrow().action_tx.clone();
+        runtime_for_wake.set_ui_wakeup(Arc::new(move || {
+            let _ = bg_wake_tx.send(ShellAction::WakeStandby);
+        }));
 
         if start_minimized {
             let blur_mode = controller.borrow().runtime.snapshot_config().blur_behavior;
@@ -3276,17 +3575,12 @@ impl ShellController {
     }
 
     fn recommended_poll_interval(&self, cx: &App) -> Duration {
-        if self.is_quiet_standby(cx) {
-            Duration::from_millis(60)
-        } else if self.hover_preview_pending.is_some()
+        let active_gesture = self.hover_preview_pending.is_some()
             || self.hover_preview_leave_at.is_some()
             || is_blind_dragging()
-            || is_hotkey_held()
-        {
-            Duration::from_millis(16)
-        } else {
-            Duration::from_millis(32)
-        }
+            || is_hotkey_held();
+        let quiet = self.is_quiet_standby(cx);
+        compute_standby_poll_interval(active_gesture, quiet, self.idle_reclaim_tier)
     }
 
     fn close_tray_menu(&mut self, cx: &mut App) {
@@ -3325,8 +3619,10 @@ impl ShellController {
         self.hover_preview_active_target = None;
         self.hover_preview_last_req = None;
         self.hover_preview_pending = None;
+        self.hover_preview_aim_deferred = false;
         self.hover_preview_leave_at = None;
         self.hover_preview_keyboard_pinned = false;
+        self.hover_aim.clear();
         if let Some((handle, view)) = &self.hover_preview_window {
             let view = view.clone();
             let _ = handle.update(cx, |_, _, cx| {
@@ -3353,14 +3649,16 @@ impl ShellController {
         }
     }
 
-    /// Permanently tears down the cached hover preview popup window on application quit or standby.
+    /// Permanently tears down the cached hover preview popup window on application quit or deep standby.
     fn destroy_hover_preview(&mut self, cx: &mut App) {
         self.hover_preview_active_target = None;
         self.hover_preview_last_req = None;
         self.hover_preview_pending = None;
+        self.hover_preview_aim_deferred = false;
         self.hover_preview_leave_at = None;
         self.hover_preview_keyboard_pinned = false;
         self.hover_preview_visible = false;
+        self.hover_aim.clear();
         if let Some((handle, _)) = self.hover_preview_window.take() {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
@@ -3384,9 +3682,23 @@ impl ShellController {
                 }
                 if req.immediate {
                     self.hover_preview_pending = None;
+                    self.hover_preview_aim_deferred = false;
                     self.show_hover_preview_now(req, cx);
                 } else if self.hover_preview_visible {
                     let now = Instant::now();
+                    // Safe Hover Triangle corridor: if the pointer is moving diagonally toward
+                    // the active floating preview card (e.g. to select text or click OCR), defer
+                    // switching to crossed neighboring rows until the pointer leaves the corridor.
+                    if self.hover_preview_active_target != Some(req.target)
+                        && self
+                            .hover_aim
+                            .should_defer_row_switch(cursor_screen_pos(), now)
+                    {
+                        self.hover_preview_pending = Some((req, now));
+                        self.hover_preview_aim_deferred = true;
+                        return;
+                    }
+                    self.hover_preview_aim_deferred = false;
                     let cooled_down = self.hover_preview_last_shown_at.is_none_or(|last| {
                         now.saturating_duration_since(last)
                             >= Duration::from_millis(HOVER_SCRUB_COALESCE_MS)
@@ -3398,11 +3710,13 @@ impl ShellController {
                         self.hover_preview_pending = Some((req, now));
                     }
                 } else {
+                    self.hover_preview_aim_deferred = false;
                     self.hover_preview_pending = Some((req, Instant::now()));
                 }
             }
             None => {
                 self.hover_preview_pending = None;
+                self.hover_preview_aim_deferred = false;
                 if self.hover_preview_visible && !self.is_pointer_over_hover_preview(cx) {
                     self.hover_preview_keyboard_pinned = false;
                     self.hover_preview_leave_at = Some(Instant::now());
@@ -3416,12 +3730,36 @@ impl ShellController {
             self.close_hover_preview(cx);
             return;
         }
+        if self.hover_preview_visible {
+            if self.is_pointer_over_hover_preview(cx) {
+                // Pointer reached the preview card safely: cancel any neighbor-row switch that
+                // was deferred while crossing the Safe Hover Triangle corridor.
+                if self.hover_preview_aim_deferred {
+                    self.hover_preview_pending = None;
+                    self.hover_preview_aim_deferred = false;
+                }
+            } else if let Some(cur_pos) = cursor_screen_pos() {
+                if self.hover_preview_aim_deferred {
+                    if !self.hover_aim.should_defer_row_switch(Some(cur_pos), now)
+                        && let Some((req, _)) = self.hover_preview_pending.take()
+                    {
+                        self.hover_preview_aim_deferred = false;
+                        self.show_hover_preview_now(req, cx);
+                        return;
+                    }
+                } else {
+                    self.hover_aim.observe_pointer(cur_pos, now);
+                }
+            }
+        }
+
         let pending_delay_ms = if self.hover_preview_visible {
             HOVER_SCRUB_COALESCE_MS
         } else {
             HOVER_OPEN_DEBOUNCE_MS
         };
-        if let Some((req, queued_at)) = self.hover_preview_pending
+        if !self.hover_preview_aim_deferred
+            && let Some((req, queued_at)) = self.hover_preview_pending
             && now.saturating_duration_since(queued_at) >= Duration::from_millis(pending_delay_ms)
         {
             self.hover_preview_pending = None;
@@ -3568,10 +3906,22 @@ impl ShellController {
                 })
                 .is_ok();
             if ok {
+                let now = Instant::now();
                 self.hover_preview_visible = true;
                 self.hover_preview_active_target = Some(req.target);
                 self.hover_preview_last_req = Some(req);
-                self.hover_preview_last_shown_at = Some(Instant::now());
+                self.hover_preview_last_shown_at = Some(now);
+                self.hover_preview_aim_deferred = false;
+                if let Some(main_rect) = own_window_visual_rect() {
+                    let card_rect = compute_hover_card_screen_rect(
+                        main_rect,
+                        own_window_monitor_work_area(),
+                        placement,
+                        on_left,
+                    );
+                    self.hover_aim
+                        .set_target_card(card_rect, cursor_screen_pos(), now);
+                }
                 return;
             }
             self.hover_preview_window = None;
@@ -3651,19 +4001,34 @@ impl ShellController {
 
         if let (Ok(handle), Some(view)) = (opened, built_view) {
             #[cfg(target_os = "windows")]
-            {
+            let effective_on_left = {
                 let on_left = position_hover_preview_popup(placement);
                 if on_left != initial_on_left {
                     let _ = handle.update(cx, |_, _, cx| {
                         view.update(cx, |v, cx| v.set_opened_on_left(on_left, cx));
                     });
                 }
-            }
+                on_left
+            };
+            #[cfg(not(target_os = "windows"))]
+            let effective_on_left = initial_on_left;
+            let now = Instant::now();
             self.hover_preview_window = Some((handle.into(), view));
             self.hover_preview_visible = true;
             self.hover_preview_active_target = Some(req.target);
             self.hover_preview_last_req = Some(req);
-            self.hover_preview_last_shown_at = Some(Instant::now());
+            self.hover_preview_last_shown_at = Some(now);
+            self.hover_preview_aim_deferred = false;
+            if let Some(main_rect) = own_window_visual_rect() {
+                let card_rect = compute_hover_card_screen_rect(
+                    main_rect,
+                    own_window_monitor_work_area(),
+                    placement,
+                    effective_on_left,
+                );
+                self.hover_aim
+                    .set_target_card(card_rect, cursor_screen_pos(), now);
+            }
         }
     }
 
@@ -3874,8 +4239,9 @@ impl ShellController {
     fn ensure_window(&mut self, settings_target: Option<Option<SettingsTab>>, cx: &mut App) {
         let open_settings_immediately = settings_target.is_some();
         let target_tab = settings_target.flatten();
+        self.runtime.remember_foreground_window();
         self.quiet_idle_since = None;
-        self.idle_reclaimed = false;
+        self.idle_reclaim_tier = IdleReclaimTier::Active;
         self.close_hover_preview(cx);
         self.close_tray_menu(cx);
         self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(380));
@@ -4090,12 +4456,12 @@ impl ShellController {
             sm.mark_hidden();
         }
         self.quiet_idle_since = None;
-        self.idle_reclaimed = false;
+        self.idle_reclaim_tier = IdleReclaimTier::Active;
     }
 
     fn enter_standby_for_config(&mut self, cx: &mut App) {
         reset_window_input_arbiter();
-        self.destroy_hover_preview(cx);
+        self.close_hover_preview(cx);
         self.last_window_focused = false;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
@@ -4113,7 +4479,7 @@ impl ShellController {
                     });
                 }
                 self.quiet_idle_since = None;
-                self.idle_reclaimed = false;
+                self.idle_reclaim_tier = IdleReclaimTier::Active;
             }
             WindowBlurBehavior::AutoHide => {
                 self.hide_panel(cx);
@@ -4121,9 +4487,33 @@ impl ShellController {
         }
     }
 
-    /// Reclaims transient preview caches, decoded thumbnail textures, SQLite page buffers,
-    /// and idle OS working-set pages once the window settles into capsule or tray standby.
-    fn perform_idle_memory_reclaim(&mut self, cx: &mut App) {
+    /// Tier-1 standby reclamation (`10s` quiet capsule/tray): clears lazy `SettingsView`,
+    /// `HistoryPanel` parsed `item_cache`, and text/editor buffers while retaining warm thumbnails
+    /// and the pooled hover popup HWND for instant re-open.
+    fn perform_light_idle_reclaim(&mut self, cx: &mut App) {
+        let can_reclaim = match &self.active_window {
+            None => true,
+            Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
+        };
+        if !can_reclaim {
+            return;
+        }
+        if let Some((handle, view)) = &self.active_window {
+            let view = view.clone();
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |ws, cx| ws.reclaim_light_idle_caches(window, cx));
+                self.runtime.flush_evicted_gpu_images(Some(window), cx);
+            });
+        } else {
+            self.runtime.flush_evicted_gpu_images(None, cx);
+        }
+    }
+
+    /// Tier-2 deep standby reclamation (`60s` quiet capsule/tray): destroys the hidden hover
+    /// preview native window (freeing its resident DXGI SwapChain), drops all GPU thumbnail
+    /// textures via `window.drop_image` + `remove_asset`, shrinks SQLite page caches, and trims
+    /// the OS process working set.
+    fn perform_deep_idle_reclaim(&mut self, cx: &mut App) {
         let can_reclaim = match &self.active_window {
             None => true,
             Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
@@ -4136,13 +4526,20 @@ impl ShellController {
         let mut images = self.runtime.drain_image_cache();
         if let Some((handle, view)) = &self.active_window {
             let view = view.clone();
-            let _ = handle.update(cx, |_, _, cx| {
-                if let Some(extra) = view.update(cx, |ws, cx| ws.reclaim_idle_caches(cx)) {
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(extra) =
+                    view.update(cx, |ws, cx| ws.reclaim_deep_idle_caches(window, cx))
+                {
                     images.push(extra);
+                }
+                for image in images.drain(..) {
+                    release_gpu_image(image, Some(window), cx);
                 }
             });
         }
-        drop(images);
+        for image in images {
+            release_gpu_image(image, None, cx);
+        }
 
         self.runtime.reclaim_storage_memory();
         trim_process_working_set();
@@ -4242,7 +4639,7 @@ impl ShellController {
             {
                 let _ = handle.update(cx, |_, window, cx| {
                     view.update(cx, |ws, cx| {
-                        ws.finish_blind_drag(window);
+                        ws.finish_blind_drag(window, cx);
                         cx.notify();
                     });
                 });
@@ -4523,16 +4920,34 @@ impl ShellController {
                     self.close_hover_preview(cx);
                     self.show_panel(cx);
                 }
+                ShellAction::WakeStandby => {
+                    // Explicit wakeup from capsule hover/click or background UI event.
+                    self.quiet_idle_since = None;
+                }
             }
         }
     }
 
     fn tick(&mut self, cx: &mut App) {
-        self.poll_tray_menu_focus(cx);
         self.drain_pending_actions(cx);
-        self.poll_hover_preview_lifecycle(Instant::now(), cx);
 
-        self.poll_focus_and_docking(cx);
+        // Zero-wakeup standby fast path: while deeply or quietly parked in capsule/tray standby
+        // with no popup menus, hover cards, or active drags, skip OS foreground/cursor/button
+        // polling and GPUI window updates altogether. Native `on_hover` / `on_mouse_down` events
+        // wake the capsule with 0ms latency, while global hotkeys / tray / UI events still drain
+        // cleanly below.
+        let skip_window_polling = self.is_quiet_standby(cx)
+            && self.idle_reclaim_tier != IdleReclaimTier::Active
+            && self.tray_menu_window.is_none()
+            && !self.hover_preview_visible
+            && self.hover_preview_pending.is_none()
+            && !is_blind_dragging();
+
+        if !skip_window_polling {
+            self.poll_tray_menu_focus(cx);
+            self.poll_hover_preview_lifecycle(Instant::now(), cx);
+            self.poll_focus_and_docking(cx);
+        }
 
         let cfg = self.runtime.snapshot_config();
         let (hk_event, toggle_outcome) = self
@@ -4682,7 +5097,6 @@ impl ShellController {
             }
             if history_changed {
                 self.quiet_idle_since = None;
-                self.idle_reclaimed = false;
                 if self.hover_preview_visible
                     && let Some(req) = self.hover_preview_last_req
                 {
@@ -4700,19 +5114,24 @@ impl ShellController {
             trim_process_working_set();
         }
 
-        // Unified state-machine idle memory reclamation: catches EVERY return to quiet capsule
-        // or tray standby (blur, hover-collapse, Esc, after-paste, or background copy pulse).
+        // Tiered idle memory reclamation state machine:
+        // - Tier 1 (10s): clears lazy SettingsView, HistoryPanel item_cache, and editor buffers.
+        // - Tier 2 (60s): destroys hidden HoverPreviewPopupView HWND swapchain, releases all GPU
+        //   thumbnail textures via `window.drop_image`, shrinks SQLite caches & trims working set.
         if self.is_quiet_standby(cx) {
-            if !self.idle_reclaimed {
-                let since = *self.quiet_idle_since.get_or_insert(now);
-                if now.duration_since(since) >= Duration::from_millis(600) {
-                    self.idle_reclaimed = true;
-                    self.perform_idle_memory_reclaim(cx);
+            let since = *self.quiet_idle_since.get_or_insert(now);
+            let elapsed = now.duration_since(since);
+            if let Some(next_tier) = next_idle_reclaim_tier(self.idle_reclaim_tier, elapsed) {
+                self.idle_reclaim_tier = next_tier;
+                match next_tier {
+                    IdleReclaimTier::LightReclaimed => self.perform_light_idle_reclaim(cx),
+                    IdleReclaimTier::DeepReclaimed => self.perform_deep_idle_reclaim(cx),
+                    IdleReclaimTier::Active => {}
                 }
             }
         } else {
             self.quiet_idle_since = None;
-            self.idle_reclaimed = false;
+            self.idle_reclaim_tier = IdleReclaimTier::Active;
         }
     }
 }
@@ -4856,6 +5275,8 @@ mod tests {
             hold_at_start: false,
             glide_window: None,
             completion: MorphCompletion::None,
+            spring: None,
+            last_step_at: start,
             started_at: start,
             duration_ms: MotionSpec::FULL_EXPAND_MS,
         };
@@ -5183,6 +5604,8 @@ mod tests {
             hold_at_start: true,
             glide_window: None,
             completion: MorphCompletion::None,
+            spring: None,
+            last_step_at: start,
             started_at: start,
             duration_ms: MotionSpec::DRAWER_EXPAND_MS,
         };
@@ -5208,6 +5631,54 @@ mod tests {
         assert_eq!(
             finished,
             (0.0, 0.0, 680.0, 420.0, LayoutSpec::WINDOW_RADIUS, 1.0, true)
+        );
+    }
+
+    #[test]
+    fn tiered_idle_reclamation_transitions_at_10s_and_60s() {
+        assert_eq!(
+            next_idle_reclaim_tier(IdleReclaimTier::Active, Duration::from_secs(9)),
+            None
+        );
+        assert_eq!(
+            next_idle_reclaim_tier(IdleReclaimTier::Active, Duration::from_secs(10)),
+            Some(IdleReclaimTier::LightReclaimed)
+        );
+        assert_eq!(
+            next_idle_reclaim_tier(IdleReclaimTier::LightReclaimed, Duration::from_secs(59)),
+            None
+        );
+        assert_eq!(
+            next_idle_reclaim_tier(IdleReclaimTier::LightReclaimed, Duration::from_secs(60)),
+            Some(IdleReclaimTier::DeepReclaimed)
+        );
+        assert_eq!(
+            next_idle_reclaim_tier(IdleReclaimTier::DeepReclaimed, Duration::from_secs(600)),
+            None
+        );
+    }
+
+    #[test]
+    fn standby_poll_interval_backs_off_progressively_while_idle() {
+        assert_eq!(
+            compute_standby_poll_interval(true, false, IdleReclaimTier::Active),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            compute_standby_poll_interval(false, false, IdleReclaimTier::Active),
+            Duration::from_millis(32)
+        );
+        assert_eq!(
+            compute_standby_poll_interval(false, true, IdleReclaimTier::Active),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            compute_standby_poll_interval(false, true, IdleReclaimTier::LightReclaimed),
+            Duration::from_millis(240)
+        );
+        assert_eq!(
+            compute_standby_poll_interval(false, true, IdleReclaimTier::DeepReclaimed),
+            Duration::from_millis(360)
         );
     }
 }

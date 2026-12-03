@@ -120,17 +120,138 @@ impl StorageBreakdown {
 }
 
 const MAX_SHARED_IMAGE_CACHE: usize = 24;
+/// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`16 MiB`).
+pub const MAX_SHARED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
-type SharedImageLruCache = (HashMap<ClipItemId, CachedImageThumb>, VecDeque<ClipItemId>);
+/// Reads width & height directly from a PNG IHDR chunk header with zero external dependencies.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
 
-/// Cached GPUI image handle plus original pixel dimensions shared across the list thumbnails,
-/// right preview pane, capsule quick-paste card, and immersive hover preview popup so GPUI's
-/// decoded GPU texture cache hits with zero disk I/O or decode flicker on hover.
+/// Estimates total RAM + decoded RGBA GPU texture footprint in bytes for an image cache entry.
+pub fn estimate_image_memory_bytes(bytes: &[u8], fallback_w: u32, fallback_h: u32) -> usize {
+    let (w, h) = png_dimensions(bytes).unwrap_or((fallback_w, fallback_h));
+    let decoded_rgba = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    decoded_rgba.saturating_add(bytes.len()).max(bytes.len())
+}
+
+type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
+type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
+
+/// Releases a GPUI `Arc<Image>` from both the active GPU sprite atlas (`window.drop_image` /
+/// `cx.drop_image`) and GPUI's `ImageDecoder` asset cache (`image.remove_asset`).
+pub fn release_gpu_image(
+    image: Arc<Image>,
+    window: Option<&mut gpui_kit::Window>,
+    cx: &mut gpui_kit::App,
+) {
+    if let Some(win) = window
+        && let Some(render_img) = Arc::clone(&image).get_render_image(win, cx)
+    {
+        let _ = win.drop_image(Arc::clone(&render_img));
+        cx.drop_image(render_img, Some(win));
+    }
+    image.remove_asset(cx);
+}
+
+/// Cached GPUI image handle plus original pixel dimensions and estimated decoded byte footprint
+/// shared across list thumbnails, right preview pane, and hover preview popups.
 #[derive(Clone)]
 pub struct CachedImageThumb {
     pub image: Arc<Image>,
     pub orig_w: u32,
     pub orig_h: u32,
+    pub estimated_bytes: usize,
+}
+
+/// Dual-bounded (entry count + decoded byte budget) LRU cache returning evicted `Arc<Image>`
+/// handles so the UI thread can explicitly release their GPU textures via `window.drop_image`.
+pub struct BoundedImageLruCache {
+    entries: HashMap<ClipItemId, CachedImageThumb>,
+    order: VecDeque<ClipItemId>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl BoundedImageLruCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    pub fn get(&mut self, id: ClipItemId) -> Option<CachedImageThumb> {
+        let hit = self.entries.get(&id).cloned()?;
+        if self.order.back().copied() != Some(id) {
+            self.order.retain(|&x| x != id);
+            self.order.push_back(id);
+        }
+        Some(hit)
+    }
+
+    /// Inserts `entry` and evicts least-recently-used entries until both count and byte budget
+    /// constraints are satisfied (always retaining the newly inserted entry), returning every
+    /// evicted `Arc<Image>` for explicit GPU atlas release.
+    pub fn insert(&mut self, id: ClipItemId, entry: CachedImageThumb) -> Vec<Arc<Image>> {
+        let mut evicted = Vec::new();
+        if let Some(prev) = self.entries.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
+            self.order.retain(|&x| x != id);
+            if !Arc::ptr_eq(&prev.image, &entry.image) {
+                evicted.push(prev.image);
+            }
+        }
+
+        let incoming_bytes = entry.estimated_bytes;
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+        {
+            if let Some(old_id) = self.order.pop_front() {
+                if let Some(old_entry) = self.entries.remove(&old_id) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old_entry.estimated_bytes);
+                    evicted.push(old_entry.image);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(incoming_bytes);
+        self.entries.insert(id, entry);
+        self.order.push_back(id);
+        evicted
+    }
+
+    pub fn drain(&mut self) -> Vec<Arc<Image>> {
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.total_bytes = 0;
+        let drained = self.entries.drain().map(|(_, entry)| entry.image).collect();
+        self.entries.shrink_to_fit();
+        drained
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
 }
 
 /// RAII scope guard incremented while an OS native modal file dialog is open so focus-blur
@@ -188,10 +309,12 @@ pub struct AppRuntime {
     pub trigger_sm: Mutex<HotkeyTriggerStateMachine>,
     pub tray: Mutex<Option<TrayService>>,
     pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
-    image_cache: RefCell<SharedImageLruCache>,
+    image_cache: RefCell<BoundedImageLruCache>,
+    evicted_gpu_images: RefCell<Vec<Arc<Image>>>,
     _watcher: Mutex<Option<ClipboardWatcherHandle>>,
     ui_rx: Mutex<Receiver<UiEvent>>,
     ui_tx: Sender<UiEvent>,
+    ui_wakeup: UiWakeupSlot,
 }
 
 impl AppRuntime {
@@ -228,6 +351,7 @@ impl AppRuntime {
         let gate = CaptureGate::from_config(&config);
         let paused = Arc::new(AtomicBool::new(false));
         let (ui_tx, ui_rx) = mpsc::channel();
+        let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
         let shared_config = Arc::new(Mutex::new(config));
 
         let plugins_dir = paths.plugins_dir.clone();
@@ -248,6 +372,7 @@ impl AppRuntime {
             let config_arc = Arc::clone(&shared_config);
             let paused_flag = Arc::clone(&paused);
             let tx = ui_tx.clone();
+            let wakeup = Arc::clone(&ui_wakeup);
             let ocr_queue = ocr_tx.clone();
             let in_flight = Arc::clone(&ocr_in_flight);
             match start_clipboard_watcher(
@@ -275,6 +400,7 @@ impl AppRuntime {
                                 clipboardx_platform::trim_process_working_set();
                             }
                             let _ = tx.send(UiEvent::HistoryUpdated);
+                            trigger_ui_wakeup(&wakeup);
                         }
                         Ok(None) => {}
                         Err(err) => {
@@ -306,6 +432,7 @@ impl AppRuntime {
             Arc::clone(&shared_config),
             paths.data_dir.join("wakeup.signal"),
             ui_tx.clone(),
+            Arc::clone(&ui_wakeup),
         );
 
         let thumbs_dir = paths.data_dir.join("thumbs");
@@ -335,10 +462,15 @@ impl AppRuntime {
             trigger_sm: Mutex::new(HotkeyTriggerStateMachine::new()),
             tray: Mutex::new(None),
             last_foreground: Mutex::new(None),
-            image_cache: RefCell::new((HashMap::new(), VecDeque::new())),
+            image_cache: RefCell::new(BoundedImageLruCache::new(
+                MAX_SHARED_IMAGE_CACHE,
+                MAX_SHARED_IMAGE_BYTES,
+            )),
+            evicted_gpu_images: RefCell::new(Vec::new()),
             _watcher: Mutex::new(watcher),
             ui_rx: Mutex::new(ui_rx),
             ui_tx,
+            ui_wakeup,
         }))
     }
 
@@ -382,42 +514,56 @@ impl AppRuntime {
         }
     }
 
+    /// Installs a thread-safe wakeup callback invoked whenever background threads or UI actions
+    /// enqueue a `UiEvent`, allowing the shell pump to sleep deeply in standby with zero latency.
+    pub fn set_ui_wakeup(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.ui_wakeup.lock() {
+            *slot = Some(cb);
+        }
+    }
+
     pub fn notify_ui(&self, ev: UiEvent) {
         let _ = self.ui_tx.send(ev);
+        trigger_ui_wakeup(&self.ui_wakeup);
     }
 
     /// Returns an already warmed image thumbnail from the shared UI-thread LRU cache.
     pub fn cached_image_thumb(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        let mut cache = self.image_cache.borrow_mut();
-        let hit = cache.0.get(&id).cloned()?;
-        if cache.1.back().copied() != Some(id) {
-            cache.1.retain(|&x| x != id);
-            cache.1.push_back(id);
-        }
-        Some(hit)
+        self.image_cache.borrow_mut().get(id)
     }
 
     fn insert_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
-        let mut cache = self.image_cache.borrow_mut();
-        cache.1.retain(|&x| x != id);
-        while cache.0.len() >= MAX_SHARED_IMAGE_CACHE && !cache.0.contains_key(&id) {
-            if let Some(evicted) = cache.1.pop_front() {
-                cache.0.remove(&evicted);
-            } else {
-                break;
-            }
+        let evicted = self.image_cache.borrow_mut().insert(id, entry);
+        if !evicted.is_empty() {
+            self.evicted_gpu_images.borrow_mut().extend(evicted);
         }
-        cache.0.insert(id, entry);
-        cache.1.push_back(id);
     }
 
-    /// Evicts all cached thumbnail handles during idle standby and shrinks backing storage.
+    /// Takes any `Arc<Image>` handles evicted by the byte-bounded LRU so the UI thread can drop
+    /// their GPU textures explicitly via `window.drop_image`.
+    pub fn take_evicted_gpu_images(&self) -> Vec<Arc<Image>> {
+        let mut pending = self.evicted_gpu_images.borrow_mut();
+        std::mem::take(&mut *pending)
+    }
+
+    /// Releases every LRU-evicted image from GPUI's GPU sprite atlas and asset cache.
+    pub fn flush_evicted_gpu_images(
+        &self,
+        mut window: Option<&mut gpui_kit::Window>,
+        cx: &mut gpui_kit::App,
+    ) {
+        for image in self.take_evicted_gpu_images() {
+            release_gpu_image(image, window.as_deref_mut(), cx);
+        }
+    }
+
+    /// Evicts all cached thumbnail handles (plus any pending evicted handles) during idle standby
+    /// and shrinks backing storage.
     pub fn drain_image_cache(&self) -> Vec<Arc<Image>> {
-        let mut cache = self.image_cache.borrow_mut();
-        cache.1.clear();
-        cache.1.shrink_to_fit();
-        let drained = cache.0.drain().map(|(_, entry)| entry.image).collect();
-        cache.0.shrink_to_fit();
+        let mut drained = self.image_cache.borrow_mut().drain();
+        let mut pending = self.evicted_gpu_images.borrow_mut();
+        drained.append(&mut pending);
+        pending.shrink_to_fit();
         drained
     }
 
@@ -452,10 +598,12 @@ impl AppRuntime {
                     .and_then(|it| it.blob_ref)
                     .and_then(|r| blobs.get_bytes(&r).ok())
             })?;
+        let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
         let entry = CachedImageThumb {
             image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
             orig_w,
             orig_h,
+            estimated_bytes,
         };
         self.insert_image_cache(summary.id, entry.clone());
         Some(entry)
@@ -486,10 +634,12 @@ impl AppRuntime {
                     .as_deref()
                     .and_then(|r| blobs.get_bytes(r).ok())
             })?;
+        let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
         let entry = CachedImageThumb {
             image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
             orig_w,
             orig_h,
+            estimated_bytes,
         };
         self.insert_image_cache(id, entry.clone());
         Some(entry)
@@ -1399,11 +1549,19 @@ fn spawn_periodic_update_check(
         .ok();
 }
 
+fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
+    let cb = slot.lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
 fn spawn_background_maintenance(
     service: ClipboardService,
     config: Arc<Mutex<AppConfig>>,
     wakeup_signal_path: PathBuf,
     ui_tx: Sender<UiEvent>,
+    ui_wakeup: UiWakeupSlot,
 ) {
     let _ = std::fs::remove_file(&wakeup_signal_path);
     thread::Builder::new()
@@ -1416,6 +1574,7 @@ fn spawn_background_maintenance(
                 if wakeup_signal_path.exists() {
                     let _ = std::fs::remove_file(&wakeup_signal_path);
                     let _ = ui_tx.send(UiEvent::ActivateExistingInstance);
+                    trigger_ui_wakeup(&ui_wakeup);
                 }
                 // Run initial retention prune ~8s after startup, then every ~30 minutes.
                 if ticks == 30 || ticks.is_multiple_of(6400) {
@@ -1427,6 +1586,7 @@ fn spawn_background_maintenance(
                         && pruned > 0
                     {
                         let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                        trigger_ui_wakeup(&ui_wakeup);
                     }
                     clipboardx_platform::trim_process_working_set();
                 }
@@ -1703,5 +1863,82 @@ mod tests {
             next_periodic_update_delay(false, false),
             Duration::from_secs(6 * 60 * 60)
         );
+    }
+
+    fn dummy_thumb(estimated_bytes: usize) -> CachedImageThumb {
+        CachedImageThumb {
+            image: Arc::new(Image::from_bytes(ImageFormat::Png, vec![0_u8; 8])),
+            orig_w: 100,
+            orig_h: 100,
+            estimated_bytes,
+        }
+    }
+
+    #[test]
+    fn bounded_image_lru_enforces_byte_budget_and_returns_evicted_handles() {
+        let mut cache = BoundedImageLruCache::new(24, 16 * 1024 * 1024);
+        let t1 = dummy_thumb(6 * 1024 * 1024);
+        let t2 = dummy_thumb(6 * 1024 * 1024);
+        let t3 = dummy_thumb(6 * 1024 * 1024);
+
+        let img1 = Arc::clone(&t1.image);
+        let img2 = Arc::clone(&t2.image);
+
+        assert!(cache.insert(ClipItemId(1), t1).is_empty());
+        assert!(cache.insert(ClipItemId(2), t2).is_empty());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 12 * 1024 * 1024);
+
+        // Touch item 1 so item 2 becomes the LRU victim.
+        assert!(cache.get(ClipItemId(1)).is_some());
+
+        // Inserting a 6 MiB item would exceed 16 MiB (18 MiB > 16 MiB) -> evicts item 2 only.
+        let evicted = cache.insert(ClipItemId(3), t3);
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &img2));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 12 * 1024 * 1024);
+
+        // Inserting an oversized 20 MiB single entry evicts all older entries but keeps itself.
+        let huge = dummy_thumb(20 * 1024 * 1024);
+        let evicted_all = cache.insert(ClipItemId(4), huge);
+        assert_eq!(evicted_all.len(), 2);
+        assert!(evicted_all.iter().any(|img| Arc::ptr_eq(img, &img1)));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 20 * 1024 * 1024);
+
+        let drained = cache.drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn bounded_image_lru_enforces_entry_count_cap() {
+        let mut cache = BoundedImageLruCache::new(3, MAX_SHARED_IMAGE_BYTES);
+        for i in 1..=5 {
+            let evicted = cache.insert(ClipItemId(i), dummy_thumb(1024));
+            if i <= 3 {
+                assert!(evicted.is_empty());
+            } else {
+                assert_eq!(evicted.len(), 1);
+            }
+        }
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes(), 3072);
+    }
+
+    #[test]
+    fn png_header_dimension_parser_computes_decoded_rgba_budget() {
+        let mut header = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+        header.extend_from_slice(&400_u32.to_be_bytes());
+        header.extend_from_slice(&300_u32.to_be_bytes());
+        assert_eq!(png_dimensions(&header), Some((400, 300)));
+        assert_eq!(
+            estimate_image_memory_bytes(&header, 1920, 1080),
+            400 * 300 * 4 + header.len()
+        );
+        // Falls back to original dimensions when payload is not PNG.
+        assert_eq!(estimate_image_memory_bytes(b"raw", 10, 20), 10 * 20 * 4 + 3);
     }
 }

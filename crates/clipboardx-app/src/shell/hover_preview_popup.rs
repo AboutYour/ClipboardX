@@ -20,8 +20,8 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::history::preview::{
-    PreparedPreview, compute_color_formats, format_relative_time, format_unix_timestamp,
-    parse_url_parts, tokens_to_highlights,
+    MAX_PREVIEW_TEXT_BYTES, PreparedPreview, clamp_textarea_preview_text, compute_color_formats,
+    format_relative_time, format_unix_timestamp, parse_url_parts, tokens_to_highlights,
 };
 use crate::icons::{render_selectable_text_box, selected_textarea_snippet, sync_readonly_textarea};
 use crate::shell::WINDOW_SHADOW_MARGIN;
@@ -293,18 +293,19 @@ pub struct HoverPreviewPopupView {
 }
 
 fn extract_hover_selectable_text(spec: &HoverPreviewSpec) -> String {
-    match &spec.content {
+    let raw = match &spec.content {
         HoverPreviewContent::Clip { item, prepared, .. } => match item.summary.kind {
             ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
-                SmartSubtype::Plain => prepared.plain_truncated.clone(),
-                SmartSubtype::Code | SmartSubtype::Json => prepared.code_visible.clone(),
-                SmartSubtype::Base64 => prepared.base64_decoded_truncated.clone(),
-                _ => String::new(),
+                SmartSubtype::Plain => prepared.plain_truncated.as_str(),
+                SmartSubtype::Code | SmartSubtype::Json => prepared.code_visible.as_str(),
+                SmartSubtype::Base64 => prepared.base64_decoded_truncated.as_str(),
+                _ => "",
             },
-            ClipKind::Image | ClipKind::Files => item.summary.ocr_text.trim().to_owned(),
+            ClipKind::Image | ClipKind::Files => item.summary.ocr_text.trim(),
         },
-        HoverPreviewContent::Vault(_) => String::new(),
-    }
+        HoverPreviewContent::Vault(_) => "",
+    };
+    clamp_textarea_preview_text(raw)
 }
 
 impl HoverPreviewPopupView {
@@ -793,15 +794,17 @@ impl HoverPreviewPopupView {
             ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
                 SmartSubtype::Json | SmartSubtype::Code => {
                     let selected = selected_textarea_snippet(&self.selectable_text, cx);
+                    let full_payload = if item.full_text.len() > MAX_PREVIEW_TEXT_BYTES {
+                        item.full_text.clone()
+                    } else {
+                        prep.code_formatted.clone()
+                    };
                     let (label, payload) = if let Some(sel) = selected {
                         (t!("preview.copy_selected").to_string(), sel)
                     } else if item.summary.subtype == SmartSubtype::Json {
-                        (
-                            t!("preview.copy_formatted").to_string(),
-                            prep.code_formatted.clone(),
-                        )
+                        (t!("preview.copy_formatted").to_string(), full_payload)
                     } else {
-                        (t!("preview.copy").to_string(), prep.code_formatted.clone())
+                        (t!("preview.copy").to_string(), full_payload)
                     };
                     Some(self.copy_micro_chip(
                         "hov-copy-code",

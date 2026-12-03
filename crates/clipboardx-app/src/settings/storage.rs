@@ -417,15 +417,26 @@ impl SettingsView {
                                     .py(px(3.0))
                                     .rounded(px(6.0))
                                     .bg(palette.accent_blue_soft)
+                                    .hover(|s| s.bg(palette.bg_hover))
                                     .text_size(px(10.0))
                                     .line_height(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.accent_blue)
-                                    .on_click(move |_, _, _| {
-                                        if !was_blind_drag_consumed() {
-                                            let _ = reveal_file_in_os(&dir_for_open);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !was_blind_drag_consumed()
+                                            && let Err(err) = reveal_file_in_os(&dir_for_open)
+                                        {
+                                            this.storage_status = Some((
+                                                t!(
+                                                    "settings.storage.open_dir_err",
+                                                    error = err.to_string()
+                                                )
+                                                .to_string(),
+                                                true,
+                                            ));
+                                            cx.notify();
                                         }
-                                    })
+                                    }))
                                     .child(t!("settings.storage.open_dir_btn").to_string()),
                             ),
                     ),
@@ -453,7 +464,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         section_header(
-            ".cbx 离线加密归档",
+            &t!("settings.storage.cbx_section_title"),
             Some(
                 div()
                     .id("cbx-pass-toggle")

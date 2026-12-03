@@ -1,9 +1,125 @@
 //! Cross-platform 3-edge (`Left` / `Right` / `Top`) magnetic docking and geometry planning
 //! for the floating mini-capsule and main panel.
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
 use crate::shell::capsule::{
     CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH, CAPSULE_TOP_HEIGHT, CAPSULE_TOP_WIDTH,
 };
+
+/// Snaps a logical coordinate or dimension onto the exact physical display pixel grid for `scale`
+/// (`round(logical * scale) / scale`), eliminating sub-pixel 1px edge blur on fractional HiDPI
+/// monitors (`125%`, `150%`, `175%`).
+#[inline]
+pub fn snap_to_physical_px(logical: f32, scale: f32) -> f32 {
+    if !logical.is_finite() {
+        return 0.0;
+    }
+    let s = if scale.is_finite() {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    (logical * s).round() / s
+}
+
+/// Sliding-window pointer velocity estimator for magnetic flick-to-dock gestures.
+#[derive(Debug, Default)]
+pub struct DragVelocityTracker {
+    samples: VecDeque<((i32, i32), Instant)>,
+}
+
+impl DragVelocityTracker {
+    const WINDOW_MS: u64 = 90;
+    const STALE_MS: u64 = 110;
+    const MAX_SAMPLES: usize = 12;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+    }
+
+    /// Records a physical screen cursor sample at `now`.
+    pub fn record(&mut self, pos: (i32, i32), now: Instant) {
+        let cutoff = Duration::from_millis(Self::WINDOW_MS);
+        while let Some(&(_, ts)) = self.samples.front() {
+            if now.saturating_duration_since(ts) > cutoff {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.samples.len() >= Self::MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((pos, now));
+    }
+
+    /// Computes release velocity `(vx, vy)` in physical pixels per second, returning `(0.0, 0.0)`
+    /// if the pointer paused before release or lacked sufficient motion history.
+    pub fn velocity_px_per_sec(&self, now: Instant) -> (f32, f32) {
+        let (Some(&((x0, y0), t0)), Some(&((x1, y1), t1))) =
+            (self.samples.front(), self.samples.back())
+        else {
+            return (0.0, 0.0);
+        };
+        if now.saturating_duration_since(t1) > Duration::from_millis(Self::STALE_MS) {
+            return (0.0, 0.0);
+        }
+        let dt = t1.saturating_duration_since(t0).as_secs_f32();
+        if dt < 0.004 {
+            return (0.0, 0.0);
+        }
+        ((x1 - x0) as f32 / dt, (y1 - y0) as f32 / dt)
+    }
+}
+
+/// Minimum release speed (logical px/s) required before velocity projection kicks in so gentle
+/// free placement never drifts unintentionally.
+const VELOCITY_FLICK_MIN_LOGICAL_PX_PER_SEC: f32 = 340.0;
+/// Effective deceleration horizon (seconds) for flick-to-edge projection.
+const VELOCITY_PROJECTION_HORIZON_SECS: f32 = 0.16;
+/// Maximum single-axis projection travel (logical pixels) to keep flick gestures controllable.
+const VELOCITY_PROJECTION_MAX_LOGICAL_PX: f32 = 360.0;
+
+/// Projects `cur_rect` forward along `velocity_px_per_sec` to determine the resting drop zone of
+/// a flick gesture. Returns `cur_rect` unchanged when release speed is below the flick threshold.
+pub fn project_drag_rect(
+    cur_rect: ScreenRect,
+    velocity_px_per_sec: (f32, f32),
+    scale: f32,
+) -> ScreenRect {
+    let (vx, vy) = velocity_px_per_sec;
+    if !vx.is_finite() || !vy.is_finite() {
+        return cur_rect;
+    }
+    let s = if scale.is_finite() {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    let speed = vx.hypot(vy);
+    if speed < VELOCITY_FLICK_MIN_LOGICAL_PX_PER_SEC * s {
+        return cur_rect;
+    }
+    let max_shift = VELOCITY_PROJECTION_MAX_LOGICAL_PX * s;
+    let dx = (vx * VELOCITY_PROJECTION_HORIZON_SECS)
+        .clamp(-max_shift, max_shift)
+        .round() as i32;
+    let dy = (vy * VELOCITY_PROJECTION_HORIZON_SECS)
+        .clamp(-max_shift, max_shift)
+        .round() as i32;
+    ScreenRect {
+        left: cur_rect.left + dx,
+        top: cur_rect.top + dy,
+        right: cur_rect.right + dx,
+        bottom: cur_rect.bottom + dy,
+    }
+}
 
 /// Axis-aligned physical screen rectangle (`left`, `top`, `right`, `bottom`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,22 +236,27 @@ pub struct CapsuleSnapOutcome {
     pub placement: CapsulePlacement,
 }
 
-/// Computes the settled capsule placement & physical bounds after dragging the mini-capsule.
+/// Computes the settled capsule placement & physical bounds after dragging the mini-capsule,
+/// applying flick velocity projection (`velocity_px_per_sec`) when `snap_threshold > 0` so a
+/// quick toss toward `Left`, `Right`, or `Top` docks magnetically even when released mid-flight.
 ///
-/// Supports magnetic docking to `Left`, `Right`, and `Top` monitor edges (choosing the nearest
-/// edge within `snap_threshold`), automatically orienting the capsule horizontally (`58x38`) when
-/// docked along the top edge and vertically (`38x58`) along left/right edges or when floating freely.
-pub fn compute_capsule_snap_after_drag(
+/// Automatically orients the capsule horizontally (`58x38`) when docked along the top edge and
+/// vertically (`38x58`) along left/right edges or when floating freely.
+pub fn compute_capsule_snap_after_drag_with_velocity(
     cur_rect: ScreenRect,
     work: ScreenRect,
     edge_margin: i32,
     snap_threshold: i32,
     scale: f32,
+    velocity_px_per_sec: (f32, f32),
 ) -> CapsuleSnapOutcome {
     let margin = edge_margin.max(0);
     let threshold = snap_threshold.max(0);
-    let cx = cur_rect.center_x();
-    let cy = cur_rect.center_y();
+    let projected = if threshold > 0 {
+        project_drag_rect(cur_rect, velocity_px_per_sec, scale)
+    } else {
+        cur_rect
+    };
 
     let (vert_w, vert_h) = CapsulePlacement::Docked {
         edge: DockEdge::Right,
@@ -148,10 +269,10 @@ pub fn compute_capsule_snap_after_drag(
     }
     .capsule_physical_size(scale);
 
-    // Measure distances from the dragged capsule's actual edges to the monitor's 3 dock edges.
-    let dist_left = (cur_rect.left - (work.left + margin)).max(0);
-    let dist_right = ((work.right - margin) - cur_rect.right).max(0);
-    let dist_top = (cur_rect.top - (work.top + margin)).max(0);
+    // Measure distances from the projected rect's edges to the monitor's 3 dock edges.
+    let dist_left = (projected.left - (work.left + margin)).max(0);
+    let dist_right = ((work.right - margin) - projected.right).max(0);
+    let dist_top = (projected.top - (work.top + margin)).max(0);
 
     let detected_edge = if threshold > 0 {
         let mut best: Option<(DockEdge, i32)> = None;
@@ -181,6 +302,7 @@ pub fn compute_capsule_snap_after_drag(
 
     match detected_edge {
         Some(DockEdge::Top) => {
+            let cx = projected.center_x();
             let min_x = work.left + margin;
             let max_x = (work.right - horiz_w - margin).max(min_x);
             let vis_x = (cx - horiz_w / 2).clamp(min_x, max_x);
@@ -197,6 +319,7 @@ pub fn compute_capsule_snap_after_drag(
             }
         }
         Some(edge @ (DockEdge::Left | DockEdge::Right)) => {
+            let cy = projected.center_y();
             let min_x = work.left + margin;
             let max_x = (work.right - vert_w - margin).max(min_x);
             let min_y = work.top + margin;
@@ -225,6 +348,9 @@ pub fn compute_capsule_snap_after_drag(
             }
         }
         None => {
+            // Free placement uses actual release rect so deliberate mid-screen placement stays put.
+            let cx = cur_rect.center_x();
+            let cy = cur_rect.center_y();
             let safe_x = (cx - vert_w / 2).clamp(work.left, (work.right - vert_w).max(work.left));
             let safe_y = (cy - vert_h / 2).clamp(work.top, (work.bottom - vert_h).max(work.top));
             CapsuleSnapOutcome {
@@ -523,7 +649,14 @@ mod tests {
             right: 958,
             bottom: 80,
         };
-        let top_res = compute_capsule_snap_after_drag(near_top, WORK_1080P, 10, 42, 1.0);
+        let top_res = compute_capsule_snap_after_drag_with_velocity(
+            near_top,
+            WORK_1080P,
+            10,
+            42,
+            1.0,
+            (0.0, 0.0),
+        );
         assert_eq!((top_res.phys_w, top_res.phys_h), (58, 38));
         assert_eq!(top_res.vis_y, 10);
         assert!(matches!(
@@ -541,7 +674,14 @@ mod tests {
             right: 938,
             bottom: 438,
         };
-        let free_res = compute_capsule_snap_after_drag(middle, WORK_1080P, 10, 42, 1.0);
+        let free_res = compute_capsule_snap_after_drag_with_velocity(
+            middle,
+            WORK_1080P,
+            10,
+            42,
+            1.0,
+            (0.0, 0.0),
+        );
         assert_eq!((free_res.phys_w, free_res.phys_h), (38, 58));
         assert!(matches!(free_res.placement, CapsulePlacement::Free { .. }));
 
@@ -552,7 +692,14 @@ mod tests {
             right: 62,
             bottom: 358,
         };
-        let left_res = compute_capsule_snap_after_drag(near_left, WORK_1080P, 10, 42, 1.0);
+        let left_res = compute_capsule_snap_after_drag_with_velocity(
+            near_left,
+            WORK_1080P,
+            10,
+            42,
+            1.0,
+            (0.0, 0.0),
+        );
         assert_eq!((left_res.phys_w, left_res.phys_h), (38, 58));
         assert_eq!(left_res.vis_x, 10);
         assert!(matches!(
@@ -570,7 +717,14 @@ mod tests {
             right: 1898,
             bottom: 358,
         };
-        let right_res = compute_capsule_snap_after_drag(near_right, WORK_1080P, 10, 42, 1.0);
+        let right_res = compute_capsule_snap_after_drag_with_velocity(
+            near_right,
+            WORK_1080P,
+            10,
+            42,
+            1.0,
+            (0.0, 0.0),
+        );
         assert_eq!((right_res.phys_w, right_res.phys_h), (38, 58));
         assert_eq!(right_res.vis_x, 1920 - 38 - 10);
         assert!(matches!(
@@ -636,6 +790,137 @@ mod tests {
                 edge: DockEdge::Top,
                 anchor_center: Some(940),
             }
+        );
+    }
+
+    #[test]
+    fn snap_to_physical_px_aligns_fractional_hidpi_coordinates() {
+        // 125% (1.25x): 10.3 * 1.25 = 12.875 -> rounds to 13 physical px -> 10.4 logical px.
+        let s125 = snap_to_physical_px(10.3, 1.25);
+        assert!((s125 * 1.25 - 13.0).abs() < 1e-4);
+
+        // 150% (1.5x): 10.1 * 1.5 = 15.15 -> rounds to 15 physical px -> 10.0 logical px.
+        let s150 = snap_to_physical_px(10.1, 1.5);
+        assert!((s150 * 1.5 - 15.0).abs() < 1e-4);
+
+        // 200% (2.0x): 10.26 * 2.0 = 20.52 -> rounds to 21 physical px -> 10.5 logical px.
+        let s200 = snap_to_physical_px(10.26, 2.0);
+        assert!((s200 - 10.5).abs() < 1e-4);
+
+        assert_eq!(snap_to_physical_px(f32::NAN, 1.5), 0.0);
+    }
+
+    #[test]
+    fn velocity_projection_flicks_capsule_to_left_right_and_top_edges() {
+        // 1. Released 180px away from left edge, flicked leftward -> magnetically snaps Left.
+        let left_mid = ScreenRect {
+            left: 180,
+            top: 400,
+            right: 218,
+            bottom: 458,
+        };
+        let left_snap = compute_capsule_snap_after_drag_with_velocity(
+            left_mid,
+            WORK_1080P,
+            10,
+            42,
+            1.0,
+            (-1200.0, 0.0),
+        );
+        assert!(matches!(
+            left_snap.placement,
+            CapsulePlacement::Docked {
+                edge: DockEdge::Left,
+                ..
+            }
+        ));
+        assert_eq!(left_snap.vis_x, 10);
+
+        // 2. Released 180px from right edge, flicked rightward -> magnetically snaps Right.
+        let right_mid = ScreenRect {
+            left: 1700,
+            top: 400,
+            right: 1738,
+            bottom: 458,
+        };
+        let right_snap = compute_capsule_snap_after_drag_with_velocity(
+            right_mid,
+            WORK_1080P,
+            10,
+            42,
+            1.0,
+            (1300.0, 0.0),
+        );
+        assert!(matches!(
+            right_snap.placement,
+            CapsulePlacement::Docked {
+                edge: DockEdge::Right,
+                ..
+            }
+        ));
+        assert_eq!(right_snap.vis_x, 1920 - 38 - 10);
+
+        // 3. Released 160px below top edge, flicked upward -> magnetically snaps horizontally Top.
+        let top_mid = ScreenRect {
+            left: 900,
+            top: 160,
+            right: 938,
+            bottom: 218,
+        };
+        let top_snap = compute_capsule_snap_after_drag_with_velocity(
+            top_mid,
+            WORK_1080P,
+            10,
+            42,
+            1.0,
+            (0.0, -1100.0),
+        );
+        assert!(matches!(
+            top_snap.placement,
+            CapsulePlacement::Docked {
+                edge: DockEdge::Top,
+                ..
+            }
+        ));
+        assert_eq!((top_snap.phys_w, top_snap.phys_h), (58, 38));
+
+        // 4. Slow deliberate placement in middle -> stays Free at exact drop coordinates.
+        let slow_free = compute_capsule_snap_after_drag_with_velocity(
+            left_mid,
+            WORK_1080P,
+            10,
+            42,
+            1.0,
+            (-120.0, 40.0),
+        );
+        assert_eq!(
+            slow_free.placement,
+            CapsulePlacement::Free {
+                vis_x: 180,
+                vis_y: 400
+            }
+        );
+    }
+
+    #[test]
+    fn drag_velocity_tracker_computes_recent_speed_and_clears_after_pause() {
+        let mut tracker = DragVelocityTracker::new();
+        let t0 = Instant::now();
+        tracker.record((500, 300), t0);
+        tracker.record((460, 300), t0 + Duration::from_millis(20));
+        tracker.record((400, 300), t0 + Duration::from_millis(40));
+
+        let (vx, vy) = tracker.velocity_px_per_sec(t0 + Duration::from_millis(45));
+        assert!(
+            vx < -2000.0 && vx > -3000.0,
+            "expected ~-2500 px/s, got {vx}"
+        );
+        assert!(vy.abs() < 1.0);
+
+        // Pausing for > 110ms before release zeroes release velocity cleanly.
+        assert_eq!(
+            tracker.velocity_px_per_sec(t0 + Duration::from_millis(200)),
+            (0.0, 0.0)
         );
     }
 }
