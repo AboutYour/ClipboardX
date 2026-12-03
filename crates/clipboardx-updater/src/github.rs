@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use clipboardx_model::{UpdateChannel, UpdateClient, UpdateReleaseInfo, UpdaterError};
 use serde::Deserialize;
+use ureq::ResponseExt;
 
-use crate::http::{format_reqwest_error, send_get_with_fallback};
+use crate::http::{format_http_error, send_get_with_fallback};
 use crate::manifest::{
     DEFAULT_RELEASE_PUBLIC_KEY_HEX, RELEASE_MANIFEST_ASSET_NAME, SignedUpdateManifest,
     canonical_asset_signing_bytes, current_platform_key, is_newer_semver, verify_ed25519_hex,
@@ -152,8 +153,9 @@ impl GitHubUpdateClient {
             &api_url,
             Some("application/vnd.github+json"),
         )?
-        .json()
-        .map_err(|err| UpdaterError::Network(format_reqwest_error(&err)))?;
+        .body_mut()
+        .read_json()
+        .map_err(|err| UpdaterError::Network(format_http_error(&err)))?;
 
         for rel in releases {
             if rel.draft {
@@ -181,8 +183,9 @@ impl GitHubUpdateClient {
                 &manifest_asset.browser_download_url,
                 None,
             )?
-            .text()
-            .map_err(|err| UpdaterError::Network(format_reqwest_error(&err)))?;
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| UpdaterError::Network(format_http_error(&err)))?;
 
             if let Some(mut verified) = self.evaluate_manifest_json(&manifest_json, channel)? {
                 if rel.html_url.starts_with("https://") {
@@ -215,7 +218,7 @@ impl GitHubUpdateClient {
             DEFAULT_GITHUB_LATEST_WEB_URL,
             Some("text/html"),
         )?;
-        let final_url = resp.url().as_str().to_owned();
+        let final_url = resp.get_uri().to_string();
         let Some(tag_name) = extract_release_tag_from_url(&final_url) else {
             return Ok(None);
         };
@@ -225,14 +228,16 @@ impl GitHubUpdateClient {
 
         let manifest_url =
             format!("{DEFAULT_GITHUB_DOWNLOAD_BASE_URL}/{tag_name}/{RELEASE_MANIFEST_ASSET_NAME}");
-        let manifest_resp = match send_get_with_fallback(timeout, user_agent, &manifest_url, None) {
-            Ok(r) => r,
-            Err(UpdaterError::Network(msg)) if msg == "HTTP 404" => return Ok(None),
-            Err(err) => return Err(err),
-        };
+        let mut manifest_resp =
+            match send_get_with_fallback(timeout, user_agent, &manifest_url, None) {
+                Ok(r) => r,
+                Err(UpdaterError::Network(msg)) if msg == "HTTP 404" => return Ok(None),
+                Err(err) => return Err(err),
+            };
         let manifest_json = manifest_resp
-            .text()
-            .map_err(|err| UpdaterError::Network(format_reqwest_error(&err)))?;
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| UpdaterError::Network(format_http_error(&err)))?;
 
         self.evaluate_manifest_json(&manifest_json, channel)
     }

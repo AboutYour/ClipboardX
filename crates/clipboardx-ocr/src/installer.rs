@@ -2,9 +2,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use clipboardx_model::OcrError;
 use sha2::{Digest, Sha256};
+use ureq::tls::{RootCerts, TlsConfig};
+use ureq::{Agent, Error as UreqError, Proxy};
 use zip::ZipArchive;
 
 use crate::plugin::{JsonRpcOcrProvider, OcrPluginManifest, OcrPluginProtocol};
@@ -156,31 +159,24 @@ impl OcrPluginManager {
 
         on_progress(0, None, "connecting");
 
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .map_err(|err| OcrError::PluginInvalid(format!("build HTTP client failed: {err}")))?;
+        let agent = build_http_agent(Duration::from_secs(15), Duration::from_secs(120), None);
+        let mut resp = agent.get(trimmed_url).call().map_err(|err| match err {
+            UreqError::StatusCode(code) => {
+                OcrError::PluginInvalid(format!("plugin download HTTP status {code}"))
+            }
+            other => OcrError::PluginInvalid(format!("download plugin failed: {other}")),
+        })?;
 
-        let mut resp = client
-            .get(trimmed_url)
-            .send()
-            .map_err(|err| OcrError::PluginInvalid(format!("download plugin failed: {err}")))?;
-        if !resp.status().is_success() {
-            return Err(OcrError::PluginInvalid(format!(
-                "plugin download HTTP status {}",
-                resp.status()
-            )));
-        }
-
-        let total_bytes = resp.content_length();
+        let total_bytes = resp.body().content_length();
         let mut downloaded = 0u64;
         {
             use std::io::Write;
+            let mut reader = resp.body_mut().as_reader();
             let mut out = File::create(&tmp_zip)
                 .map_err(|err| OcrError::PluginInvalid(format!("create temp zip failed: {err}")))?;
             let mut buf = [0u8; 16 * 1024];
             loop {
-                let n = resp.read(&mut buf).map_err(|err| {
+                let n = reader.read(&mut buf).map_err(|err| {
                     OcrError::PluginInvalid(format!("read download stream failed: {err}"))
                 })?;
                 if n == 0 {
@@ -243,19 +239,18 @@ impl OcrPluginManager {
             .plugins_dir
             .join(format!(".rapidocr_download_{}.tmp", std::process::id()));
 
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(300))
-            .user_agent("ClipboardX-OCR-Installer/0.1")
-            .build()
-            .map_err(|err| OcrError::PluginInvalid(format!("build HTTP client failed: {err}")))?;
+        let agent = build_http_agent(
+            Duration::from_secs(15),
+            Duration::from_secs(300),
+            Some("ClipboardX-OCR-Installer/0.1"),
+        );
 
         let mut last_err = String::new();
         let mut downloaded_ok = false;
 
         for url in &candidate_urls {
             on_progress(0, None, "connecting");
-            match stream_download_to_file(&client, url, &tmp_archive, &mut on_progress) {
+            match stream_download_to_file(&agent, url, &tmp_archive, &mut on_progress) {
                 Ok(total) => {
                     on_progress(total, Some(total), "verifying");
                     if is_7z_archive(&tmp_archive)? || is_zip_archive(&tmp_archive)? {
@@ -294,22 +289,16 @@ impl OcrPluginManager {
         mut on_progress: impl FnMut(u64, Option<u64>, &'static str),
     ) -> Result<InstalledOcrPlugin, OcrError> {
         on_progress(0, None, "connecting");
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|err| OcrError::PluginInvalid(format!("build HTTP client failed: {err}")))?;
+        let agent = build_http_agent(Duration::from_secs(10), Duration::from_secs(20), None);
 
-        let resp = client.get(manifest_url).send().map_err(|err| {
-            OcrError::PluginInvalid(format!("rapidocr manifest request failed: {err}"))
+        let mut resp = agent.get(manifest_url).call().map_err(|err| match err {
+            UreqError::StatusCode(code) => {
+                OcrError::PluginInvalid(format!("rapidocr manifest unavailable (HTTP {code})"))
+            }
+            other => OcrError::PluginInvalid(format!("rapidocr manifest request failed: {other}")),
         })?;
-        if !resp.status().is_success() {
-            return Err(OcrError::PluginInvalid(format!(
-                "rapidocr manifest unavailable (HTTP {})",
-                resp.status().as_u16()
-            )));
-        }
 
-        let manifest_json: serde_json::Value = resp.json().map_err(|err| {
+        let manifest_json: serde_json::Value = resp.body_mut().read_json().map_err(|err| {
             OcrError::PluginInvalid(format!("invalid rapidocr manifest JSON: {err}"))
         })?;
         let target_key = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
@@ -518,26 +507,44 @@ fn validate_plugin_id(id: &str) -> Result<(), OcrError> {
     Ok(())
 }
 
+fn build_http_agent(
+    connect_timeout: Duration,
+    total_timeout: Duration,
+    user_agent: Option<&str>,
+) -> Agent {
+    let tls_config = TlsConfig::builder()
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    let mut builder = Agent::config_builder()
+        .https_only(true)
+        .timeout_connect(Some(connect_timeout))
+        .timeout_global(Some(total_timeout))
+        .tls_config(tls_config)
+        .proxy(Proxy::try_from_env());
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    builder.build().into()
+}
+
 fn stream_download_to_file(
-    client: &reqwest::blocking::Client,
+    agent: &Agent,
     url: &str,
     dest: &Path,
     on_progress: &mut impl FnMut(u64, Option<u64>, &'static str),
 ) -> Result<u64, String> {
     use std::io::Write;
-    let mut resp = client
-        .get(url)
-        .send()
-        .map_err(|err| format!("request {url} failed: {err}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} from {url}", resp.status().as_u16()));
-    }
-    let total_bytes = resp.content_length();
+    let mut resp = agent.get(url).call().map_err(|err| match err {
+        UreqError::StatusCode(code) => format!("HTTP {code} from {url}"),
+        other => format!("request {url} failed: {other}"),
+    })?;
+    let total_bytes = resp.body().content_length();
+    let mut reader = resp.body_mut().as_reader();
     let mut out = File::create(dest).map_err(|err| format!("create temp archive: {err}"))?;
     let mut buf = [0u8; 32 * 1024];
     let mut downloaded = 0u64;
     loop {
-        let n = resp
+        let n = reader
             .read(&mut buf)
             .map_err(|err| format!("read stream from {url}: {err}"))?;
         if n == 0 {
@@ -734,5 +741,24 @@ mod tests {
         assert_eq!(mgr.list_installed().map(|v| v.len()).unwrap_or(99), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_install_rejects_non_https_and_invalid_sha256_before_network() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx_plugin_validation_test_{}",
+            std::process::id()
+        ));
+        let mgr = OcrPluginManager::new(dir);
+
+        let valid_sha = "a".repeat(64);
+        assert!(
+            mgr.install_from_url("http://example.com/plugin.zip", &valid_sha)
+                .is_err()
+        );
+        assert!(
+            mgr.install_from_url("https://example.com/plugin.zip", "not-a-sha256")
+                .is_err()
+        );
     }
 }

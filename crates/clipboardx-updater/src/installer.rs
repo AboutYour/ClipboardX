@@ -19,6 +19,27 @@ pub fn download_and_verify_release(
     platform_key: &str,
     executable_name: &str,
 ) -> Result<PathBuf, UpdaterError> {
+    download_and_verify_release_with_progress(
+        info,
+        staging_dir,
+        public_key_hex,
+        platform_key,
+        executable_name,
+        |_, _| {},
+    )
+}
+
+/// Downloads a release artifact over HTTPS while streaming `(downloaded_bytes, total_bytes)`
+/// progress updates, verifies SHA-256 and Ed25519 signature, extracts `.zip` archives if needed,
+/// and returns the verified staged binary path.
+pub fn download_and_verify_release_with_progress(
+    info: &UpdateReleaseInfo,
+    staging_dir: &Path,
+    public_key_hex: &str,
+    platform_key: &str,
+    executable_name: &str,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, UpdaterError> {
     if !info
         .download_url
         .trim()
@@ -46,10 +67,13 @@ pub fn download_and_verify_release(
         None,
     )?;
 
+    let total_bytes = response.body().content_length();
+    let mut reader = response.body_mut().as_reader();
     let mut out = File::create(&part_path).map_err(|err| UpdaterError::Install(err.to_string()))?;
     let mut buf = [0u8; 16 * 1024];
+    let mut downloaded = 0u64;
     loop {
-        let read = response
+        let read = reader
             .read(&mut buf)
             .map_err(|err| UpdaterError::Network(err.to_string()))?;
         if read == 0 {
@@ -57,6 +81,8 @@ pub fn download_and_verify_release(
         }
         out.write_all(&buf[..read])
             .map_err(|err| UpdaterError::Install(err.to_string()))?;
+        downloaded = downloaded.saturating_add(read as u64);
+        on_progress(downloaded, total_bytes);
     }
     out.flush()
         .map_err(|err| UpdaterError::Install(err.to_string()))?;

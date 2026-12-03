@@ -67,8 +67,8 @@ image = { version = "0.25.10", default-features = false, features = [
     "webp",
     "bmp",
     "gif",
-    "tiff",
 ] }
+mimalloc = { version = "0.1", default-features = false }
 
 # Platform Native Bridges
 keyring = "4.2.0"
@@ -110,15 +110,12 @@ toml = "1.2.2"
 rust-i18n = "4.2.4"
 
 # On-demand Network & Archive (Plugins / .cbx / Updater)
-reqwest = { version = "0.12", default-features = false, features = [
-    "rustls-tls",
-    "rustls-tls-native-roots",
-    "system-proxy",
-    "http2",
-    "charset",
+ureq = { version = "3.5", default-features = false, features = [
+    "rustls",
+    "platform-verifier",
+    "win-system-proxy",
     "json",
-    "stream",
-    "blocking",
+    "gzip",
 ] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
@@ -128,7 +125,29 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 opt-level = 2
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
+opt-level = "z"
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.rusqlite]
+opt-level = 3
+
+[profile.release.package.sqlite3mc-src]
+opt-level = 3
+
+[profile.release.package.nucleo-matcher]
 opt-level = 3
