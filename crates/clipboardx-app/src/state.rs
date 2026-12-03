@@ -148,11 +148,15 @@ impl ModalDialogGuard {
 
 impl Drop for ModalDialogGuard {
     fn drop(&mut self) {
-        let _ = self
-            .depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(1))
-            });
+        let mut cur = self.depth.load(Ordering::Acquire);
+        while let Err(next) = self.depth.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            cur = next;
+        }
     }
 }
 
