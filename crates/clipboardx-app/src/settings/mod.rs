@@ -1869,7 +1869,7 @@ impl SettingsView {
                     ),
             )
             .child(section_header(
-                "自动淘汰策略（置顶与保险箱豁免）",
+                &t!("settings.storage.retention_title"),
                 Some(
                     div()
                         .id("settings-prune-now")

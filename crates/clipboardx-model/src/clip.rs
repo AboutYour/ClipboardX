@@ -138,14 +138,14 @@ pub enum FilterTab {
     Code,
     Color,
     Files,
-    Pinned,
+    Favorites,
 }
 
 impl FilterTab {
     /// Full filter tab list for the dual-pane layout.
     pub const ALL_FULL: &'static [Self] = &[
         Self::All,
-        Self::Pinned,
+        Self::Favorites,
         Self::Accounts,
         Self::Text,
         Self::Image,
@@ -157,7 +157,7 @@ impl FilterTab {
     /// Compact filter tab list for the slim and default tab strip.
     pub const ALL_SLIM: &'static [Self] = &[
         Self::All,
-        Self::Pinned,
+        Self::Favorites,
         Self::Accounts,
         Self::Text,
         Self::Image,
@@ -173,7 +173,7 @@ impl FilterTab {
             Self::Code => "filter.code",
             Self::Color => "filter.color",
             Self::Files => "filter.files",
-            Self::Pinned => "filter.pinned",
+            Self::Favorites => "filter.favorites",
         }
     }
 }
@@ -309,7 +309,7 @@ mod tests {
     fn filter_tabs_cover_full_and_slim_modes() {
         assert_eq!(FilterTab::ALL_FULL.len(), 8);
         assert_eq!(FilterTab::ALL_SLIM.len(), 6);
-        assert_eq!(FilterTab::ALL_FULL[1], FilterTab::Pinned);
-        assert_eq!(FilterTab::ALL_SLIM[1], FilterTab::Pinned);
+        assert_eq!(FilterTab::ALL_FULL[1], FilterTab::Favorites);
+        assert_eq!(FilterTab::ALL_SLIM[1], FilterTab::Favorites);
     }
 }

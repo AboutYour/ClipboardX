@@ -2401,12 +2401,16 @@ impl HistoryPanel {
                         ))
                     })
                     .child(ctx_menu_item(
-                        "ctx-pin",
-                        IconName::Pin,
-                        &if is_pinned {
-                            t!("context_menu.unpin")
+                        "ctx-favorite",
+                        if is_pinned {
+                            IconName::StarOff
                         } else {
-                            t!("context_menu.pin")
+                            IconName::Star
+                        },
+                        &if is_pinned {
+                            t!("context_menu.unfavorite")
+                        } else {
+                            t!("context_menu.favorite")
                         },
                         palette.text_primary,
                         palette,
@@ -3890,7 +3894,7 @@ fn render_clip_row(
                                 .gap(px(4.0))
                                 .min_w_0()
                                 .when(is_pinned, |el| {
-                                    el.child(kit_icon(IconName::Pin, 9.5, palette.accent_blue))
+                                    el.child(kit_icon(IconName::StarFill, 9.5, palette.accent_amber))
                                 })
                                 .child(title_div),
                         )

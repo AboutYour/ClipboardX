@@ -217,11 +217,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Generate release notes
+        run: |
+          python3 .github/scripts/generate_release_notes.py \
+            "${{ github.ref_name }}" \
+            "${{ github.repository }}" \
+            "release_notes.md" \
+            "manifest_notes.txt"
+          cat release_notes.md
 
       - name: Generate SHA-256 checksums
         run: |
@@ -240,16 +251,18 @@ jobs:
             exit 0
           fi
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          MANIFEST_NOTES=$(cat manifest_notes.txt)
           cargo run --release -p clipboardx-updater --example sign_manifest -- \
             "${{ github.ref_name }}" \
             "${{ github.repository }}" \
             "artifacts" \
             "$PUBLISHED_AT" \
-            "ClipboardX ${{ github.ref_name }} release"
+            "$MANIFEST_NOTES"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           draft: false
-          generate_release_notes: true
+          body_path: release_notes.md
+          generate_release_notes: false
           files: artifacts/*

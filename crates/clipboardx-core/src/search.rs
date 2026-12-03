@@ -15,6 +15,16 @@ pub struct ParsedQuery {
     pub free_text: String,
 }
 
+impl ParsedQuery {
+    /// Returns whether the user entered any active search keyword, regex, or filter prefix.
+    pub fn has_filters(&self) -> bool {
+        self.type_filter.is_some()
+            || self.app_filter.is_some()
+            || self.regex_pattern.is_some()
+            || !self.free_text.is_empty()
+    }
+}
+
 /// Parses optional search prefixes (`type:image`, `app:editor`, `/regex/`) out of `raw`.
 pub fn parse_query(raw: &str) -> ParsedQuery {
     let trimmed = raw.trim();
@@ -39,7 +49,9 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
                 "code" | "json" | "jwt" => type_filter = Some(FilterTab::Code),
                 "color" | "hex" => type_filter = Some(FilterTab::Color),
                 "files" | "file" | "dir" => type_filter = Some(FilterTab::Files),
-                "pinned" | "pin" => type_filter = Some(FilterTab::Pinned),
+                "favorites" | "favorite" | "fav" | "star" | "starred" => {
+                    type_filter = Some(FilterTab::Favorites)
+                }
                 "account" | "accounts" | "vault" => type_filter = Some(FilterTab::Accounts),
                 _ => free_tokens.push(token),
             }
@@ -227,8 +239,7 @@ pub fn filter_and_rank_candidates(
                 fs
             };
 
-            let pin_boost = if cand.summary.is_pinned { 10_000 } else { 0 };
-            Some((pin_boost + base_score, cand.summary))
+            Some((base_score, cand.summary))
         })
         .collect();
 
@@ -370,7 +381,7 @@ fn matches_filter_tab(item: &ClipSummary, tab: FilterTab) -> bool {
         ),
         FilterTab::Color => item.subtype == SmartSubtype::Color,
         FilterTab::Files => item.kind == ClipKind::Files,
-        FilterTab::Pinned => item.is_pinned,
+        FilterTab::Favorites => item.is_pinned,
     }
 }
 
@@ -417,6 +428,13 @@ mod tests {
         let q2 = parse_query("/^#[0-9a-fA-F]{6}$/");
         assert_eq!(q2.regex_pattern.as_deref(), Some("^#[0-9a-fA-F]{6}$"));
         assert!(q2.free_text.is_empty());
+
+        for alias in ["type:favorites", "type:favorite", "type:fav", "type:star", "type:starred"] {
+            let q_fav = parse_query(alias);
+            assert_eq!(q_fav.type_filter, Some(FilterTab::Favorites));
+            assert!(q_fav.has_filters());
+        }
+        assert!(!parse_query("   ").has_filters());
     }
 
     #[test]

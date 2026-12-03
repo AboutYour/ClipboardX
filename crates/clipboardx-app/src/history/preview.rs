@@ -2185,7 +2185,7 @@ fn render_clean_action_bar(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .id("preview-act-pin")
+                        .id("preview-act-favorite")
                         .cursor_pointer()
                         .px(px(7.0))
                         .py(px(4.0))
@@ -2194,15 +2194,15 @@ fn render_clean_action_bar(
                         .text_size(px(11.0))
                         .line_height(px(14.0))
                         .text_color(if is_pinned {
-                            palette.accent_blue
+                            palette.accent_amber
                         } else {
                             palette.text_muted
                         })
                         .on_click(move |_, _, _| on_pin(id))
                         .child(if is_pinned {
-                            t!("footer.pinned_state").to_string()
+                            t!("footer.favorited_state").to_string()
                         } else {
-                            t!("footer.pin").to_string()
+                            t!("footer.favorite").to_string()
                         }),
                 )
                 .child(

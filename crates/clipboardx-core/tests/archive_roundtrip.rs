@@ -178,9 +178,9 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
     assert_eq!(import_stats.vault_imported, 1);
 
     let dst_svc = ClipboardService::new(dst_history.clone());
-    let imported_items = match dst_svc.query_summaries(FilterTab::Pinned, None, "", 10) {
+    let imported_items = match dst_svc.query_summaries(FilterTab::Favorites, None, "", 10) {
         Ok(v) => v,
-        Err(err) => panic!("query pinned: {err}"),
+        Err(err) => panic!("query favorites: {err}"),
     };
     assert_eq!(imported_items.len(), 1);
     assert_eq!(imported_items[0].alias, "Brand Color");

@@ -6,7 +6,7 @@ pub enum ShortcutAction {
     PasteOrAutofill,
     PastePlainOrPasswordOnly,
     QuickPasteIndex(u8), // 1..=9
-    TogglePin,
+    ToggleFavorite,
     MoveToGroup,
     EditAlias,
     NewVaultEntry,
