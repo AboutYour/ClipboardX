@@ -376,8 +376,8 @@ fn decode_ditto_payload(
 
 fn decode_utf16le_nul(bytes: &[u8]) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(chunk);
         if u == 0 {
             break;
         }
@@ -406,8 +406,8 @@ fn decode_cf_hdrop(bytes: &[u8]) -> Vec<String> {
 
     if is_wide {
         let mut current = Vec::new();
-        for chunk in tail.chunks_exact(2) {
-            let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for &chunk in tail.as_chunks::<2>().0 {
+            let u = u16::from_le_bytes(chunk);
             if u == 0 {
                 if current.is_empty() {
                     break;

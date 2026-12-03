@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::io::Cursor;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,15 +22,26 @@ use sha2::{Digest, Sha256};
 use crate::ffi;
 use crate::privacy::{CaptureGate, SelfWriteSuppressor};
 
+enum WatcherBackend {
+    Native(WatcherShutdown),
+    #[cfg(target_os = "linux")]
+    WaylandPolling(Arc<AtomicBool>),
+}
+
 /// Guard handle that stops the background clipboard watcher when dropped.
 pub struct ClipboardWatcherHandle {
-    shutdown: Option<WatcherShutdown>,
+    backend: Option<WatcherBackend>,
 }
 
 impl Drop for ClipboardWatcherHandle {
     fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            shutdown.stop();
+        match self.backend.take() {
+            Some(WatcherBackend::Native(shutdown)) => shutdown.stop(),
+            #[cfg(target_os = "linux")]
+            Some(WatcherBackend::WaylandPolling(stop_flag)) => {
+                stop_flag.store(true, Ordering::Release);
+            }
+            None => {}
         }
     }
 }
@@ -81,6 +96,13 @@ pub fn start_clipboard_watcher(
     suppressor: SelfWriteSuppressor,
     on_event: ClipboardEventHandler,
 ) -> Result<ClipboardWatcherHandle, PlatformError> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Ok(initial_ctx) = ClipboardContext::new()
+    {
+        return start_wayland_polling_watcher(initial_ctx, gate, suppressor, on_event);
+    }
+
     let mut watcher = ClipboardWatcherContext::new()
         .map_err(|err| PlatformError::Clipboard(format!("init clipboard watcher failed: {err}")))?;
     let shutdown = watcher.get_shutdown_channel();
@@ -98,8 +120,140 @@ pub fn start_clipboard_watcher(
         .map_err(|err| PlatformError::Clipboard(format!("spawn watcher thread failed: {err}")))?;
 
     Ok(ClipboardWatcherHandle {
-        shutdown: Some(shutdown),
+        backend: Some(WatcherBackend::Native(shutdown)),
     })
+}
+
+/// On Linux Wayland (`wlr-data-control` / `ext-data-control`), `clipboard-rs`'s built-in watcher
+/// only compares MIME type lists and plain text, which misses consecutive copies of different
+/// `image/png` images or `text/uri-list` file selections. This watcher hashes the raw bytes of
+/// offered payload formats (without decoding PNG pixels) to reliably detect every change.
+#[cfg(target_os = "linux")]
+fn start_wayland_polling_watcher(
+    initial_ctx: ClipboardContext,
+    gate: CaptureGate,
+    suppressor: SelfWriteSuppressor,
+    on_event: ClipboardEventHandler,
+) -> Result<ClipboardWatcherHandle, PlatformError> {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop_flag);
+    let mut handler = HandlerAdapter {
+        gate,
+        suppressor,
+        on_event,
+    };
+
+    thread::Builder::new()
+        .name("clipboardx-wayland-watcher".to_owned())
+        .spawn(move || {
+            const POLL_INTERVAL_MS: u64 = 350;
+            const SLEEP_SLICE_MS: u64 = 50;
+
+            let mut last_fp = probe_wayland_fingerprint(&initial_ctx);
+            drop(initial_ctx);
+
+            while !stop_worker.load(Ordering::Acquire) {
+                let mut slept = 0u64;
+                while slept < POLL_INTERVAL_MS {
+                    if stop_worker.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(SLEEP_SLICE_MS));
+                    slept += SLEEP_SLICE_MS;
+                }
+
+                let Ok(ctx) = ClipboardContext::new() else {
+                    continue;
+                };
+                let next_fp = probe_wayland_fingerprint(&ctx);
+                if next_fp != last_fp {
+                    last_fp = next_fp;
+                    if last_fp.is_some() {
+                        handler.on_clipboard_change();
+                    }
+                }
+            }
+        })
+        .map_err(|err| {
+            PlatformError::Clipboard(format!("spawn wayland watcher thread failed: {err}"))
+        })?;
+
+    Ok(ClipboardWatcherHandle {
+        backend: Some(WatcherBackend::WaylandPolling(stop_flag)),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn probe_wayland_fingerprint(ctx: &ClipboardContext) -> Option<[u8; 32]> {
+    let formats = ctx.available_formats().ok()?;
+    if formats.is_empty() {
+        return None;
+    }
+
+    let probe_mimes = collect_probe_mimes(&formats);
+    let mut owned_buffers: Vec<(&'static str, Vec<u8>)> = Vec::with_capacity(probe_mimes.len());
+    for mime in probe_mimes {
+        let bytes = if mime == "text/plain" {
+            ctx.get_text().ok().map(String::into_bytes)
+        } else {
+            ctx.get_buffer(mime).ok()
+        };
+        if let Some(data) = bytes {
+            owned_buffers.push((mime, data));
+        }
+    }
+
+    let borrowed: Vec<(&str, &[u8])> = owned_buffers
+        .iter()
+        .map(|(mime, data)| (*mime, data.as_slice()))
+        .collect();
+    compute_probe_fingerprint(&formats, &borrowed)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn collect_probe_mimes(formats: &[String]) -> Vec<&'static str> {
+    let mut selected = Vec::with_capacity(5);
+    if formats.iter().any(|f| f == "text/uri-list") {
+        selected.push("text/uri-list");
+    }
+    if formats.iter().any(|f| f.starts_with("text/plain")) {
+        selected.push("text/plain");
+    }
+    if formats.iter().any(|f| f == "text/html") {
+        selected.push("text/html");
+    }
+    if formats.iter().any(|f| f == "text/rtf") {
+        selected.push("text/rtf");
+    }
+    if formats.iter().any(|f| f == "image/png") {
+        selected.push("image/png");
+    }
+    selected
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_probe_fingerprint(formats: &[String], buffers: &[(&str, &[u8])]) -> Option<[u8; 32]> {
+    if formats.is_empty() {
+        return None;
+    }
+    let mut sorted_formats: Vec<&str> = formats.iter().map(String::as_str).collect();
+    sorted_formats.sort_unstable();
+    sorted_formats.dedup();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"formats:");
+    for fmt in sorted_formats {
+        hasher.update((fmt.len() as u64).to_le_bytes());
+        hasher.update(fmt.as_bytes());
+    }
+    hasher.update(b"payloads:");
+    for (mime, bytes) in buffers {
+        hasher.update((mime.len() as u64).to_le_bytes());
+        hasher.update(mime.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    Some(hasher.finalize().into())
 }
 
 pub fn read_payload_snapshot() -> Result<Option<ClipboardPayload>, PlatformError> {
@@ -294,5 +448,51 @@ mod tests {
             Some("<img src='x'>"),
             None
         ));
+    }
+
+    #[test]
+    fn wayland_fingerprint_detects_consecutive_different_png_images() {
+        let formats = vec!["image/png".to_owned()];
+        assert_eq!(collect_probe_mimes(&formats), vec!["image/png"]);
+
+        let png_a = b"\x89PNG\r\n\x1a\nfirst-screenshot-bytes";
+        let png_b = b"\x89PNG\r\n\x1a\nsecond-screenshot-bytes";
+
+        let fp_a1 = compute_probe_fingerprint(&formats, &[("image/png", png_a)]);
+        let fp_a2 = compute_probe_fingerprint(&formats, &[("image/png", png_a)]);
+        let fp_b = compute_probe_fingerprint(&formats, &[("image/png", png_b)]);
+
+        assert!(fp_a1.is_some());
+        assert_eq!(fp_a1, fp_a2);
+        assert_ne!(fp_a1, fp_b);
+    }
+
+    #[test]
+    fn wayland_fingerprint_detects_consecutive_different_files_and_rich_text() {
+        let file_formats = vec!["text/uri-list".to_owned()];
+        let f1 =
+            compute_probe_fingerprint(&file_formats, &[("text/uri-list", b"file:///tmp/a.png")]);
+        let f2 =
+            compute_probe_fingerprint(&file_formats, &[("text/uri-list", b"file:///tmp/b.png")]);
+        assert_ne!(f1, f2);
+
+        let rich_formats = vec![
+            "text/plain;charset=utf-8".to_owned(),
+            "text/html".to_owned(),
+        ];
+        assert_eq!(
+            collect_probe_mimes(&rich_formats),
+            vec!["text/plain", "text/html"]
+        );
+        let r1 = compute_probe_fingerprint(
+            &rich_formats,
+            &[("text/plain", b"hello"), ("text/html", b"<b>hello</b>")],
+        );
+        let r2 = compute_probe_fingerprint(
+            &rich_formats,
+            &[("text/plain", b"hello"), ("text/html", b"<i>hello</i>")],
+        );
+        assert_ne!(r1, r2);
+        assert!(compute_probe_fingerprint(&[], &[]).is_none());
     }
 }
