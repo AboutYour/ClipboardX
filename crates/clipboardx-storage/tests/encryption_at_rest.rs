@@ -162,3 +162,73 @@ fn deduplication_and_retention_exempt_pinned_items() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn retention_zero_disables_day_and_item_pruning() {
+    let dir = temp_dir("retention_zero").unwrap();
+    let db_path = dir.join("history.db");
+    let keys = CryptoKeys::derive_from_master(&[0x66u8; 32]).unwrap();
+    let blobs = BlobStore::new(dir.join("blobs"), keys.blob_key.clone()).unwrap();
+    let store = HistoryStore::open(&db_path, &keys.db_key_hex, blobs).unwrap();
+
+    for idx in 0..3u64 {
+        let text = format!("item-{idx}");
+        store
+            .upsert_item(&NewClipRecord {
+                content_hash: sha256_hex(text.as_bytes()),
+                kind: ClipKind::Text,
+                subtype: SmartSubtype::Plain,
+                detected_lang: None,
+                preview_text: text.clone(),
+                search_text: text.clone(),
+                pinyin_index: String::new(),
+                payload_inline: Some(text.clone()),
+                blob_ref: None,
+                thumb_ref: None,
+                meta_json: "{}".to_owned(),
+                source_app_name: None,
+                source_app_id: None,
+                byte_size: text.len() as u64,
+                timestamp_ms: 1_000 + (idx as i64) * 1_000,
+            })
+            .unwrap();
+    }
+
+    let far_future = 1_000 + 365 * 86_400_000;
+
+    // 1. Both max_days = 0 and max_items = 0: never prune anything.
+    let never_policy = RetentionPolicy {
+        max_days: 0,
+        max_items: 0,
+        max_item_bytes: 1024 * 1024,
+    };
+    assert_eq!(store.prune_retention(&never_policy, far_future).unwrap(), 0);
+
+    // 2. max_days = 0 with max_items = 2: skip age pruning, only cap by count.
+    let count_only_policy = RetentionPolicy {
+        max_days: 0,
+        max_items: 2,
+        max_item_bytes: 1024 * 1024,
+    };
+    assert_eq!(
+        store
+            .prune_retention(&count_only_policy, far_future)
+            .unwrap(),
+        1
+    );
+
+    // 3. max_days = 30 with max_items = 0: prune old items by age only.
+    let days_only_policy = RetentionPolicy {
+        max_days: 30,
+        max_items: 0,
+        max_item_bytes: 1024 * 1024,
+    };
+    assert_eq!(
+        store
+            .prune_retention(&days_only_policy, far_future)
+            .unwrap(),
+        2
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

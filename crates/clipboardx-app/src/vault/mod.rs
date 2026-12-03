@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use clipboardx_model::{VaultEntry, VaultEntryDraft, VaultEntryId, VaultUnlockPolicy};
+use clipboardx_model::{UiFontScale, VaultEntry, VaultEntryDraft, VaultEntryId, VaultUnlockPolicy};
 use clipboardx_platform::AutofillAction;
 use clipboardx_storage::crypto::generate_strong_password;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -318,6 +318,7 @@ pub fn render_vault_list_row(
     entry: &VaultEntry,
     is_active: bool,
     is_pointer_hovered: bool,
+    font_scale: UiFontScale,
     palette: &ThemePalette,
     actions: VaultRowActions,
 ) -> AnyElement {
@@ -346,7 +347,7 @@ pub fn render_vault_list_row(
     div()
         .id(SharedString::from(format!("vault-row-{}", entry.id.0)))
         .w_full()
-        .h(px(44.0))
+        .h(px(font_scale.list_row_stride()))
         .pb(px(2.0))
         .on_hover(move |hovered, _, cx| {
             if !is_blind_dragging() {
@@ -401,8 +402,8 @@ pub fn render_vault_list_row(
                         .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .line_height(px(15.0))
+                                .text_size(px(font_scale.px(12.0)))
+                                .line_height(px(font_scale.px(15.5)))
                                 .font_weight(if is_active {
                                     FontWeight::MEDIUM
                                 } else {
@@ -414,8 +415,8 @@ pub fn render_vault_list_row(
                         )
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(px(font_scale.px(10.0)))
+                                .line_height(px(font_scale.px(13.0)))
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(subtitle),

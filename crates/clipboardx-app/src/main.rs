@@ -88,6 +88,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             crate::theme::register_embedded_fonts(cx);
+            runtime.init_desktop_integrations();
             ShellController::start(runtime, start_minimized, cx);
         });
 }

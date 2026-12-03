@@ -1,15 +1,18 @@
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use clipboardx_core::detect_default_ditto_db_path;
 use clipboardx_model::{
-    AppConfig, CapsuleExpandTrigger, HotkeyTriggerMode, LayoutSpec, Locale, PasteActionMode,
-    RgbHex, SettingsTab, ThemeId, ThemeMode, UpdateChannel, VaultUnlockPolicy, WindowBlurBehavior,
+    AppConfig, CapsuleExpandTrigger, ClipboardPayload, HotkeyTriggerMode, LayoutSpec, Locale,
+    PasteActionMode, PlatformBridge, RgbHex, SettingsTab, ThemeId, ThemeMode, UiFontScale,
+    UpdateChannel, VaultUnlockPolicy, WindowBlurBehavior,
 };
 use clipboardx_ocr::InstalledOcrPlugin;
 use clipboardx_platform::{
     CapturedHotkeyEvent, DesktopSessionDiagnostics, DesktopSessionKind, HotkeyCaptureGuard,
     is_own_process_foreground, is_reserved_system_hotkey, list_running_desktop_apps,
-    open_external_url, start_hotkey_capture,
+    open_external_url, reveal_file_in_os, start_hotkey_capture,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -30,8 +33,8 @@ const REPO_URL: &str = "https://github.com/GXSZone/ClipboardX";
 const ISSUES_URL: &str = "https://github.com/GXSZone/ClipboardX/issues";
 const NOTICES_URL: &str = "https://github.com/GXSZone/ClipboardX/blob/main/LICENSE-MIT";
 
-const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365];
-const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000];
+const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
+const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000, 0];
 const MAX_MB_OPTIONS: &[u64] = &[10, 20, 50, 100];
 const VAULT_TIMEOUT_OPTIONS: &[u32] = &[5, 15, 30, 60];
 
@@ -39,7 +42,7 @@ type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type SegmentClickHandler = Rc<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App)>;
 
 /// Borderless 680x420 settings center (dark & light tonal hierarchy):
-/// 152px calm left navigation rail + spacious `bg/surface` content pane with soft `bg/window` groups.
+/// 164px calm left navigation rail + spacious `bg/surface` content pane with soft `bg/window` groups.
 pub struct SettingsView {
     runtime: Rc<AppRuntime>,
     on_close: CloseCallback,
@@ -63,6 +66,8 @@ pub struct SettingsView {
     ocr_status: Option<String>,
     cached_total_count: u64,
     cached_storage_usage: StorageBreakdown,
+    cached_ditto_path: Option<PathBuf>,
+    ditto_importing: bool,
     cached_ocr_plugins: Vec<InstalledOcrPlugin>,
     cached_session_diag: DesktopSessionDiagnostics,
     cached_writable_dir: bool,
@@ -164,6 +169,8 @@ impl SettingsView {
             ocr_status: None,
             cached_total_count: 0,
             cached_storage_usage: StorageBreakdown::default(),
+            cached_ditto_path: detect_default_ditto_db_path(),
+            ditto_importing: false,
             cached_ocr_plugins: Vec::new(),
             cached_session_diag,
             cached_writable_dir,
@@ -199,6 +206,7 @@ impl SettingsView {
             SettingsTab::StorageBackup => {
                 self.cached_total_count = self.runtime.service.total_count().unwrap_or(0);
                 self.cached_storage_usage = self.runtime.storage_breakdown();
+                self.cached_ditto_path = detect_default_ditto_db_path();
             }
             SettingsTab::OcrPlugins => {
                 self.cached_ocr_plugins = self.runtime.list_ocr_plugins();
@@ -639,6 +647,70 @@ impl SettingsView {
                         }
                     }
                     cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_ditto_import(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        if self.ditto_importing {
+            return;
+        }
+        self.ditto_importing = true;
+        self.storage_status = Some(t!("settings.storage.ditto_importing").to_string());
+        cx.notify();
+
+        let service = self.runtime.service.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { clipboardx_core::import_ditto_database(service.store(), &path) },
+                )
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ditto_importing = false;
+                match result {
+                    Ok(stats) => {
+                        view.storage_status = Some(
+                            t!(
+                                "settings.storage.ditto_import_ok",
+                                imported = stats.imported_items,
+                                groups = stats.groups_created,
+                                skipped = stats.skipped_duplicates
+                            )
+                            .to_string(),
+                        );
+                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                        view.runtime
+                            .notify_ui(crate::state::UiEvent::HistoryUpdated);
+                    }
+                    Err(err) => {
+                        view.storage_status = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_ditto_import_picker(&mut self, cx: &mut Context<'_, Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from(
+                t!("settings.storage.ditto_choose_prompt").to_string(),
+            )),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    view.run_ditto_import(path, cx);
                 });
             }
         })
@@ -1172,6 +1244,22 @@ impl SettingsView {
                             });
                             cx.notify();
                         }),
+                    ))
+                    .child(clean_toggle_row(
+                        "toggle-hide-fav-all",
+                        &t!("settings.general.hide_favorites_in_all"),
+                        &t!("settings.general.hide_favorites_in_all_sub"),
+                        cfg.hide_favorites_in_all,
+                        palette,
+                        cx.listener({
+                            let rt_hide_fav = Rc::clone(&self.runtime);
+                            move |_, _, _, cx| {
+                                rt_hide_fav.update_config(|c| {
+                                    c.hide_favorites_in_all = !c.hide_favorites_in_all;
+                                });
+                                cx.notify();
+                            }
+                        }),
                     )),
             )
             .into_any_element()
@@ -1303,6 +1391,30 @@ impl SettingsView {
                             )),
                     ),
             )
+            .child(section_header(
+                &t!("settings.appearance.font_scale"),
+                None,
+                palette,
+            ))
+            .child(clean_segment_bar(
+                palette.bg_code,
+                UiFontScale::ALL
+                    .iter()
+                    .copied()
+                    .map(|preset| {
+                        let rt_font = Rc::clone(&self.runtime);
+                        (
+                            t!(preset.i18n_key()).to_string(),
+                            cfg.ui_font_scale == preset,
+                            Rc::new(cx.listener(move |_, _, _, cx| {
+                                rt_font.update_config(|c| c.ui_font_scale = preset);
+                                cx.notify();
+                            })) as SegmentClickHandler,
+                        )
+                    })
+                    .collect(),
+                palette,
+            ))
             .child(soft_group(10.0, 14.0, 8.0, palette).child(clean_toggle_row(
                 "toggle-vibrancy",
                 "系统原生毛玻璃",
@@ -1929,10 +2041,16 @@ impl SettingsView {
                     .child(retention_selector_cell(
                         "ret-days",
                         &t!("settings.storage.keep_days_label"),
-                        &t!(
-                            "settings.storage.keep_days_val",
-                            days = cfg.retention.max_days
-                        ),
+                        &if cfg.retention.max_days == 0 {
+                            t!("settings.storage.keep_days_never").to_string()
+                        } else {
+                            t!(
+                                "settings.storage.keep_days_val",
+                                days = cfg.retention.max_days
+                            )
+                            .to_string()
+                        },
+                        cfg.retention.max_days == 0,
                         palette,
                         cx.listener(move |_, _, _, cx| {
                             rt_days.update_config(|c| {
@@ -1945,10 +2063,16 @@ impl SettingsView {
                     .child(retention_selector_cell(
                         "ret-items",
                         &t!("settings.storage.max_items_label"),
-                        &t!(
-                            "settings.storage.max_items_val",
-                            items = format_thousands(cfg.retention.max_items)
-                        ),
+                        &if cfg.retention.max_items == 0 {
+                            t!("settings.storage.max_items_unlimited").to_string()
+                        } else {
+                            t!(
+                                "settings.storage.max_items_val",
+                                items = format_thousands(cfg.retention.max_items)
+                            )
+                            .to_string()
+                        },
+                        cfg.retention.max_items == 0,
                         palette,
                         cx.listener(move |_, _, _, cx| {
                             rt_items.update_config(|c| {
@@ -1962,6 +2086,7 @@ impl SettingsView {
                         "ret-mb",
                         &t!("settings.storage.max_size_label"),
                         &t!("settings.storage.max_size_val", mb = current_mb),
+                        false,
                         palette,
                         cx.listener(move |_, _, _, cx| {
                             rt_mb.update_config(|c| {
@@ -1975,6 +2100,101 @@ impl SettingsView {
                         }),
                     )),
             )
+            .child({
+                let data_dir_str = self.runtime.data_dir().to_string_lossy().into_owned();
+                let dir_for_open = data_dir_str.clone();
+                let dir_for_copy = data_dir_str.clone();
+                let rt_copy = Rc::clone(&self.runtime);
+                soft_group(10.0, 12.0, 6.0, palette)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .line_height(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_secondary)
+                                    .child(t!("settings.storage.data_dir_title").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("settings-copy-data-dir")
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(palette.bg_elevated)
+                                            .hover(|s| s.bg(palette.bg_hover))
+                                            .text_size(px(10.0))
+                                            .line_height(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_secondary)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !was_blind_drag_consumed() {
+                                                    let payload = ClipboardPayload::Text {
+                                                        plain: dir_for_copy.clone(),
+                                                    };
+                                                    let _ = PlatformBridge::write_clipboard(
+                                                        rt_copy.platform.as_ref(),
+                                                        &payload,
+                                                    );
+                                                    this.storage_status = Some(
+                                                        t!("settings.storage.path_copied_msg")
+                                                            .to_string(),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                t!("settings.storage.copy_path_btn").to_string(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-open-data-dir")
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(palette.accent_blue_soft)
+                                            .text_size(px(10.0))
+                                            .line_height(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.accent_blue)
+                                            .on_click(move |_, _, _| {
+                                                if !was_blind_drag_consumed() {
+                                                    let _ = reveal_file_in_os(&dir_for_open);
+                                                }
+                                            })
+                                            .child(t!("settings.storage.open_dir_btn").to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(palette.bg_code)
+                            .font_family(mono_font_family())
+                            .text_size(px(10.0))
+                            .line_height(px(14.0))
+                            .text_color(palette.text_muted)
+                            .truncate()
+                            .child(data_dir_str),
+                    )
+            })
             .child(section_header(
                 ".cbx 离线加密归档",
                 Some(
@@ -2077,6 +2297,125 @@ impl SettingsView {
                             .child(t!("settings.storage.cbx_import").to_string()),
                     ),
             )
+            .child({
+                let detected_ditto = self.cached_ditto_path.clone();
+                let is_importing = self.ditto_importing;
+                soft_group(10.0, 12.0, 8.0, palette)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .child(t!("settings.storage.ditto_title").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
+                                    .text_color(palette.text_muted)
+                                    .child(t!("settings.storage.ditto_sub").to_string()),
+                            ),
+                    )
+                    .when_some(detected_ditto.as_ref(), |el, path| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(palette.accent_green_soft)
+                                .text_size(px(9.5))
+                                .line_height(px(13.0))
+                                .text_color(palette.accent_green)
+                                .truncate()
+                                .child(
+                                    t!(
+                                        "settings.storage.ditto_detected_hint",
+                                        path = path.to_string_lossy()
+                                    )
+                                    .to_string(),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when_some(detected_ditto, |row, path| {
+                                row.child(
+                                    div()
+                                        .id("settings-ditto-quick-import")
+                                        .when(!is_importing, |el| el.cursor_pointer())
+                                        .flex_1()
+                                        .h(px(30.0))
+                                        .rounded(px(7.0))
+                                        .bg(if is_importing {
+                                            palette.bg_selected
+                                        } else {
+                                            palette.accent_blue
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.5))
+                                        .line_height(px(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_importing {
+                                            palette.accent_blue
+                                        } else {
+                                            palette.accent_on_primary
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !is_importing && !was_blind_drag_consumed() {
+                                                this.run_ditto_import(path.clone(), cx);
+                                            }
+                                        }))
+                                        .child(
+                                            t!("settings.storage.ditto_quick_import_btn")
+                                                .to_string(),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("settings-ditto-choose-import")
+                                    .when(!is_importing, |el| el.cursor_pointer())
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(palette.bg_elevated)
+                                    .hover(|s| {
+                                        if is_importing {
+                                            s
+                                        } else {
+                                            s.bg(palette.bg_hover)
+                                        }
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .line_height(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !is_importing && !was_blind_drag_consumed() {
+                                            this.open_ditto_import_picker(cx);
+                                        }
+                                    }))
+                                    .child(t!("settings.storage.ditto_choose_btn").to_string()),
+                            ),
+                    )
+            })
             .when_some(self.storage_status.clone(), |el, msg| {
                 el.child(
                     div()
@@ -3026,7 +3365,7 @@ impl SettingsView {
                             } else if has_actionable_update {
                                 palette.text_secondary
                             } else {
-                                gpui_kit::rgb(0xFFFFFF).into()
+                                palette.accent_on_primary
                             })
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if !is_checking && !was_blind_drag_consumed() {
@@ -3710,6 +4049,7 @@ fn retention_selector_cell(
     id: &'static str,
     label: &str,
     value: &str,
+    highlight_green: bool,
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -3742,7 +4082,11 @@ fn retention_selector_cell(
                 .text_size(px(13.0))
                 .line_height(px(17.0))
                 .font_weight(ui_weight_bold())
-                .text_color(palette.text_primary)
+                .text_color(if highlight_green {
+                    palette.accent_green
+                } else {
+                    palette.text_primary
+                })
                 .child(value.to_owned()),
         )
         .into_any_element()

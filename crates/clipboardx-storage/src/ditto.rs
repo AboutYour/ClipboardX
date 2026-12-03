@@ -1,0 +1,490 @@
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clipboardx_model::{ClipboardPayload, StorageError};
+use image::ImageFormat;
+use rusqlite::{Connection, OpenFlags};
+
+/// Auto-detects the default `Ditto.db` path on Windows (standard installer, LocalAppData,
+/// and Microsoft Store MSIX package sandbox). Returns `None` on non-Windows or if absent.
+pub fn detect_default_ditto_db_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            candidates.push(PathBuf::from(appdata).join("Ditto").join("Ditto.db"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let local_path = PathBuf::from(&local);
+            candidates.push(local_path.join("Ditto").join("Ditto.db"));
+            // Microsoft Store Ditto package stores its DB under LocalCache\Roaming\Ditto\Ditto.db.
+            let packages = local_path.join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&packages) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.contains("ditto") {
+                        candidates.push(
+                            entry
+                                .path()
+                                .join("LocalCache")
+                                .join("Roaming")
+                                .join("Ditto")
+                                .join("Ditto.db"),
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            candidates.push(PathBuf::from(profile).join("Ditto").join("Ditto.db"));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Group row extracted from a Ditto SQLite database (`Main.bIsGroup != 0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DittoGroup {
+    pub id: i64,
+    pub name: String,
+    pub created_at_ms: i64,
+}
+
+/// Clipboard item extracted from a Ditto SQLite database (`Main` + `Data`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DittoClip {
+    pub id: i64,
+    pub parent_group_id: Option<i64>,
+    pub alias: String,
+    pub is_favorite: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub payload: ClipboardPayload,
+}
+
+/// Complete read-only snapshot parsed from a `Ditto.db` file.
+#[derive(Debug, Clone, Default)]
+pub struct DittoDatabaseExport {
+    pub groups: Vec<DittoGroup>,
+    pub clips: Vec<DittoClip>,
+    pub skipped_unsupported: usize,
+}
+
+/// Opens a Ditto SQLite database strictly in read-only mode (never mutating the source file)
+/// and extracts groups, text/rich-text, PNG/CF_DIB images, file drops, sticky/pinned status,
+/// and quick-paste aliases.
+pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageError> {
+    if !path.is_file() {
+        return Err(StorageError::NotFound(format!(
+            "Ditto database file not found: {}",
+            path.display()
+        )));
+    }
+
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| StorageError::Database(format!("open Ditto database failed: {err}")))?;
+    let _ = conn.busy_timeout(Duration::from_secs(3));
+
+    let main_cols = table_columns(&conn, "Main")?;
+    let data_cols = table_columns(&conn, "Data")?;
+    if !main_cols.contains("lid") || !data_cols.contains("lparentid") {
+        return Err(StorageError::Database(
+            "selected file is not a valid Ditto SQLite database (missing Main/Data tables)"
+                .to_owned(),
+        ));
+    }
+
+    let sel_text = col_or_default(&main_cols, "mText", "''");
+    let sel_date = col_or_default(&main_cols, "lDate", "0");
+    let sel_last_paste = col_or_default(&main_cols, "lastPasteDate", "0");
+    let sel_parent = col_or_default(&main_cols, "lParentID", "-1");
+    let sel_is_group = col_or_default(&main_cols, "bIsGroup", "0");
+    let sel_dont_del = col_or_default(&main_cols, "lDontAutoDelete", "0");
+    let sel_quick_paste = col_or_default(&main_cols, "QuickPasteText", "''");
+    let sel_sticky_pos = col_or_default(&main_cols, "stickyPosition", "0");
+    let sel_sticky_order = col_or_default(&main_cols, "stickyClipOrder", "0");
+
+    // 1. Load all format payloads from `Data` grouped by `lParentID`.
+    let mut format_map: HashMap<i64, Vec<(String, Vec<u8>)>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT lParentID, strClipBoardFormat, ooData FROM Data")
+            .map_err(|err| StorageError::Database(format!("query Ditto Data failed: {err}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let parent_id: i64 = row.get(0)?;
+                let fmt_name: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+                let bytes: Vec<u8> = row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default();
+                Ok((parent_id, fmt_name, bytes))
+            })
+            .map_err(|err| StorageError::Database(format!("read Ditto Data rows failed: {err}")))?;
+
+        for row in rows {
+            let (parent_id, fmt_name, bytes) =
+                row.map_err(|err| StorageError::Database(err.to_string()))?;
+            if !bytes.is_empty() {
+                format_map
+                    .entry(parent_id)
+                    .or_default()
+                    .push((fmt_name, bytes));
+            }
+        }
+    }
+
+    // 2. Load `Main` rows and split into groups vs. clipboard clips.
+    let main_sql = format!(
+        "SELECT lID, {sel_text}, {sel_date}, {sel_last_paste}, {sel_parent},
+                {sel_is_group}, {sel_dont_del}, {sel_quick_paste},
+                {sel_sticky_pos}, {sel_sticky_order}
+         FROM Main
+         ORDER BY lID ASC"
+    );
+
+    let mut export = DittoDatabaseExport::default();
+    let mut stmt = conn
+        .prepare(&main_sql)
+        .map_err(|err| StorageError::Database(format!("query Ditto Main failed: {err}")))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(RawDittoMainRow {
+                id: row.get(0)?,
+                text: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                date_raw: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                last_paste_raw: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                parent_id: row.get::<_, Option<i64>>(4)?.unwrap_or(-1),
+                is_group: row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
+                dont_auto_delete: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                quick_paste: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                sticky_pos: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                sticky_order: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+            })
+        })
+        .map_err(|err| StorageError::Database(format!("read Ditto Main rows failed: {err}")))?;
+
+    for row in rows {
+        let r = row.map_err(|err| StorageError::Database(err.to_string()))?;
+        let created_at_ms = normalize_ditto_timestamp_ms(r.date_raw);
+        let pasted_at_ms = normalize_ditto_timestamp_ms(r.last_paste_raw);
+        let updated_at_ms = created_at_ms.max(pasted_at_ms);
+
+        if r.is_group {
+            let name = r.text.trim();
+            if !name.is_empty() {
+                export.groups.push(DittoGroup {
+                    id: r.id,
+                    name: name.to_owned(),
+                    created_at_ms,
+                });
+            }
+            continue;
+        }
+
+        let formats = format_map.remove(&r.id).unwrap_or_default();
+        let Some(payload) = decode_ditto_payload(&formats, &r.text) else {
+            export.skipped_unsupported += 1;
+            continue;
+        };
+
+        let is_favorite = r.sticky_pos > 0 || r.sticky_order > 0 || r.dont_auto_delete > 0;
+        let parent_group_id = (r.parent_id > 0).then_some(r.parent_id);
+
+        export.clips.push(DittoClip {
+            id: r.id,
+            parent_group_id,
+            alias: r.quick_paste.trim().to_owned(),
+            is_favorite,
+            created_at_ms,
+            updated_at_ms,
+            payload,
+        });
+    }
+
+    Ok(export)
+}
+
+struct RawDittoMainRow {
+    id: i64,
+    text: String,
+    date_raw: i64,
+    last_paste_raw: i64,
+    parent_id: i64,
+    is_group: bool,
+    dont_auto_delete: i64,
+    quick_paste: String,
+    sticky_pos: i64,
+    sticky_order: i64,
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, StorageError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|err| StorageError::Database(format!("inspect Ditto table {table}: {err}")))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| StorageError::Database(format!("read Ditto schema {table}: {err}")))?;
+    let mut cols = HashSet::new();
+    for r in rows {
+        let name = r.map_err(|err| StorageError::Database(err.to_string()))?;
+        cols.insert(name.to_ascii_lowercase());
+    }
+    Ok(cols)
+}
+
+fn col_or_default(cols: &HashSet<String>, name: &str, fallback_sql: &str) -> String {
+    if cols.contains(&name.to_ascii_lowercase()) {
+        name.to_owned()
+    } else {
+        fallback_sql.to_owned()
+    }
+}
+
+fn normalize_ditto_timestamp_ms(raw: i64) -> i64 {
+    if raw <= 0 {
+        return 0;
+    }
+    if raw >= 10_000_000_000 {
+        raw
+    } else {
+        raw.saturating_mul(1_000)
+    }
+}
+
+fn decode_ditto_payload(
+    formats: &[(String, Vec<u8>)],
+    fallback_text: &str,
+) -> Option<ClipboardPayload> {
+    let mut png_bytes: Option<&[u8]> = None;
+    let mut dib_bytes: Option<&[u8]> = None;
+    let mut unicode_text: Option<String> = None;
+    let mut ansi_text: Option<String> = None;
+    let mut html_text: Option<String> = None;
+    let mut rtf_text: Option<String> = None;
+    let mut file_paths: Option<Vec<String>> = None;
+
+    for (fmt, bytes) in formats {
+        let upper = fmt.trim().to_ascii_uppercase();
+        if upper == "PNG" {
+            png_bytes = Some(bytes.as_slice());
+        } else if upper == "CF_DIB" || upper == "CF_DIBV5" {
+            dib_bytes = Some(bytes.as_slice());
+        } else if upper == "CF_UNICODETEXT" {
+            let decoded = decode_utf16le_nul(bytes);
+            if !decoded.is_empty() {
+                unicode_text = Some(decoded);
+            }
+        } else if upper == "CF_TEXT" {
+            let decoded = decode_cstr_utf8(bytes);
+            if !decoded.is_empty() {
+                ansi_text = Some(decoded);
+            }
+        } else if upper == "HTML FORMAT" || upper == "CF_HTML" {
+            let decoded = decode_cstr_utf8(bytes);
+            if !decoded.is_empty() {
+                html_text = Some(decoded);
+            }
+        } else if upper == "RICH TEXT FORMAT" || upper == "CF_RTF" {
+            let decoded = decode_cstr_utf8(bytes);
+            if !decoded.is_empty() {
+                rtf_text = Some(decoded);
+            }
+        } else if upper == "CF_HDROP" {
+            let paths = decode_cf_hdrop(bytes);
+            if !paths.is_empty() {
+                file_paths = Some(paths);
+            }
+        }
+    }
+
+    // 1. Prefer pure image formats (PNG > CF_DIB) when no plain text is attached.
+    let plain = unicode_text.or(ansi_text).or_else(|| {
+        let trimmed = fallback_text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(fallback_text.to_owned())
+        }
+    });
+
+    if let Some(png) = png_bytes
+        && plain.is_none()
+        && let Some((w, h)) = decode_image_dimensions(png, ImageFormat::Png)
+    {
+        return Some(ClipboardPayload::Image {
+            png_bytes: png.to_vec(),
+            width: w,
+            height: h,
+        });
+    }
+
+    if let Some(dib) = dib_bytes
+        && plain.is_none()
+        && let Some((png, w, h)) = convert_dib_to_png(dib)
+    {
+        return Some(ClipboardPayload::Image {
+            png_bytes: png,
+            width: w,
+            height: h,
+        });
+    }
+
+    if let Some(paths) = file_paths {
+        return Some(ClipboardPayload::Files { paths });
+    }
+
+    if let Some(plain) = plain {
+        if html_text.is_some() || rtf_text.is_some() {
+            return Some(ClipboardPayload::RichText {
+                plain,
+                html: html_text,
+                rtf: rtf_text,
+            });
+        }
+        return Some(ClipboardPayload::Text { plain });
+    }
+
+    // Fallback: image that also had empty/whitespace text.
+    if let Some(png) = png_bytes
+        && let Some((w, h)) = decode_image_dimensions(png, ImageFormat::Png)
+    {
+        return Some(ClipboardPayload::Image {
+            png_bytes: png.to_vec(),
+            width: w,
+            height: h,
+        });
+    }
+    if let Some(dib) = dib_bytes
+        && let Some((png, w, h)) = convert_dib_to_png(dib)
+    {
+        return Some(ClipboardPayload::Image {
+            png_bytes: png,
+            width: w,
+            height: h,
+        });
+    }
+
+    None
+}
+
+fn decode_utf16le_nul(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn decode_cstr_utf8(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Parses a Windows `DROPFILES` (`CF_HDROP`) binary payload into a list of file paths.
+fn decode_cf_hdrop(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() < 20 {
+        return Vec::new();
+    }
+    let offset = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let is_wide = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) != 0;
+    if offset >= bytes.len() {
+        return Vec::new();
+    }
+    let tail = &bytes[offset..];
+    let mut paths = Vec::new();
+
+    if is_wide {
+        let mut current = Vec::new();
+        for chunk in tail.chunks_exact(2) {
+            let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if u == 0 {
+                if current.is_empty() {
+                    break;
+                }
+                let s = String::from_utf16_lossy(&current);
+                if !s.trim().is_empty() {
+                    paths.push(s);
+                }
+                current.clear();
+            } else {
+                current.push(u);
+            }
+        }
+    } else {
+        for slice in tail.split(|&b| b == 0) {
+            if slice.is_empty() {
+                break;
+            }
+            let s = String::from_utf8_lossy(slice).into_owned();
+            if !s.trim().is_empty() {
+                paths.push(s);
+            }
+        }
+    }
+
+    paths
+}
+
+fn decode_image_dimensions(bytes: &[u8], format: ImageFormat) -> Option<(u32, u32)> {
+    let img = image::load_from_memory_with_format(bytes, format).ok()?;
+    Some((img.width(), img.height()))
+}
+
+/// Wraps a raw Win32 `CF_DIB` payload with a 14-byte `BITMAPFILEHEADER` and re-encodes to PNG.
+pub fn convert_dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+    if header_size < 40 || (header_size as usize) > dib.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
+
+    let palette_entries = if clr_used > 0 {
+        clr_used
+    } else if bit_count <= 8 {
+        1u32.checked_shl(u32::from(bit_count))?
+    } else {
+        0
+    };
+    let bitfield_extra = if header_size == 40 && compression == 3 {
+        12u32
+    } else {
+        0
+    };
+    let palette_bytes = palette_entries.checked_mul(4)?;
+    let pixel_offset = 14u32
+        .checked_add(header_size)?
+        .checked_add(palette_bytes)?
+        .checked_add(bitfield_extra)?;
+    let file_size = 14u32.checked_add(u32::try_from(dib.len()).ok()?)?;
+
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 4]);
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+
+    let img = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp).ok()?;
+    let width = img.width();
+    let height = img.height();
+    let mut png_out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_out), ImageFormat::Png)
+        .ok()?;
+    Some((png_out, width, height))
+}

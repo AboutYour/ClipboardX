@@ -137,11 +137,11 @@ pub const ONE_DARK_TOKENS: ThemeTokens = ThemeTokens {
 pub const MINIMAL_LIGHT_TOKENS: ThemeTokens = ThemeTokens {
     bg_window: RgbHex(0xFBFCFE),
     bg_surface: RgbHex(0xFFFFFF),
-    bg_elevated: RgbHex(0xEAEFF6),
-    bg_hover: RgbHex(0xF1F5FB),
-    bg_selected: RgbHex(0xE6F0FF),
-    bg_input: RgbHex(0xF2F5FA),
-    bg_code: RgbHex(0xF6F8FC),
+    bg_elevated: RgbHex(0xF0F4F9),
+    bg_hover: RgbHex(0xF2F6FC),
+    bg_selected: RgbHex(0xE8F1FF),
+    bg_input: RgbHex(0xF3F6FA),
+    bg_code: RgbHex(0xF7F9FC),
     text_primary: RgbHex(0x0F172A),
     text_secondary: RgbHex(0x475569),
     text_muted: RgbHex(0x738296),
@@ -155,8 +155,8 @@ pub const MINIMAL_LIGHT_TOKENS: ThemeTokens = ThemeTokens {
     accent_purple_soft: RgbHex(0xEDE9FE),
     accent_red: RgbHex(0xDC2626),
     accent_on_primary: RgbHex(0xFFFFFF),
-    shadow_primary_alpha: 71, // 0.28 * 255
-    shadow_tight_alpha: 34,   // 0.13 * 255
+    shadow_primary_alpha: 61, // 0.24 * 255
+    shadow_tight_alpha: 26,   // 0.10 * 255
 };
 
 /// Soft dark theme: `Catppuccin Mocha`.

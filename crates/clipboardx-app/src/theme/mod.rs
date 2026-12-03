@@ -133,23 +133,33 @@ impl ThemePalette {
                 },
             ]
         } else {
+            let mut tint = self.text_primary;
             vec![
                 BoxShadow {
-                    color: hex_to_hsla(RgbHex(0x0F172A), 0.075),
+                    color: {
+                        tint.a = self.shadow_primary_alpha * 0.31;
+                        tint
+                    },
                     offset: point(px(0.0), px(7.0)),
                     blur_radius: px(18.0),
                     spread_radius: px(-2.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: hex_to_hsla(RgbHex(0x0F172A), 0.055),
+                    color: {
+                        tint.a = self.shadow_primary_alpha * 0.23;
+                        tint
+                    },
                     offset: point(px(0.0), px(3.0)),
                     blur_radius: px(8.0),
                     spread_radius: px(-1.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: hex_to_hsla(RgbHex(0x0F172A), 0.045),
+                    color: {
+                        tint.a = self.shadow_tight_alpha * 0.45;
+                        tint
+                    },
                     offset: point(px(0.0), px(0.5)),
                     blur_radius: px(2.5),
                     spread_radius: px(0.0),

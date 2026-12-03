@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use clipboardx_core::inspector::parse_data_image_uri;
 use clipboardx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, FilterTab, Group, GroupId,
-    LayoutSpec, PlatformBridge, SmartSubtype, VaultEntry, VaultEntryId, VaultUnlockPolicy,
+    LayoutSpec, PlatformBridge, SmartSubtype, UiFontScale, VaultEntry, VaultEntryId,
+    VaultUnlockPolicy,
 };
 use clipboardx_platform::{AutofillAction, open_external_url, reveal_file_in_os};
 use gpui_kit::assets::IconName;
@@ -44,7 +45,6 @@ const WARM_THUMB_BATCH: usize = 2;
 const TAB_HOVER_DWELL_MS: u64 = 55;
 const DUAL_LEFT_LIST_WIDTH: f32 = LayoutSpec::LEFT_LIST_WIDTH;
 const SLIM_LIST_TOP_LOGICAL_Y: f32 = 70.0;
-const LIST_ROW_STRIDE_LOGICAL: f32 = 44.0;
 const INITIAL_FETCH_LIMIT: usize = 120;
 const MAX_FETCH_LIMIT: usize = 2400;
 
@@ -247,7 +247,7 @@ impl HistoryPanel {
             vault_ui,
             _subscriptions: vec![search_sub, alias_sub, group_sub],
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
-                .with_uniform_item_height(px(LIST_ROW_STRIDE_LOGICAL)),
+                .with_uniform_item_height(px(cfg.ui_font_scale.list_row_stride())),
             palette,
             is_slim,
             window_pinned: false,
@@ -368,7 +368,13 @@ impl HistoryPanel {
             let clip_hits = self
                 .runtime
                 .service
-                .query_summaries(tab, group, &query, self.fetch_limit)
+                .query_summaries(
+                    tab,
+                    group,
+                    &query,
+                    cfg.hide_favorites_in_all,
+                    self.fetch_limit,
+                )
                 .unwrap_or_default();
             for clip in clip_hits {
                 combined.push(RowEntry::Clip(clip));
@@ -384,7 +390,7 @@ impl HistoryPanel {
         self.selected_item = None;
         self.prepared_preview = None;
         self.list_state
-            .reset_with_uniform_height(self.rows.len(), px(LIST_ROW_STRIDE_LOGICAL));
+            .reset_with_uniform_height(self.rows.len(), px(cfg.ui_font_scale.list_row_stride()));
         if !reset_scroll
             && !self.rows.is_empty()
             && (prev_scroll.item_ix > 0 || f32::from(prev_scroll.offset_in_item) > 0.5)
@@ -567,12 +573,18 @@ impl HistoryPanel {
 
     /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
     pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
+        let stride = self
+            .runtime
+            .snapshot_config()
+            .ui_font_scale
+            .list_row_stride();
         let top = self.list_state.logical_scroll_top();
         let delta_rows = (ix as isize - top.item_ix as isize) as f32;
-        let rel_y = delta_rows * LIST_ROW_STRIDE_LOGICAL - f32::from(top.offset_in_item);
-        let center = SLIM_LIST_TOP_LOGICAL_Y + rel_y + 21.0;
+        let rel_y = delta_rows * stride - f32::from(top.offset_in_item);
+        let half = stride * 0.5;
+        let center = SLIM_LIST_TOP_LOGICAL_Y + rel_y + half;
         center.clamp(
-            SLIM_LIST_TOP_LOGICAL_Y + 21.0,
+            SLIM_LIST_TOP_LOGICAL_Y + half,
             LayoutSpec::WINDOW_HEIGHT - 33.0,
         )
     }
@@ -1469,8 +1481,10 @@ impl Render for HistoryPanel {
                     self.active_index = self.rows.len().checked_sub(1);
                 }
             }
-            self.list_state
-                .reset_with_uniform_height(self.rows.len(), px(LIST_ROW_STRIDE_LOGICAL));
+            self.list_state.reset_with_uniform_height(
+                self.rows.len(),
+                px(cfg.ui_font_scale.list_row_stride()),
+            );
             if self.is_slim {
                 (self.on_request)(PanelRequest::HoverPreview(None));
             }
@@ -1505,6 +1519,7 @@ impl Render for HistoryPanel {
         let runtime_for_list = Rc::clone(&self.runtime);
         let groups_for_list = self.groups.clone();
         let search_query_for_list = self.search_query.clone();
+        let font_scale = cfg.ui_font_scale;
         let list_palette = palette.clone();
         let list_weak = cx.weak_entity();
         let window_pinned = self.window_pinned;
@@ -2181,6 +2196,7 @@ impl Render for HistoryPanel {
                                                     is_active,
                                                     is_pointer_hovered,
                                                     slim_visual,
+                                                    font_scale,
                                                 },
                                                 &list_palette,
                                                 actions,
@@ -2193,6 +2209,7 @@ impl Render for HistoryPanel {
                                                 v_entry,
                                                 is_active,
                                                 is_pointer_hovered,
+                                                font_scale,
                                                 &list_palette,
                                                 VaultRowActions {
                                                     on_activate,
@@ -3160,6 +3177,7 @@ impl HistoryPanel {
                 native_ocr_tag: &active_ocr_tag,
                 ocr_running,
                 search_query: &self.search_query,
+                font_scale: self.runtime.snapshot_config().ui_font_scale,
             },
             palette,
             &callbacks,
@@ -3591,7 +3609,7 @@ impl HistoryPanel {
                                     .text_size(px(11.0))
                                     .line_height(px(15.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(gpui_kit::rgb(0xFFFFFF))
+                                    .text_color(palette.accent_on_primary)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
                                             this.commit_alias_edit(win, cx);
@@ -3868,6 +3886,7 @@ struct ClipRowProps<'a> {
     is_active: bool,
     is_pointer_hovered: bool,
     slim_visual: bool,
+    font_scale: UiFontScale,
 }
 
 /// Renders a single clipboard history row inside the virtualized list.
@@ -3885,6 +3904,7 @@ fn render_clip_row(
         is_active,
         is_pointer_hovered,
         slim_visual,
+        font_scale,
     } = props;
     let row_bg = if is_active {
         palette.bg_selected
@@ -4000,8 +4020,8 @@ fn render_clip_row(
         .when(is_mono_title, |el| {
             el.font_family(crate::theme::mono_font_family())
         })
-        .text_size(px(12.0))
-        .line_height(px(15.0))
+        .text_size(px(font_scale.px(12.0)))
+        .line_height(px(font_scale.px(15.5)))
         .font_weight(if is_active {
             FontWeight::MEDIUM
         } else {
@@ -4018,8 +4038,8 @@ fn render_clip_row(
         });
 
     let subtitle_div = div()
-        .text_size(px(10.0))
-        .line_height(px(13.0))
+        .text_size(px(font_scale.px(10.0)))
+        .line_height(px(font_scale.px(13.0)))
         .text_color(palette.text_muted)
         .truncate()
         .child(if subtitle_highlights.is_empty() {
@@ -4033,7 +4053,7 @@ fn render_clip_row(
     div()
         .id(SharedString::from(format!("clip-row-{}", id.0)))
         .w_full()
-        .h(px(44.0))
+        .h(px(font_scale.list_row_stride()))
         .pb(px(2.0))
         .on_hover(move |hovered, _, cx| {
             if !is_blind_dragging() {

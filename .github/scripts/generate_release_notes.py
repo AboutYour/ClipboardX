@@ -116,17 +116,22 @@ def generate_from_git_log(prev_tag: str, current_tag: str) -> str:
 
 
 def build_manifest_summary(body: str, current_tag: str) -> str:
-    bullet_lines: list[str] = []
-    for line in body.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(("- ", "* ")):
-            cleaned = stripped[2:].replace("**", "").strip()
-            if cleaned:
-                bullet_lines.append(f"• {cleaned}")
-        if len(bullet_lines) >= 6:
-            break
-    if bullet_lines:
-        return "\n".join(bullet_lines)
+    sections = re.split(r"(?m)^\s*---\s*$", body)
+    rendered_sections: list[str] = []
+    for section in sections:
+        bullet_lines: list[str] = []
+        for line in section.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(("- ", "* ")):
+                cleaned = stripped[2:].replace("**", "").strip()
+                if cleaned:
+                    bullet_lines.append(f"• {cleaned}")
+            if len(bullet_lines) >= 6:
+                break
+        if bullet_lines:
+            rendered_sections.append("\n".join(bullet_lines))
+    if rendered_sections:
+        return "\n\n".join(rendered_sections)
     return f"ClipboardX {current_tag} release"
 
 

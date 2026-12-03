@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use clipboardx_core::inspector::strip_tracking_params;
 use clipboardx_core::service::format_bytes;
-use clipboardx_model::{ClipItem, ClipItemId, ClipKind, RgbHex, SmartSubtype};
+use clipboardx_model::{ClipItem, ClipItemId, ClipKind, RgbHex, SmartSubtype, UiFontScale};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -243,6 +243,7 @@ pub struct PreviewRenderProps<'a> {
     pub native_ocr_tag: &'a str,
     pub ocr_running: bool,
     pub search_query: &'a str,
+    pub font_scale: UiFontScale,
 }
 
 /// Renders the right-side preview surface (`bg/surface`, radius `12px`,
@@ -331,6 +332,7 @@ pub fn render_preview_card(
         props.native_ocr_tag,
         props.ocr_running,
         props.search_query,
+        props.font_scale,
         palette,
         callbacks,
     );
@@ -363,6 +365,7 @@ fn render_main_section(
     native_ocr_tag: &str,
     ocr_running: bool,
     search_query: &str,
+    font_scale: UiFontScale,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -414,10 +417,18 @@ fn render_main_section(
                 palette,
                 &callbacks.on_copy_snippet,
             ),
-            SmartSubtype::Json | SmartSubtype::Code => render_code_main(item, prep, palette),
-            SmartSubtype::Plain => {
-                render_plain_text_main(item, prep, copied_badge, search_query, palette, callbacks)
+            SmartSubtype::Json | SmartSubtype::Code => {
+                render_code_main(item, prep, font_scale, palette)
             }
+            SmartSubtype::Plain => render_plain_text_main(
+                item,
+                prep,
+                copied_badge,
+                search_query,
+                font_scale,
+                palette,
+                callbacks,
+            ),
         },
     }
 }
@@ -1650,7 +1661,12 @@ fn render_base64_main(
         .into_any_element()
 }
 
-fn render_code_main(item: &ClipItem, prep: &PreparedPreview, palette: &ThemePalette) -> AnyElement {
+fn render_code_main(
+    item: &ClipItem,
+    prep: &PreparedPreview,
+    font_scale: UiFontScale,
+    palette: &ThemePalette,
+) -> AnyElement {
     let lang = item
         .summary
         .detected_lang
@@ -1697,8 +1713,8 @@ fn render_code_main(item: &ClipItem, prep: &PreparedPreview, palette: &ThemePale
                         .w(px(gutter_w))
                         .flex_shrink_0()
                         .font_family(mono_font_family())
-                        .text_size(px(10.0))
-                        .line_height(px(16.0))
+                        .text_size(px(font_scale.px(10.0)))
+                        .line_height(px(font_scale.px(16.0)))
                         .text_color(palette.text_muted)
                         .text_right()
                         .child(line_numbers),
@@ -1708,8 +1724,8 @@ fn render_code_main(item: &ClipItem, prep: &PreparedPreview, palette: &ThemePale
                         .flex_1()
                         .min_w_0()
                         .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
+                        .text_size(px(font_scale.px(11.0)))
+                        .line_height(px(font_scale.px(16.0)))
                         .text_color(palette.text_primary)
                         .child(StyledText::new(visible).with_highlights(highlights)),
                 ),
@@ -1759,6 +1775,7 @@ fn render_plain_text_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
     search_query: &str,
+    font_scale: UiFontScale,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -1845,8 +1862,8 @@ fn render_plain_text_main(
                 .px(px(10.0))
                 .py(px(9.0))
                 .overflow_y_scroll()
-                .text_size(px(12.0))
-                .line_height(px(18.0))
+                .text_size(px(font_scale.px(12.0)))
+                .line_height(px(font_scale.px(18.0)))
                 .text_color(palette.text_primary)
                 .child(if highlights.is_empty() {
                     StyledText::new(body_text).into_any_element()

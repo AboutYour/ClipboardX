@@ -144,6 +144,59 @@ fn default_true() -> bool {
     true
 }
 
+/// Three-tier UI typography & row-density scale preset (SSOT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFontScale {
+    /// Original compact geek density (`1.0x`, 40px list rows).
+    #[default]
+    Compact,
+    /// Slightly larger balanced readability (`1.12x`, 44px list rows).
+    Standard,
+    /// Comfortable larger typography for HiDPI/low-scaling screens (`1.25x`, 48px list rows).
+    Comfortable,
+}
+
+impl UiFontScale {
+    pub const ALL: &'static [Self] = &[Self::Compact, Self::Standard, Self::Comfortable];
+
+    /// Multiplier applied to body, title, and code text sizes.
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Compact => 1.0,
+            Self::Standard => 1.12,
+            Self::Comfortable => 1.25,
+        }
+    }
+
+    /// Logical height of a single history/vault list row.
+    pub const fn list_row_height(self) -> f32 {
+        match self {
+            Self::Compact => 40.0,
+            Self::Standard => 44.0,
+            Self::Comfortable => 48.0,
+        }
+    }
+
+    /// Uniform list stride (row height + vertical gap).
+    pub const fn list_row_stride(self) -> f32 {
+        self.list_row_height() + 4.0
+    }
+
+    /// Scales a base font size in logical pixels, rounded to 0.5px increments for crisp rendering.
+    pub fn px(self, base: f32) -> f32 {
+        ((base * self.factor()) * 2.0).round() / 2.0
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Compact => "settings.appearance.font_compact",
+            Self::Standard => "settings.appearance.font_standard",
+            Self::Comfortable => "settings.appearance.font_comfortable",
+        }
+    }
+}
+
 /// Persistent application configuration schema (SSOT).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -165,9 +218,13 @@ pub struct AppConfig {
     pub remember_compact_mode: bool,
     pub is_compact_mode: bool,
     pub smooth_collapse_animation: bool,
+    #[serde(default = "default_true")]
+    pub hide_favorites_in_all: bool,
     pub theme_mode: ThemeMode,
     pub dark_theme: ThemeId,
     pub light_theme: ThemeId,
+    #[serde(default)]
+    pub ui_font_scale: UiFontScale,
     pub window_vibrancy: bool,
     pub vault_unlock_policy: VaultUnlockPolicy,
     pub vault_timeout_minutes: u32,
@@ -206,9 +263,11 @@ impl Default for AppConfig {
             remember_compact_mode: true,
             is_compact_mode: false,
             smooth_collapse_animation: true,
+            hide_favorites_in_all: true,
             theme_mode: ThemeMode::System,
             dark_theme: ThemeId::ZedOneDark,
             light_theme: ThemeId::MinimalLight,
+            ui_font_scale: UiFontScale::Compact,
             window_vibrancy: false,
             vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
             vault_timeout_minutes: 10,

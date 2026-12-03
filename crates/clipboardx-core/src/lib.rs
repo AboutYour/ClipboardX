@@ -8,6 +8,7 @@
 
 pub mod archive;
 pub mod config;
+pub mod ditto;
 pub mod inspector;
 pub mod paths;
 pub mod pinyin_index;
@@ -16,7 +17,9 @@ pub mod service;
 pub mod vault_service;
 
 pub use archive::{CbxArchive, CbxExportStats, CbxImportStats};
+pub use clipboardx_storage::detect_default_ditto_db_path;
 pub use config::ConfigStore;
+pub use ditto::{DittoImportStats, import_ditto_database};
 pub use paths::AppPaths;
 pub use service::ClipboardService;
 pub use vault_service::VaultService;

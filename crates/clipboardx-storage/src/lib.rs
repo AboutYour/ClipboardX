@@ -7,11 +7,15 @@
 
 pub mod crypto;
 pub mod db;
+pub mod ditto;
 pub mod keyring;
 pub mod migrations;
 pub mod vault;
 
 pub use crypto::{BlobStore, CryptoKeys, sha256_hex};
 pub use db::{HistoryStore, SearchCandidate};
+pub use ditto::{
+    DittoClip, DittoDatabaseExport, DittoGroup, detect_default_ditto_db_path, read_ditto_database,
+};
 pub use keyring::OsSecretStore;
 pub use vault::VaultStore;

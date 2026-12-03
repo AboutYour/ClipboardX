@@ -259,43 +259,19 @@ impl AppRuntime {
             }
         };
 
-        let hotkey_cfg = shared_config
+        let startup_cfg = shared_config
             .lock()
             .map(|c| c.clone())
             .unwrap_or_else(|_| AppConfig::default());
-        let hotkey_service = match HotkeyService::register(
-            &hotkey_cfg.toggle_hotkey,
-            &hotkey_cfg.compact_hotkey,
-            &hotkey_cfg.pause_hotkey,
-        ) {
-            Ok(svc) => Some(svc),
-            Err(err) => {
-                tracing::warn!(error = %err, "global hotkey registration partially unavailable");
-                None
-            }
-        };
-
-        let tray = match TrayService::create(
-            &t!("tray.show_hide"),
-            &t!("tray.pause_manual"),
-            &t!("tray.settings"),
-            &t!("tray.quit"),
-        ) {
-            Ok(svc) => Some(svc),
-            Err(err) => {
-                tracing::warn!(error = %err, "system tray initialization failed");
-                None
-            }
-        };
 
         let ocr_download_status = Arc::new(Mutex::new(OcrDownloadStatus::Idle));
         let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let updates_dir = paths.updates_dir.clone();
 
-        if hotkey_cfg.background_auto_update {
+        if startup_cfg.background_auto_update {
             spawn_startup_update_check(
-                hotkey_cfg.update_channel,
-                hotkey_cfg.ignored_update_version.clone(),
+                startup_cfg.update_channel,
+                startup_cfg.ignored_update_version.clone(),
                 Arc::clone(&update_status),
                 ui_tx.clone(),
             );
@@ -330,15 +306,55 @@ impl AppRuntime {
             capture_gate: gate,
             suppressor,
             paused,
-            hotkey_service: Mutex::new(hotkey_service),
+            hotkey_service: Mutex::new(None),
             trigger_sm: Mutex::new(HotkeyTriggerStateMachine::new()),
-            tray: Mutex::new(tray),
+            tray: Mutex::new(None),
             last_foreground: Mutex::new(None),
             image_cache: RefCell::new((HashMap::new(), VecDeque::new())),
             _watcher: Mutex::new(watcher),
             ui_rx: Mutex::new(ui_rx),
             ui_tx,
         }))
+    }
+
+    /// Initializes the OS tray icon and global hotkeys **after** GPUI has started its native
+    /// application loop (`Application::run`).
+    ///
+    /// On macOS, calling `NSStatusBar::systemStatusBar()` inside `tray-icon` before GPUI runs
+    /// instantiates the process-wide `NSApp` singleton as plain `NSApplication` instead of
+    /// `GPUIApplication`, causing `gpui-macos` to panic with `platform ivar is missing`.
+    pub fn init_desktop_integrations(&self) {
+        let cfg = self.snapshot_config();
+        let hotkey_service = match HotkeyService::register(
+            &cfg.toggle_hotkey,
+            &cfg.compact_hotkey,
+            &cfg.pause_hotkey,
+        ) {
+            Ok(svc) => Some(svc),
+            Err(err) => {
+                tracing::warn!(error = %err, "global hotkey registration partially unavailable");
+                None
+            }
+        };
+        if let Ok(mut guard) = self.hotkey_service.lock() {
+            *guard = hotkey_service;
+        }
+
+        let tray = match TrayService::create(
+            &t!("tray.show_hide"),
+            &t!("tray.pause_manual"),
+            &t!("tray.settings"),
+            &t!("tray.quit"),
+        ) {
+            Ok(svc) => Some(svc),
+            Err(err) => {
+                tracing::warn!(error = %err, "system tray initialization failed");
+                None
+            }
+        };
+        if let Ok(mut guard) = self.tray.lock() {
+            *guard = tray;
+        }
     }
 
     pub fn notify_ui(&self, ev: UiEvent) {
@@ -824,6 +840,10 @@ impl AppRuntime {
             .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
             .then_some(&self.vault);
         CbxArchive::export_to_path(path, self.service.store(), vault_opt, passphrase)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn import_cbx(

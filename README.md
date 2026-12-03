@@ -74,6 +74,11 @@ Pre-built binaries are available on [GitHub Releases](https://github.com/GXSZone
 | **macOS (Apple Silicon)** | `clipboardx-macos-aarch64.dmg` · `clipboardx-macos-aarch64.zip` |
 | **Linux (x86_64)** | `clipboardx-linux-x86_64.AppImage` · `clipboardx-linux-x86_64.tar.gz` |
 
+> **macOS First Launch Note**: Release builds use ad-hoc signing (not Apple notarized). If macOS Gatekeeper blocks the downloaded app, run once after dragging `ClipboardX.app` into `/Applications`:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/ClipboardX.app
+> ```
+
 ---
 
 ## Architecture

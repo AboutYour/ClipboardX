@@ -218,6 +218,7 @@ impl ClipboardService {
         tab: FilterTab,
         group_id: Option<GroupId>,
         query: &str,
+        hide_favorites_in_all: bool,
         limit: usize,
     ) -> Result<Vec<ClipSummary>, ClipboardXError> {
         let parsed = parse_query(query);
@@ -240,8 +241,10 @@ impl ClipboardService {
             (limit.saturating_mul(2)).max(limit)
         };
 
-        let exclude_favorites =
-            effective_tab == FilterTab::All && group_id.is_none() && !parsed.has_filters();
+        let exclude_favorites = hide_favorites_in_all
+            && effective_tab == FilterTab::All
+            && group_id.is_none()
+            && !parsed.has_filters();
 
         let candidates = self.store.query_search_candidates(
             effective_tab,

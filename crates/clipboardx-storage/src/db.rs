@@ -734,34 +734,55 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Enforces retention limits (`max_days`, `max_items`) while keeping pinned and grouped items exempt.
+    /// Enforces retention limits (`max_days`, `max_items`) while keeping favorited and grouped
+    /// items permanently exempt. A value of `0` disables the corresponding limit (`0` for both
+    /// means never auto-prune).
     pub fn prune_retention(
         &self,
         policy: &RetentionPolicy,
         now_ms: i64,
     ) -> Result<usize, StorageError> {
+        let prune_by_days = policy.max_days > 0;
+        let prune_by_items = policy.max_items > 0;
+        if !prune_by_days && !prune_by_items {
+            return Ok(0);
+        }
+
         let cutoff_ms = now_ms - (policy.max_days as i64) * 86_400_000;
+        let mut conditions = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        if prune_by_days {
+            bind_vals.push(rusqlite::types::Value::Integer(cutoff_ms));
+            conditions.push(format!("updated_at < ?{}", bind_vals.len()));
+        }
+        if prune_by_items {
+            bind_vals.push(rusqlite::types::Value::Integer(policy.max_items as i64));
+            conditions.push(format!(
+                "id NOT IN (
+                   SELECT id FROM clip_items
+                   WHERE is_pinned = 0 AND group_id IS NULL
+                   ORDER BY updated_at DESC
+                   LIMIT ?{}
+                 )",
+                bind_vals.len()
+            ));
+        }
+        let sql = format!(
+            "SELECT id, blob_ref, thumb_ref
+             FROM clip_items
+             WHERE is_pinned = 0 AND group_id IS NULL
+               AND ({})",
+            conditions.join(" OR ")
+        );
+
         let candidates: Vec<(i64, Option<String>, Option<String>)> = {
             let conn = self.lock_conn()?;
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, blob_ref, thumb_ref
-                     FROM clip_items
-                     WHERE is_pinned = 0 AND group_id IS NULL
-                       AND (
-                         updated_at < ?1
-                         OR id NOT IN (
-                           SELECT id FROM clip_items
-                           WHERE is_pinned = 0 AND group_id IS NULL
-                           ORDER BY updated_at DESC
-                           LIMIT ?2
-                         )
-                       )",
-                )
+                .prepare(&sql)
                 .map_err(|err| StorageError::Database(format!("prune prepare failed: {err}")))?;
 
             let rows = stmt
-                .query_map(params![cutoff_ms, policy.max_items as i64], |r| {
+                .query_map(rusqlite::params_from_iter(bind_vals), |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })
                 .map_err(|err| StorageError::Database(format!("prune query failed: {err}")))?;

@@ -169,11 +169,15 @@ jobs:
             <string>APPL</string>
             <key>LSUIElement</key>
             <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
             <key>NSHighResolutionCapable</key>
             <true/>
           </dict>
           </plist>
           EOF
+          codesign --force --deep --sign - ClipboardX.app
+          codesign --verify --deep --strict ClipboardX.app
           ditto -c -k --sequesterRsrc --keepParent ClipboardX.app dist/clipboardx-macos-aarch64.zip
           mkdir -p dmg_root
           cp -R ClipboardX.app dmg_root/

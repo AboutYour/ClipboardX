@@ -4,7 +4,31 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
-## [Unreleased]
+## [v0.3.4] - 2026-12-03
+
+### ✨ 新功能与体验优化
+- **3 档界面字号设置**：在「外观与双主题」新增 `紧凑 (100%)` / `标准 (112%)` / `舒适大字 (125%)` 预设，联动调整列表行高、正文字号与代码预览区排版，高分屏阅读更轻松。
+- **「全部」列表收藏可见性开关**：在「常规」新增「全部列表隐藏已收藏条目」开关（默认开启，关闭后收藏项以金色星标显示在「全部」中），同时满足纯净时间流与全集浏览两种习惯。
+- **永不清理策略与加密数据目录入口**：保留天数与最大条数新增「永不清理 / 不限条数」选项；存储页直接展示本地加密数据路径并提供一键「打开目录 / 复制路径」。
+- **Ditto 数据库一键迁移 (`Ditto.db`)**：支持自动探测本机 Windows / Microsoft Store 版 Ditto 数据库路径（也支持手动选择 `.db`），以只读方式安全导入文本、富文本、PNG/`CF_DIB` 图片、自定义分组、置顶（收藏）与备注，自动加密并按 SHA-256 幂等去重。
+- **浅色主题色阶与阴影精细对齐**：全量对齐 Minimal Light 主题表面色阶与双层环境投影 Token。
+
+### 🐛 问题修复
+- **修复 macOS 启动崩溃 (`platform ivar is missing`)**：将系统托盘与全局热键初始化延后至 GPUI 应用事件循环就绪之后执行，避免 `NSStatusBar` 抢先创建普通 `NSApplication` 单例导致 `GPUIApplication` 缺少 `platform` ivar 崩溃退出（Fixes #2）。
+- **完善 macOS `.app` 打包签名与系统版本声明**：发布流程新增 `codesign --force --deep --sign -` 整包 ad-hoc 签名与 `LSMinimumSystemVersion (13.0)`，改善 macOS Gatekeeper 首次打开体验。
+
+---
+
+### ✨ What's New & Improvements (English)
+- **3-Tier Interface Font Scale**: Added `Compact (100%)` / `Standard (112%)` / `Comfortable (125%)` presets under Appearance, scaling list row heights, titles, preview body, and code blocks together for comfortable HiDPI reading.
+- **Configurable Favorites Visibility in "All" Tab**: Added a toggle in General settings to hide or show starred favorites inside the default "All" timeline (enabled by default).
+- **Never Auto-Prune & Data Directory Controls**: Added `Never` / `Unlimited` retention options; Storage settings now display the encrypted data directory path with one-click `Open Folder` and `Copy Path` actions.
+- **One-Click Ditto Database Migration (`Ditto.db`)**: Automatically detects local Windows / Microsoft Store Ditto databases (or pick any `.db` manually) and performs read-only, SHA-256 deduplicated migration of text, rich text, PNG/`CF_DIB` images, groups, sticky favorites, and quick-paste aliases.
+- **Refined Minimal Light Tokens**: Aligned Minimal Light tonal surface palette and ambient shadow tokens across the desktop UI.
+
+### 🐛 Bug Fixes (English)
+- **Fixed macOS Launch Crash (`platform ivar is missing`)**: Deferred system tray and global hotkey initialization until after GPUI's native `Application::run` finishes initializing `GPUIApplication`, preventing `tray-icon` from prematurely instantiating a plain `NSApplication` singleton (Fixes #2).
+- **Improved macOS App Packaging**: Added ad-hoc deep code signing (`codesign --force --deep --sign -`) and `LSMinimumSystemVersion (13.0)` in `Info.plist` during release builds.
 
 ## [v0.3.3] - 2026-12-03
 

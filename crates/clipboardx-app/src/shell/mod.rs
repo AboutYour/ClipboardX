@@ -1675,6 +1675,7 @@ impl AppWorkspaceView {
             self.sync_theme_transition(window, cx);
             self.history.update(cx, |view, cx| {
                 view.refresh_locale_placeholders(window, cx);
+                view.refresh_items(cx);
             });
             if let Some(settings) = &self.settings {
                 settings.update(cx, |view, cx| {
