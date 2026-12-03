@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 const PLATFORM_ASSETS: &[(&str, &str)] = &[
     ("windows-x86_64", "clipboardx-windows-x86_64-portable.zip"),
     ("macos-aarch64", "clipboardx-macos-aarch64.zip"),
+    ("macos-x86_64", "clipboardx-macos-x86_64.zip"),
     ("linux-x86_64", "clipboardx-linux-x86_64.AppImage"),
 ];
 

@@ -4,13 +4,18 @@ use std::time::{Duration, Instant};
 
 use clipboardx_core::service::format_bytes;
 use clipboardx_model::{
-    ClipItem, ClipKind, ClipboardPayload, PlatformBridge, SmartSubtype, VaultEntry,
+    AppConfig, ClipItem, ClipKind, ClipboardPayload, PlatformBridge, SmartSubtype, VaultEntry,
 };
-use clipboardx_platform::{open_external_url, reveal_file_in_os};
+use clipboardx_platform::{
+    HoverPopupPlacement, cursor_screen_y, open_external_url, position_hover_preview_popup,
+    reveal_file_in_os,
+};
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Image, ImageSource, ObjectFit, Render, SharedString,
-    StyledText, Task, Window, div, img, px,
+    AnyElement, Context, Entity, FontWeight, Image, ImageSource, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Render, SharedString, StyledText, Task, Window, div,
+    img, px,
 };
 use rust_i18n::t;
 
@@ -18,6 +23,7 @@ use crate::history::preview::{
     PreparedPreview, compute_color_formats, format_relative_time, format_unix_timestamp,
     parse_url_parts, tokens_to_highlights,
 };
+use crate::icons::{render_selectable_text_box, selected_textarea_snippet, sync_readonly_textarea};
 use crate::shell::WINDOW_SHADOW_MARGIN;
 use crate::state::AppRuntime;
 use crate::theme::{
@@ -25,11 +31,12 @@ use crate::theme::{
     lerp_f32, mono_font_family, parse_hex_str_hsla, ui_font_family, ui_weight_bold,
 };
 
-/// Fixed outer visual canvas size of the pooled hover preview window (`340 × 268`).
+/// Fixed outer visual canvas size of the pooled hover preview window (`340 × 440`).
 /// Keeping the host canvas constant avoids DXGI `ResizeBuffers` swapchain churn while individual
-/// content cards size themselves dynamically and pass through exterior hit-tests.
+/// content cards size themselves dynamically (or follow the user's persisted height) and pass
+/// through exterior hit-tests.
 pub const HOVER_POPUP_CANVAS_WIDTH: f32 = 340.0;
-pub const HOVER_POPUP_CANVAS_HEIGHT: f32 = 268.0;
+pub const HOVER_POPUP_CANVAS_HEIGHT: f32 = AppConfig::HOVER_PREVIEW_HEIGHT_MAX;
 
 /// Pure-image full-bleed preview bounds when no OCR strip is attached.
 pub const HOVER_IMG_MAX_WIDTH: f32 = 260.0;
@@ -39,11 +46,74 @@ pub const HOVER_IMG_MIN_SIDE: f32 = 36.0;
 pub const HOVER_CARD_RADIUS: f32 = 12.0;
 pub const HOVER_CARD_GAP: f32 = 8.0;
 
-/// Exact logical dimensions of the active rounded preview card inside the `340 × 268` canvas.
+/// Exact logical dimensions of the active rounded preview card inside the pooled canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoverCardGeometry {
     pub card_w: f32,
     pub card_h: f32,
+}
+
+/// Estimates visual wrapped line count for mixed CJK/ASCII text inside a line budget measured
+/// in full-width CJK character units.
+fn estimate_hover_wrapped_lines(text: &str, max_units_per_line: f32) -> usize {
+    let budget = max_units_per_line.max(8.0);
+    let mut total_lines: usize = 0;
+
+    for raw_line in text.split('\n') {
+        let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if trimmed.is_empty() {
+            total_lines += 1;
+            continue;
+        }
+        let mut units = 0.0_f32;
+        for ch in trimmed.chars() {
+            units += if ch == '\t' {
+                2.0
+            } else if ch.is_ascii() {
+                0.58
+            } else {
+                1.0
+            };
+        }
+        total_lines += ((units / budget).ceil() as usize).max(1);
+    }
+
+    total_lines.max(1)
+}
+
+/// Returns whether a hover preview card supports vertical resizing via the bottom drag handle.
+pub fn hover_content_supports_custom_height(content: &HoverPreviewContent) -> bool {
+    match content {
+        HoverPreviewContent::Clip { item, image, .. } => match item.summary.kind {
+            ClipKind::Image => !item.summary.ocr_text.trim().is_empty(),
+            ClipKind::Files => true,
+            ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
+                SmartSubtype::Color | SmartSubtype::Timestamp => false,
+                SmartSubtype::Base64 => image.is_none(),
+                SmartSubtype::Plain
+                | SmartSubtype::Code
+                | SmartSubtype::Json
+                | SmartSubtype::Url
+                | SmartSubtype::Jwt => true,
+            },
+        },
+        HoverPreviewContent::Vault(_) => false,
+    }
+}
+
+/// Computes adaptive card dimensions and applies an optional user-persisted height override when
+/// the card type supports vertical resizing.
+pub fn compute_spec_geometry_with_height(
+    content: &HoverPreviewContent,
+    custom_height: Option<f32>,
+) -> HoverCardGeometry {
+    let mut geom = compute_spec_geometry(content);
+    if hover_content_supports_custom_height(content)
+        && let Some(h) = custom_height.filter(|v| v.is_finite())
+    {
+        geom.card_h = AppConfig::clamp_hover_preview_height(h).min(HOVER_POPUP_CANVAS_HEIGHT);
+    }
+    geom
 }
 
 /// Computes aspect-preserving dimensions for full-bleed image-only hover preview cards.
@@ -78,14 +148,16 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
                     compute_hover_image_geometry(w, h)
                 } else {
                     HoverCardGeometry {
-                        card_w: 308.0,
-                        card_h: 240.0,
+                        card_w: 320.0,
+                        card_h: 296.0,
                     }
                 }
             }
             ClipKind::Files => {
                 let rows = prepared.file_entries.len().clamp(1, 5) as f32;
-                let h = (60.0 + rows * 31.0).clamp(104.0, 240.0);
+                let has_ocr = !item.summary.ocr_text.trim().is_empty();
+                let ocr_extra = if has_ocr { 104.0 } else { 0.0 };
+                let h = (66.0 + rows * 31.0 + ocr_extra).clamp(110.0, 296.0);
                 HoverCardGeometry {
                     card_w: 320.0,
                     card_h: h,
@@ -103,9 +175,9 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
                         .map_or(0, |p| p.params.len())
                         .min(4) as f32;
                     let h = if param_rows == 0.0 {
-                        136.0
+                        144.0
                     } else {
-                        (144.0 + param_rows * 26.0).clamp(172.0, 252.0)
+                        (152.0 + param_rows * 26.0).clamp(178.0, 268.0)
                     };
                     HoverCardGeometry {
                         card_w: 320.0,
@@ -114,7 +186,7 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
                 }
                 SmartSubtype::Jwt => HoverCardGeometry {
                     card_w: 332.0,
-                    card_h: 236.0,
+                    card_h: 248.0,
                 },
                 SmartSubtype::Timestamp => HoverCardGeometry {
                     card_w: 308.0,
@@ -129,29 +201,40 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
                     } else {
                         HoverCardGeometry {
                             card_w: 320.0,
-                            card_h: 196.0,
+                            card_h: 204.0,
                         }
                     }
                 }
                 SmartSubtype::Json | SmartSubtype::Code => {
-                    let lines = prepared.code_total_lines.clamp(3, 11) as f32;
-                    let h = (70.0 + lines * 16.5).round().clamp(120.0, 262.0);
+                    let wrapped = if prepared.code_visible.is_empty() {
+                        prepared.code_total_lines
+                    } else {
+                        estimate_hover_wrapped_lines(&prepared.code_visible, 28.0)
+                    };
+                    let lines = wrapped.max(prepared.code_total_lines).clamp(3, 14) as f32;
+                    let h = (76.0 + lines * 16.5).round().clamp(128.0, 316.0);
                     HoverCardGeometry {
                         card_w: 340.0,
                         card_h: h,
                     }
                 }
                 SmartSubtype::Plain => {
-                    let est_wrapped = (prepared.char_count / 28).max(prepared.line_count);
-                    let lines = est_wrapped.clamp(2, 10) as f32;
+                    let sample = if prepared.plain_truncated.is_empty() {
+                        item.summary.preview_text.as_str()
+                    } else {
+                        prepared.plain_truncated.as_str()
+                    };
+                    let est_wrapped =
+                        estimate_hover_wrapped_lines(sample, 23.0).max(prepared.line_count);
+                    let lines = est_wrapped.clamp(2, 13) as f32;
                     let rtf_extra = if item.summary.kind == ClipKind::RichText {
                         6.0
                     } else {
                         0.0
                     };
-                    let h = (66.0 + lines * 18.0 + rtf_extra)
+                    let h = (76.0 + lines * 18.0 + rtf_extra)
                         .round()
-                        .clamp(104.0, 252.0);
+                        .clamp(112.0, 316.0);
                     HoverCardGeometry {
                         card_w: 320.0,
                         card_h: h,
@@ -187,41 +270,70 @@ pub struct HoverPreviewSpec {
     pub content: HoverPreviewContent,
     pub geometry: HoverCardGeometry,
     pub opened_on_left: bool,
+    pub anchor_row_center_y: i32,
 }
 
-/// Borderless, non-activating (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`) smart hover preview window:
-/// - Zero focus steal when glancing or scrubbing rows via mouse / `Up` / `Down` keys;
-/// - Supports moving the pointer across the `8px` bridge into the card to scroll long text/code
-///   and one-click copy formatted snippets, color codes, URL params, timestamps, or OCR text.
+/// Borderless smart hover preview window:
+/// - Shown with `SWP_NOACTIVATE` so glancing or scrubbing rows never steals main-panel focus;
+/// - Direct clicks activate the popup so native text-selection highlights render clearly and
+///   `Ctrl/Cmd+C` copies selected snippets silently without polluting clipboard history;
+/// - Supports bottom drag-to-resize height with silent persistence and double-click auto-reset.
 pub struct HoverPreviewPopupView {
     runtime: Rc<AppRuntime>,
     spec: HoverPreviewSpec,
+    selectable_text: Entity<TextareaState>,
     cached_theme_sig: ThemeSignature,
     cached_palette: ThemePalette,
     entrance_started_at: Option<Instant>,
     pointer_inside: bool,
+    resizing_height: Option<(i32, f32)>,
+    resize_finished_at: Option<Instant>,
     copied_feedback: Option<(SharedString, Instant)>,
     feedback_clear_task: Option<Task<()>>,
+}
+
+fn extract_hover_selectable_text(spec: &HoverPreviewSpec) -> String {
+    match &spec.content {
+        HoverPreviewContent::Clip { item, prepared, .. } => match item.summary.kind {
+            ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
+                SmartSubtype::Plain => prepared.plain_truncated.clone(),
+                SmartSubtype::Code | SmartSubtype::Json => prepared.code_visible.clone(),
+                SmartSubtype::Base64 => prepared.base64_decoded_truncated.clone(),
+                _ => String::new(),
+            },
+            ClipKind::Image | ClipKind::Files => item.summary.ocr_text.trim().to_owned(),
+        },
+        HoverPreviewContent::Vault(_) => String::new(),
+    }
 }
 
 impl HoverPreviewPopupView {
     pub fn new(
         runtime: Rc<AppRuntime>,
         spec: HoverPreviewSpec,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let cfg = runtime.snapshot_config();
         let theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
+        let initial_text = extract_hover_selectable_text(&spec);
+        let selectable_text = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(true)
+                .default_value(initial_text)
+        });
         cx.notify();
         Self {
             runtime,
             spec,
+            selectable_text,
             cached_theme_sig: theme_sig,
             cached_palette: palette,
             entrance_started_at: Some(Instant::now()),
             pointer_inside: false,
+            resizing_height: None,
+            resize_finished_at: None,
             copied_feedback: None,
             feedback_clear_task: None,
         }
@@ -231,7 +343,7 @@ impl HoverPreviewPopupView {
         &mut self,
         spec: HoverPreviewSpec,
         animate_entrance: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         let cfg = self.runtime.snapshot_config();
@@ -240,7 +352,11 @@ impl HoverPreviewPopupView {
             self.cached_theme_sig = next_sig;
             self.cached_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         }
+        let next_text = extract_hover_selectable_text(&spec);
+        sync_readonly_textarea(&self.selectable_text, &next_text, window, cx);
         self.spec = spec;
+        self.resizing_height = None;
+        self.resize_finished_at = None;
         self.copied_feedback = None;
         self.feedback_clear_task = None;
         if animate_entrance {
@@ -260,11 +376,135 @@ impl HoverPreviewPopupView {
     }
 
     pub fn is_pointer_inside(&self) -> bool {
-        self.pointer_inside
+        self.pointer_inside || self.is_resize_guard_active()
+    }
+
+    pub fn is_resizing_height(&self) -> bool {
+        self.resizing_height.is_some()
+    }
+
+    /// Returns `true` while actively dragging the bottom height handle, or during a short
+    /// post-release grace period so overshooting past the maximum height never dismisses the card.
+    pub fn is_resize_guard_active(&self) -> bool {
+        self.resizing_height.is_some()
+            || self
+                .resize_finished_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(650))
     }
 
     pub fn clear_pointer_inside(&mut self) {
         self.pointer_inside = false;
+        self.resizing_height = None;
+        self.resize_finished_at = None;
+    }
+
+    /// Polls global screen cursor & left-button state while resizing so dragging beyond the
+    /// card's bottom edge smoothly clamps at bounds and commits cleanly on release anywhere.
+    pub fn poll_height_resize(
+        &mut self,
+        left_button_down: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.resizing_height.is_none() {
+            return false;
+        }
+        if !left_button_down {
+            self.finish_height_resize(cx);
+            return false;
+        }
+        if let Some(cur_y) = cursor_screen_y() {
+            self.apply_height_resize_screen_y(cur_y, window, cx);
+        }
+        true
+    }
+
+    fn sync_popup_hitbox(&self, window: &Window) {
+        let scale = window.scale_factor().max(0.5);
+        let geom = self.spec.geometry;
+        let placement = HoverPopupPlacement {
+            phys_canvas_w: (HOVER_POPUP_CANVAS_WIDTH * scale).round() as i32,
+            phys_canvas_h: (HOVER_POPUP_CANVAS_HEIGHT * scale).round() as i32,
+            phys_card_w: (geom.card_w * scale).round() as i32,
+            phys_card_h: (geom.card_h * scale).round() as i32,
+            phys_card_radius: (HOVER_CARD_RADIUS * scale).round() as i32,
+            phys_shadow_margin: (WINDOW_SHADOW_MARGIN * scale).round() as i32,
+            phys_row_center_y: self.spec.anchor_row_center_y,
+            gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
+        };
+        let _ = position_hover_preview_popup(placement);
+    }
+
+    fn start_height_resize(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        cx.stop_propagation();
+        if ev.click_count >= 2 {
+            // Double-click resets the custom height back to adaptive sizing.
+            self.resizing_height = None;
+            self.resize_finished_at = Some(Instant::now());
+            self.runtime.persist_hover_preview_height(None);
+            self.spec.geometry = compute_spec_geometry(&self.spec.content);
+            self.sync_popup_hitbox(window);
+            cx.notify();
+            return;
+        }
+        let start_y = cursor_screen_y().unwrap_or_else(|| f32::from(ev.position.y).round() as i32);
+        self.resize_finished_at = None;
+        self.resizing_height = Some((start_y, self.spec.geometry.card_h));
+        cx.notify();
+    }
+
+    fn apply_height_resize_screen_y(
+        &mut self,
+        cur_y: i32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some((start_y, start_h)) = self.resizing_height else {
+            return;
+        };
+        let scale = window.scale_factor().max(0.5);
+        // The card is vertically centered in the fixed pooled canvas, so multiplying vertical
+        // cursor delta by 2.0 keeps the bottom handle locked 1:1 under the pointer without
+        // moving the outer OS window.
+        let delta_logical = ((cur_y - start_y) as f32 / scale) * 2.0;
+        let next_h = AppConfig::clamp_hover_preview_height(start_h + delta_logical)
+            .min(HOVER_POPUP_CANVAS_HEIGHT);
+        if (next_h - self.spec.geometry.card_h).abs() >= 1.0 {
+            self.spec.geometry.card_h = next_h;
+            self.sync_popup_hitbox(window);
+            cx.notify();
+        }
+    }
+
+    fn update_height_resize(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.resizing_height.is_none() {
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.finish_height_resize(cx);
+            return;
+        }
+        let cur_y = cursor_screen_y().unwrap_or_else(|| f32::from(ev.position.y).round() as i32);
+        self.apply_height_resize_screen_y(cur_y, window, cx);
+    }
+
+    fn finish_height_resize(&mut self, cx: &mut Context<'_, Self>) {
+        if self.resizing_height.take().is_some() {
+            self.resize_finished_at = Some(Instant::now());
+            self.runtime
+                .persist_hover_preview_height(Some(self.spec.geometry.card_h));
+            cx.notify();
+        }
     }
 
     fn copy_text_with_feedback(
@@ -426,6 +666,8 @@ impl HoverPreviewPopupView {
         let header_action = self.render_header_chip(item, prep, copied_key, palette, cx);
         let body =
             self.render_clip_body(item, prep, image, image_orig_dims, copied_key, palette, cx);
+        let resizable = hover_content_supports_custom_height(&self.spec.content);
+        let is_resizing = self.resizing_height.is_some();
 
         div()
             .size_full()
@@ -434,7 +676,7 @@ impl HoverPreviewPopupView {
             .text_color(palette.text_primary)
             .pt(px(10.0))
             .px(px(11.0))
-            .pb(px(10.0))
+            .pb(px(if resizable { 2.0 } else { 10.0 }))
             .flex()
             .flex_col()
             .gap(px(7.0))
@@ -501,6 +743,28 @@ impl HoverPreviewPopupView {
                     .overflow_hidden()
                     .child(body),
             )
+            .when(resizable, |el| {
+                el.child(
+                    div()
+                        .id("hover-preview-resize-handle")
+                        .occlude()
+                        .w_full()
+                        .h(px(10.0))
+                        .flex_shrink_0()
+                        .cursor_ns_resize()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::start_height_resize))
+                        .child(div().w(px(34.0)).h(px(3.0)).rounded(px(999.0)).bg(
+                            if is_resizing {
+                                palette.accent_blue
+                            } else {
+                                palette.bg_hover
+                            },
+                        )),
+                )
+            })
             .into_any_element()
     }
 
@@ -513,32 +777,36 @@ impl HoverPreviewPopupView {
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         match item.summary.kind {
-            ClipKind::Image => {
+            ClipKind::Image | ClipKind::Files => {
                 let ocr = item.summary.ocr_text.trim().to_owned();
                 if ocr.is_empty() {
                     return None;
                 }
-                Some(self.copy_micro_chip(
-                    "hov-copy-ocr",
-                    &t!("preview.ocr_copy"),
-                    ocr,
-                    copied_key,
-                    palette,
-                    cx,
-                ))
+                let selected = selected_textarea_snippet(&self.selectable_text, cx);
+                let (label, payload) = if let Some(sel) = selected {
+                    (t!("preview.copy_selected").to_string(), sel)
+                } else {
+                    (t!("preview.ocr_copy").to_string(), ocr)
+                };
+                Some(self.copy_micro_chip("hov-copy-ocr", &label, payload, copied_key, palette, cx))
             }
-            ClipKind::Files => None,
             ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
                 SmartSubtype::Json | SmartSubtype::Code => {
-                    let label = if item.summary.subtype == SmartSubtype::Json {
-                        t!("preview.copy_formatted").to_string()
+                    let selected = selected_textarea_snippet(&self.selectable_text, cx);
+                    let (label, payload) = if let Some(sel) = selected {
+                        (t!("preview.copy_selected").to_string(), sel)
+                    } else if item.summary.subtype == SmartSubtype::Json {
+                        (
+                            t!("preview.copy_formatted").to_string(),
+                            prep.code_formatted.clone(),
+                        )
                     } else {
-                        t!("preview.copy").to_string()
+                        (t!("preview.copy").to_string(), prep.code_formatted.clone())
                     };
                     Some(self.copy_micro_chip(
                         "hov-copy-code",
                         &label,
-                        prep.code_formatted.clone(),
+                        payload,
                         copied_key,
                         palette,
                         cx,
@@ -610,15 +878,18 @@ impl HoverPreviewPopupView {
                     ))
                 }
                 SmartSubtype::Plain => {
-                    let label = if item.summary.kind == ClipKind::RichText {
-                        t!("footer.paste_plain").to_string()
+                    let selected = selected_textarea_snippet(&self.selectable_text, cx);
+                    let (label, payload) = if let Some(sel) = selected {
+                        (t!("preview.copy_selected").to_string(), sel)
+                    } else if item.summary.kind == ClipKind::RichText {
+                        (t!("footer.paste_plain").to_string(), item.full_text.clone())
                     } else {
-                        t!("preview.copy").to_string()
+                        (t!("preview.copy").to_string(), item.full_text.clone())
                     };
                     Some(self.copy_micro_chip(
                         "hov-copy-plain",
                         &label,
-                        item.full_text.clone(),
+                        payload,
                         copied_key,
                         palette,
                         cx,
@@ -686,7 +957,7 @@ impl HoverPreviewPopupView {
         match item.summary.kind {
             ClipKind::Image => {
                 let (w, h) = image_orig_dims;
-                let ocr_text = item.summary.ocr_text.trim().to_owned();
+                let weak_copy = cx.weak_entity();
                 div()
                     .size_full()
                     .flex()
@@ -695,7 +966,7 @@ impl HoverPreviewPopupView {
                     .child(
                         div()
                             .flex_1()
-                            .min_h_0()
+                            .min_h(px(88.0))
                             .w_full()
                             .rounded(px(8.0))
                             .bg(palette.bg_code)
@@ -707,7 +978,7 @@ impl HoverPreviewPopupView {
                             .child(if let Some(decoded) = image {
                                 img(ImageSource::Image(decoded))
                                     .max_w_full()
-                                    .max_h(px(116.0))
+                                    .max_h_full()
                                     .rounded(px(6.0))
                                     .object_fit(ObjectFit::Contain)
                                     .into_any_element()
@@ -724,24 +995,36 @@ impl HoverPreviewPopupView {
                         div()
                             .id("hover-img-ocr-scroll")
                             .w_full()
-                            .h(px(64.0))
-                            .flex_shrink_0()
+                            .flex_1()
+                            .min_h(px(74.0))
                             .rounded(px(7.0))
                             .bg(palette.bg_code)
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .overflow_y_scroll()
-                            .text_size(px(10.5))
-                            .line_height(px(15.0))
-                            .text_color(palette.text_primary)
-                            .child(ocr_text),
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .overflow_hidden()
+                            .child(render_selectable_text_box(
+                                "hover-img-ocr-selectable",
+                                &self.selectable_text,
+                                10.5,
+                                15.5,
+                                ui_font_family(),
+                                palette.text_primary,
+                                Rc::new(move |sel, cx| {
+                                    let _ = weak_copy.update(cx, |this, cx| {
+                                        this.copy_text_with_feedback("hov-copy-ocr", sel, cx);
+                                    });
+                                }),
+                            )),
                     )
                     .into_any_element()
             }
             ClipKind::Files => {
+                let has_ocr = !item.summary.ocr_text.trim().is_empty();
                 let mut list = div()
                     .id("hover-files-scroll")
-                    .size_full()
+                    .w_full()
+                    .when(has_ocr, |el| el.flex_shrink_0().max_h(px(116.0)))
+                    .when(!has_ocr, |el| el.size_full())
                     .rounded(px(8.0))
                     .bg(palette.bg_code)
                     .p(px(6.0))
@@ -840,7 +1123,43 @@ impl HoverPreviewPopupView {
                             }),
                     );
                 }
-                list.into_any_element()
+                if has_ocr {
+                    let weak_copy = cx.weak_entity();
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(list)
+                        .child(
+                            div()
+                                .id("hover-file-ocr-scroll")
+                                .flex_1()
+                                .min_h(px(72.0))
+                                .w_full()
+                                .rounded(px(7.0))
+                                .bg(palette.bg_code)
+                                .px(px(9.0))
+                                .py(px(7.0))
+                                .overflow_hidden()
+                                .child(render_selectable_text_box(
+                                    "hover-file-ocr-selectable",
+                                    &self.selectable_text,
+                                    10.5,
+                                    15.5,
+                                    ui_font_family(),
+                                    palette.text_primary,
+                                    Rc::new(move |sel, cx| {
+                                        let _ = weak_copy.update(cx, |this, cx| {
+                                            this.copy_text_with_feedback("hov-copy-ocr", sel, cx);
+                                        });
+                                    }),
+                                )),
+                        )
+                        .into_any_element()
+                } else {
+                    list.into_any_element()
+                }
             }
             ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
                 SmartSubtype::Color => {
@@ -1298,58 +1617,55 @@ impl HoverPreviewPopupView {
                         .into_any_element()
                 }
                 SmartSubtype::Json | SmartSubtype::Code => {
-                    let visible = prep.code_visible.clone();
-                    let line_numbers = prep.code_line_numbers.clone();
-                    let gutter_w = prep.code_gutter_width;
-                    let highlights = tokens_to_highlights(&prep.code_tokens, palette);
-
+                    let weak_copy = cx.weak_entity();
                     div()
                         .id("hover-code-scroll")
                         .size_full()
                         .rounded(px(8.0))
                         .bg(palette.bg_code)
                         .px(px(9.0))
-                        .py(px(8.0))
-                        .overflow_y_scroll()
-                        .flex()
-                        .items_start()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .w(px(gutter_w))
-                                .flex_shrink_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(9.5))
-                                .line_height(px(15.5))
-                                .text_color(palette.text_muted)
-                                .text_right()
-                                .child(line_numbers),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(10.5))
-                                .line_height(px(15.5))
-                                .text_color(palette.text_primary)
-                                .child(StyledText::new(visible).with_highlights(highlights)),
-                        )
+                        .py(px(7.0))
+                        .overflow_hidden()
+                        .child(render_selectable_text_box(
+                            "hover-code-selectable",
+                            &self.selectable_text,
+                            10.5,
+                            15.5,
+                            mono_font_family(),
+                            palette.text_primary,
+                            Rc::new(move |sel, cx| {
+                                let _ = weak_copy.update(cx, |this, cx| {
+                                    this.copy_text_with_feedback("hov-copy-code", sel, cx);
+                                });
+                            }),
+                        ))
                         .into_any_element()
                 }
-                SmartSubtype::Plain => div()
-                    .id("hover-plain-scroll")
-                    .size_full()
-                    .rounded(px(8.0))
-                    .bg(palette.bg_code)
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .overflow_y_scroll()
-                    .text_size(px(11.5))
-                    .line_height(px(17.5))
-                    .text_color(palette.text_primary)
-                    .child(prep.plain_truncated.clone())
-                    .into_any_element(),
+                SmartSubtype::Plain => {
+                    let weak_copy = cx.weak_entity();
+                    div()
+                        .id("hover-plain-scroll")
+                        .size_full()
+                        .rounded(px(8.0))
+                        .bg(palette.bg_code)
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .overflow_hidden()
+                        .child(render_selectable_text_box(
+                            "hover-plain-selectable",
+                            &self.selectable_text,
+                            11.5,
+                            18.0,
+                            ui_font_family(),
+                            palette.text_primary,
+                            Rc::new(move |sel, cx| {
+                                let _ = weak_copy.update(cx, |this, cx| {
+                                    this.copy_text_with_feedback("hov-copy-plain", sel, cx);
+                                });
+                            }),
+                        ))
+                        .into_any_element()
+                }
             },
         }
     }
@@ -1536,6 +1852,13 @@ impl Render for HoverPreviewPopupView {
             .items_center()
             .when(on_left, |d| d.justify_end())
             .when(!on_left, |d| d.justify_start())
+            .on_mouse_move(cx.listener(Self::update_height_resize))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.finish_height_resize(cx);
+                }),
+            )
             .child(
                 div()
                     .id("hover-preview-card")
@@ -1646,5 +1969,47 @@ mod tests {
         });
         assert_eq!(g_code.card_w, 340.0);
         assert!(g_code.card_h <= HOVER_POPUP_CANVAS_HEIGHT);
+    }
+
+    #[test]
+    fn cjk_wrapping_and_custom_height_override_work_as_expected() {
+        let cjk_text = "今天认识新朋友的速度太快，主页的小按钮暂时进入“喝茶休息模式”了。\n大家不用愁，先在下面随便聊聊互相留个印象，等恢复后再一起交流。";
+        let item = dummy_clip_item(ClipKind::Text, SmartSubtype::Plain, cjk_text);
+        let prep = PreparedPreview::from_item(&item);
+        let content = HoverPreviewContent::Clip {
+            item: Rc::new(item),
+            prepared: Rc::new(prep),
+            image: None,
+            image_orig_dims: (0, 0),
+        };
+        let adaptive = compute_spec_geometry(&content);
+        assert!(
+            adaptive.card_h >= 148.0,
+            "CJK paragraph should reserve enough lines without slicing the bottom row, got {}",
+            adaptive.card_h
+        );
+        let overridden = compute_spec_geometry_with_height(&content, Some(380.0));
+        assert_eq!(overridden.card_h, 380.0);
+
+        let clamped_high = compute_spec_geometry_with_height(&content, Some(999.0));
+        assert_eq!(clamped_high.card_h, HOVER_POPUP_CANVAS_HEIGHT);
+
+        let clamped_low = compute_spec_geometry_with_height(&content, Some(80.0));
+        assert_eq!(clamped_low.card_h, AppConfig::HOVER_PREVIEW_HEIGHT_MIN);
+
+        // Image without OCR stays aspect-preserving and ignores custom height override.
+        let img_item = dummy_clip_item(ClipKind::Image, SmartSubtype::Plain, "");
+        let img_prep = PreparedPreview::from_item(&img_item);
+        let pure_img = HoverPreviewContent::Clip {
+            item: Rc::new(img_item),
+            prepared: Rc::new(img_prep),
+            image: None,
+            image_orig_dims: (1920, 1080),
+        };
+        assert!(!hover_content_supports_custom_height(&pure_img));
+        assert_eq!(
+            compute_spec_geometry_with_height(&pure_img, Some(380.0)).card_h,
+            146.0
+        );
     }
 }

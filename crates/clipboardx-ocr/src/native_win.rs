@@ -1,7 +1,26 @@
 use clipboardx_model::{OcrError, OcrOutput, OcrProvider};
-use windows::Graphics::Imaging::BitmapDecoder;
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
+    ColorManagementMode, ExifOrientationMode,
+};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+
+const FALLBACK_MAX_OCR_DIMENSION: u32 = 2600;
+
+/// Computes aspect-preserving scaled `(width, height)` when either side exceeds WinRT
+/// `OcrEngine::MaxImageDimension()`, returning `None` when the image already fits.
+fn compute_ocr_scaled_dimensions(width: u32, height: u32, max_dim: u32) -> Option<(u32, u32)> {
+    let limit = max_dim.max(64);
+    let longest = width.max(height);
+    if width == 0 || height == 0 || longest <= limit {
+        return None;
+    }
+    let scale = f64::from(limit) / f64::from(longest);
+    let scaled_w = ((f64::from(width) * scale).floor() as u32).clamp(1, limit);
+    let scaled_h = ((f64::from(height) * scale).floor() as u32).clamp(1, limit);
+    Some((scaled_w, scaled_h))
+}
 
 /// Native Windows 10/11 OCR engine backed by safe WinRT `Windows.Media.Ocr`.
 #[derive(Debug, Default)]
@@ -58,8 +77,28 @@ impl OcrProvider for WindowsNativeOcrProvider {
             .join()
             .map_err(|err| OcrError::Inference(format!("await BitmapDecoder failed: {err}")))?;
 
+        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(FALLBACK_MAX_OCR_DIMENSION);
+        let raw_w = decoder.PixelWidth().unwrap_or(0);
+        let raw_h = decoder.PixelHeight().unwrap_or(0);
+        let transform = BitmapTransform::new()
+            .map_err(|err| OcrError::Inference(format!("create BitmapTransform failed: {err}")))?;
+        if let Some((scaled_w, scaled_h)) = compute_ocr_scaled_dimensions(raw_w, raw_h, max_dim) {
+            let _ = transform.SetScaledWidth(scaled_w);
+            let _ = transform.SetScaledHeight(scaled_h);
+            let _ = transform.SetInterpolationMode(BitmapInterpolationMode::Fant);
+        }
+
+        // Convert to standard premultiplied Bgra8, respect EXIF orientation (mobile photos sent
+        // through WeChat/QQ/Feishu), and downscale oversized tall/4K screenshots within WinRT's
+        // `MaxImageDimension` ceiling so `RecognizeAsync` never fails silently.
         let bitmap = decoder
-            .GetSoftwareBitmapAsync()
+            .GetSoftwareBitmapTransformedAsync(
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Premultiplied,
+                &transform,
+                ExifOrientationMode::RespectExifOrientation,
+                ColorManagementMode::DoNotColorManage,
+            )
             .map_err(|err| OcrError::Inference(format!("decode SoftwareBitmap failed: {err}")))?
             .join()
             .map_err(|err| OcrError::Inference(format!("await SoftwareBitmap failed: {err}")))?;
@@ -189,5 +228,15 @@ mod tests {
             "{".to_owned(),
         ];
         assert_eq!(join_ocr_words(&code), "pub fn main() {");
+    }
+
+    #[test]
+    fn scales_oversized_tall_or_4k_images_within_winrt_limit() {
+        assert_eq!(compute_ocr_scaled_dimensions(1920, 1080, 2600), None);
+        assert_eq!(compute_ocr_scaled_dimensions(2600, 1200, 2600), None);
+        let scaled = compute_ocr_scaled_dimensions(1200, 5200, 2600);
+        assert_eq!(scaled, Some((600, 2600)));
+        let wide = compute_ocr_scaled_dimensions(3840, 2160, 2600);
+        assert_eq!(wide, Some((2600, 1462)));
     }
 }

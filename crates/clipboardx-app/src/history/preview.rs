@@ -7,16 +7,18 @@ use clipboardx_core::inspector::strip_tracking_params;
 use clipboardx_core::service::format_bytes;
 use clipboardx_model::{ClipItem, ClipItemId, ClipKind, RgbHex, SmartSubtype};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, FontWeight, HighlightStyle, Image, ImageSource, IntoElement, ObjectFit,
-    SharedString, StyledText, Window, div, img, px,
+    AnyElement, App, Entity, FontWeight, HighlightStyle, Image, ImageSource, IntoElement,
+    ObjectFit, SharedString, StyledText, Window, div, img, px,
 };
 use rust_i18n::t;
 
-use crate::icons::kit_icon;
+use crate::icons::{kit_icon, render_selectable_text_box};
 use crate::theme::{
-    ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla, ui_weight_bold,
+    ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla, ui_font_family,
+    ui_weight_bold,
 };
 
 /// Shared callback aliases for preview card interactive actions.
@@ -245,6 +247,8 @@ pub struct PreviewRenderProps<'a> {
     pub ocr_running: bool,
     pub search_query: &'a str,
     pub ui_scale: f32,
+    pub selectable_textarea: Option<&'a Entity<TextareaState>>,
+    pub selected_snippet: Option<String>,
 }
 
 #[inline]
@@ -329,21 +333,16 @@ pub fn render_preview_card(
         palette,
         callbacks,
     );
-    let main_body = render_main_section(
+    let main_body = render_main_section(item, prep, &props, palette, callbacks);
+
+    let bottom_actions = render_clean_action_bar(
         item,
-        prep,
-        props.image_preview,
-        props.image_actual_size,
-        props.copied_badge,
-        props.native_ocr_tag,
-        props.ocr_running,
-        props.search_query,
         props.ui_scale,
+        props.selected_snippet,
+        props.copied_badge,
         palette,
         callbacks,
     );
-
-    let bottom_actions = render_clean_action_bar(item, props.ui_scale, palette, callbacks);
     div()
         .size_full()
         .rounded(px(clipboardx_model::LayoutSpec::RIGHT_SURFACE_RADIUS))
@@ -361,20 +360,20 @@ pub fn render_preview_card(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_main_section(
     item: &ClipItem,
     prep: &PreparedPreview,
-    image_preview: Option<Arc<Image>>,
-    image_actual_size: bool,
-    copied_badge: Option<&str>,
-    native_ocr_tag: &str,
-    ocr_running: bool,
-    search_query: &str,
-    ui_scale: f32,
+    props: &PreviewRenderProps<'_>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let image_preview = props.image_preview.clone();
+    let image_actual_size = props.image_actual_size;
+    let copied_badge = props.copied_badge;
+    let native_ocr_tag = props.native_ocr_tag;
+    let ocr_running = props.ocr_running;
+    let ui_scale = props.ui_scale;
+    let selectable_textarea = props.selectable_textarea;
     match item.summary.kind {
         ClipKind::Image => render_image_main(
             item,
@@ -423,18 +422,15 @@ fn render_main_section(
                 palette,
                 &callbacks.on_copy_snippet,
             ),
-            SmartSubtype::Json | SmartSubtype::Code => {
-                render_code_main(item, prep, ui_scale, palette)
-            }
-            SmartSubtype::Plain => render_plain_text_main(
+            SmartSubtype::Json | SmartSubtype::Code => render_code_main(
                 item,
                 prep,
-                copied_badge,
-                search_query,
+                selectable_textarea,
                 ui_scale,
                 palette,
                 callbacks,
             ),
+            SmartSubtype::Plain => render_plain_text_main(item, prep, props, palette, callbacks),
         },
     }
 }
@@ -1670,8 +1666,10 @@ fn render_base64_main(
 fn render_code_main(
     item: &ClipItem,
     prep: &PreparedPreview,
+    selectable_textarea: Option<&Entity<TextareaState>>,
     ui_scale: f32,
     palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
 ) -> AnyElement {
     let lang = item
         .summary
@@ -1695,47 +1693,74 @@ fn render_code_main(
         format!("{} 行 · {} 字符", prep.code_total_lines, prep.char_count)
     };
 
+    let code_body = if let Some(textarea) = selectable_textarea {
+        let on_copy_sel = Rc::clone(&callbacks.on_copy_snippet);
+        div()
+            .id("preview-code-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .rounded(px(9.0))
+            .bg(palette.bg_code)
+            .px(px(6.0))
+            .py(px(5.0))
+            .overflow_hidden()
+            .child(render_selectable_text_box(
+                "preview-code-selectable",
+                textarea,
+                spx(ui_scale, 11.0),
+                spx(ui_scale, 16.0),
+                mono_font_family(),
+                palette.text_primary,
+                Rc::new(move |sel, cx| {
+                    on_copy_sel(SharedString::from("preview-copy-selected"), sel, cx);
+                }),
+            ))
+            .into_any_element()
+    } else {
+        div()
+            .id("preview-code-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .rounded(px(9.0))
+            .bg(palette.bg_code)
+            .px(px(10.0))
+            .py(px(9.0))
+            .overflow_y_scroll()
+            .flex()
+            .items_start()
+            .gap(px(9.0))
+            .child(
+                div()
+                    .w(px((gutter_w * ui_scale).round()))
+                    .flex_shrink_0()
+                    .font_family(mono_font_family())
+                    .text_size(px(spx(ui_scale, 10.0)))
+                    .line_height(px(spx(ui_scale, 16.0)))
+                    .text_color(palette.text_muted)
+                    .text_right()
+                    .child(line_numbers),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(mono_font_family())
+                    .text_size(px(spx(ui_scale, 11.0)))
+                    .line_height(px(spx(ui_scale, 16.0)))
+                    .text_color(palette.text_primary)
+                    .child(StyledText::new(visible).with_highlights(highlights)),
+            )
+            .into_any_element()
+    };
+
     div()
         .size_full()
         .flex()
         .flex_col()
         .gap(px(7.0))
-        .child(
-            div()
-                .id("preview-code-scroll")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .rounded(px(9.0))
-                .bg(palette.bg_code)
-                .px(px(10.0))
-                .py(px(9.0))
-                .overflow_y_scroll()
-                .flex()
-                .items_start()
-                .gap(px(9.0))
-                .child(
-                    div()
-                        .w(px((gutter_w * ui_scale).round()))
-                        .flex_shrink_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 10.0)))
-                        .line_height(px(spx(ui_scale, 16.0)))
-                        .text_color(palette.text_muted)
-                        .text_right()
-                        .child(line_numbers),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 11.0)))
-                        .line_height(px(spx(ui_scale, 16.0)))
-                        .text_color(palette.text_primary)
-                        .child(StyledText::new(visible).with_highlights(highlights)),
-                ),
-        )
+        .child(code_body)
         .child(
             div()
                 .w_full()
@@ -1779,12 +1804,14 @@ fn render_code_main(
 fn render_plain_text_main(
     item: &ClipItem,
     prep: &PreparedPreview,
-    copied_badge: Option<&str>,
-    search_query: &str,
-    ui_scale: f32,
+    props: &PreviewRenderProps<'_>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let selectable_textarea = props.selectable_textarea;
+    let copied_badge = props.copied_badge;
+    let search_query = props.search_query;
+    let ui_scale = props.ui_scale;
     let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
     let plain_full = item.full_text.clone();
     let plain_copied = copied_badge == Some("plain-copy-btn");
@@ -1858,26 +1885,53 @@ fn render_plain_text_main(
             )
         })
         .child(
-            div()
-                .id("preview-plain-scroll")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .rounded(px(8.0))
-                .bg(palette.bg_code)
-                .px(px(10.0))
-                .py(px(9.0))
-                .overflow_y_scroll()
-                .text_size(px(spx(ui_scale, 12.0)))
-                .line_height(px(spx(ui_scale, 18.0)))
-                .text_color(palette.text_primary)
-                .child(if highlights.is_empty() {
-                    StyledText::new(body_text).into_any_element()
-                } else {
-                    StyledText::new(body_text)
-                        .with_highlights(highlights)
-                        .into_any_element()
-                }),
+            if highlights.is_empty()
+                && let Some(textarea) = selectable_textarea
+            {
+                let on_copy_sel = Rc::clone(&callbacks.on_copy_snippet);
+                div()
+                    .id("preview-plain-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .bg(palette.bg_code)
+                    .px(px(6.0))
+                    .py(px(5.0))
+                    .overflow_hidden()
+                    .child(render_selectable_text_box(
+                        "preview-plain-selectable",
+                        textarea,
+                        spx(ui_scale, 12.0),
+                        spx(ui_scale, 18.0),
+                        ui_font_family(),
+                        palette.text_primary,
+                        Rc::new(move |sel, cx| {
+                            on_copy_sel(SharedString::from("preview-copy-selected"), sel, cx);
+                        }),
+                    ))
+            } else {
+                div()
+                    .id("preview-plain-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .bg(palette.bg_code)
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .overflow_y_scroll()
+                    .text_size(px(spx(ui_scale, 12.0)))
+                    .line_height(px(spx(ui_scale, 18.0)))
+                    .text_color(palette.text_primary)
+                    .child(if highlights.is_empty() {
+                        StyledText::new(body_text).into_any_element()
+                    } else {
+                        StyledText::new(body_text)
+                            .with_highlights(highlights)
+                            .into_any_element()
+                    })
+            },
         )
         .into_any_element()
 }
@@ -2171,6 +2225,8 @@ fn render_clean_top_meta(
 fn render_clean_action_bar(
     item: &ClipItem,
     ui_scale: f32,
+    selected_snippet: Option<String>,
+    copied_badge: Option<&str>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -2196,7 +2252,9 @@ fn render_clean_action_bar(
     let on_del = Rc::clone(&callbacks.on_delete);
     let on_paste = Rc::clone(&callbacks.on_copy);
     let on_paste_plain = Rc::clone(&callbacks.on_copy);
+    let on_copy_selected = Rc::clone(&callbacks.on_copy_snippet);
     let on_open_url = Rc::clone(&callbacks.on_open_url);
+    let selected_copied = copied_badge == Some("preview-copy-selected");
     let raw_url = item.full_text.trim().to_owned();
 
     div()
@@ -2338,6 +2396,49 @@ fn render_clean_action_bar(
                             .text_color(palette.text_secondary)
                             .on_click(move |_, _, _| on_paste_plain(id, true))
                             .child(t!("footer.paste_plain").to_string()),
+                    )
+                })
+                .when_some(selected_snippet, |el, snippet| {
+                    let cb = Rc::clone(&on_copy_selected);
+                    el.child(
+                        div()
+                            .id("preview-act-copy-selected")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(if selected_copied {
+                                palette.accent_green_soft
+                            } else {
+                                palette.accent_blue_soft
+                            })
+                            .hover(|s| {
+                                if selected_copied {
+                                    s
+                                } else {
+                                    s.bg(palette.bg_selected)
+                                }
+                            })
+                            .text_size(px(act_font))
+                            .line_height(px(act_lh))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if selected_copied {
+                                palette.accent_green
+                            } else {
+                                palette.accent_blue
+                            })
+                            .on_click(move |_, _, cx| {
+                                cb(
+                                    SharedString::from("preview-copy-selected"),
+                                    snippet.clone(),
+                                    cx,
+                                )
+                            })
+                            .child(if selected_copied {
+                                format!("{} ✓", t!("preview.copied"))
+                            } else {
+                                t!("preview.copy_selected").to_string()
+                            }),
                     )
                 })
                 .child(

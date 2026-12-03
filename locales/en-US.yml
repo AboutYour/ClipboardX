@@ -80,6 +80,7 @@ preview:
   reveal_file: "Reveal"
   copy_decoded: "Copy Decoded"
   copy_formatted: "Copy Formatted"
+  copy_selected: "Copy Selected"
   copy_json: "Copy JSON"
   local_time: "Local Time"
   just_now: "Just now"
@@ -111,6 +112,7 @@ context_menu:
 pin:
   copied: "Copied"
   copy: "Copy"
+  copy_selected: "Copy Selected"
   opacity_short: "Alpha"
   ocr_triggered: "OCR recognition started"
   color_title: "Color Swatch"

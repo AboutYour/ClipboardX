@@ -380,7 +380,10 @@ pub fn sync_component_theme(palette: &ThemePalette, window: Option<&mut Window>,
     theme.foreground = palette.text_primary;
     theme.muted_foreground = palette.text_muted;
     theme.caret = palette.accent_blue;
-    theme.selection = palette.accent_blue_soft;
+    theme.selection = gpui_kit::Hsla {
+        a: if palette.is_dark { 0.42 } else { 0.28 },
+        ..palette.accent_blue
+    };
 }
 
 /// Converts a 24-bit `RgbHex` plus alpha into a GPUI `Hsla` color.

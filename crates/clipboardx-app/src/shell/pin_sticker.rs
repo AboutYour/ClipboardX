@@ -3,27 +3,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clipboardx_model::{ClipItem, ClipKind, ClipboardPayload, PlatformBridge, SmartSubtype};
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, FocusHandle, Focusable, FontWeight, Image, ImageSource, KeyDownEvent,
-    MouseButton, MouseDownEvent, ObjectFit, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
-    StyledText, Window, WindowControlArea, div, img, px, size,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageSource,
+    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Render, ScrollDelta, ScrollEvent,
+    SharedString, Window, WindowControlArea, div, img, px, size,
 };
 use rust_i18n::t;
 
-use crate::history::preview::{PreparedPreview, compute_color_formats, tokens_to_highlights};
+use crate::history::preview::{PreparedPreview, compute_color_formats};
+use crate::icons::{render_selectable_text_box, selected_textarea_snippet};
 use crate::state::AppRuntime;
 use crate::theme::{
     ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla, ui_font_family,
     ui_weight_bold,
 };
 
-/// Logical outer transparent margin around pinned sticker windows.
-/// Unlike the main panel (which uses a single-HWND `WM_NCHITTEST` passthrough subclass for its
-/// 52px diffused shadow canvas), desktop stickers can coexist in arbitrary counts and keep their
-/// window bounds tight (`0px`) so surrounding desktop apps stay clickable right up to the card
-/// edge and no oversized transparent rectangular frame wraps the sticker on Windows 11.
-pub const PIN_WINDOW_MARGIN: f32 = 0.0;
+/// Logical outer transparent margin around pinned sticker windows reserved for soft ambient
+/// drop shadows so white-background stickers separate cleanly from white app surfaces beneath.
+/// Because `configure_pin_sticker_window()` suppresses Win11 DWM frames/borders, this compact
+/// `16px` margin renders pure diffused shadow without any rectangular frame artifact.
+pub const PIN_WINDOW_MARGIN: f32 = 16.0;
 pub const PIN_CARD_RADIUS: f32 = 12.0;
 pub const PIN_SCALE_MIN: f32 = 0.50;
 pub const PIN_SCALE_MAX: f32 = 2.50;
@@ -269,6 +270,7 @@ type CloseStickerCallback = Rc<dyn Fn(u64, &mut App)>;
 pub struct PinStickerView {
     runtime: Rc<AppRuntime>,
     payload: PinStickerPayload,
+    note_textarea: Entity<TextareaState>,
     on_close: CloseStickerCallback,
     focus_handle: FocusHandle,
     palette: ThemePalette,
@@ -277,6 +279,24 @@ pub struct PinStickerView {
     card_hovered: bool,
     toolbar_hovered: bool,
     copied_feedback: Option<(String, Instant)>,
+}
+
+fn initial_pin_note_text(payload: &PinStickerPayload) -> String {
+    let summary = &payload.item.summary;
+    if summary.kind == ClipKind::Image
+        || summary.kind == ClipKind::Files
+        || summary.subtype == SmartSubtype::Color
+    {
+        return String::new();
+    }
+    let is_code = matches!(summary.subtype, SmartSubtype::Code | SmartSubtype::Json);
+    if is_code && !payload.prepared.code_visible.is_empty() {
+        payload.prepared.code_visible.clone()
+    } else if payload.item.full_text.is_empty() {
+        summary.preview_text.clone()
+    } else {
+        payload.item.full_text.chars().take(4000).collect()
+    }
 }
 
 impl Focusable for PinStickerView {
@@ -297,11 +317,18 @@ impl PinStickerView {
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let initial_opacity = (f32::from(cfg.pin_default_opacity_percent.clamp(30, 100)) / 100.0)
             .clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX);
+        let initial_text = initial_pin_note_text(&payload);
+        let note_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(true)
+                .default_value(initial_text)
+        });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         Self {
             runtime,
             payload,
+            note_textarea,
             on_close,
             focus_handle,
             palette,
@@ -406,6 +433,10 @@ impl PinStickerView {
     }
 
     fn copy_primary_content(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(selected) = selected_textarea_snippet(&self.note_textarea, cx) {
+            self.copy_plain_snippet(selected, cx);
+            return;
+        }
         let id = self.payload.item.summary.id;
         if self.runtime.execute_paste(id, false, true).is_ok() {
             self.set_copied_toast(t!("pin.copied").to_string(), cx);
@@ -675,7 +706,8 @@ impl PinStickerView {
             .child(if let Some(image) = &self.payload.image {
                 img(ImageSource::Image(Arc::clone(image)))
                     .size_full()
-                    .object_fit(ObjectFit::Contain)
+                    .rounded(px(PIN_CARD_RADIUS))
+                    .object_fit(ObjectFit::Cover)
                     .into_any_element()
             } else {
                 div()
@@ -1043,36 +1075,37 @@ impl PinStickerView {
                 ))
                 .into_any_element()
         } else if is_code && !self.payload.prepared.code_visible.is_empty() {
-            let hl = tokens_to_highlights(&self.payload.prepared.code_tokens, palette);
-            div()
-                .w_full()
-                .font_family(mono_font_family())
-                .text_size(px(font_px))
-                .line_height(px(line_px))
-                .text_color(palette.text_primary)
-                .child(
-                    StyledText::new(self.payload.prepared.code_visible.clone()).with_highlights(hl),
-                )
-                .into_any_element()
+            let weak_copy = cx.weak_entity();
+            render_selectable_text_box(
+                "pin-note-code-selectable",
+                &self.note_textarea,
+                font_px,
+                line_px,
+                mono_font_family(),
+                palette.text_primary,
+                Rc::new(move |sel, cx| {
+                    let _ = weak_copy.update(cx, |this, cx| {
+                        this.copy_plain_snippet(sel, cx);
+                    });
+                }),
+            )
         } else {
-            let text = if self.payload.item.full_text.is_empty() {
-                summary.preview_text.clone()
-            } else {
-                self.payload
-                    .item
-                    .full_text
-                    .chars()
-                    .take(4000)
-                    .collect::<String>()
-            };
-            div()
-                .w_full()
-                .text_size(px(font_px))
-                .line_height(px(line_px))
-                .text_color(palette.text_primary)
-                .child(text)
-                .into_any_element()
+            let weak_copy = cx.weak_entity();
+            render_selectable_text_box(
+                "pin-note-plain-selectable",
+                &self.note_textarea,
+                font_px,
+                line_px,
+                ui_font_family(),
+                palette.text_primary,
+                Rc::new(move |sel, cx| {
+                    let _ = weak_copy.update(cx, |this, cx| {
+                        this.copy_plain_snippet(sel, cx);
+                    });
+                }),
+            )
         };
+        let has_selection = selected_textarea_snippet(&self.note_textarea, cx).is_some();
 
         div()
             .id("pin-note-body")
@@ -1149,7 +1182,11 @@ impl PinStickerView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.copy_primary_content(cx);
                                     }))
-                                    .child(t!("pin.copy").to_string()),
+                                    .child(if has_selection {
+                                        t!("pin.copy_selected").to_string()
+                                    } else {
+                                        t!("pin.copy").to_string()
+                                    }),
                             )
                             .child(
                                 div()
@@ -1171,9 +1208,35 @@ impl PinStickerView {
                             ),
                     ),
             )
-            .child(
+            .child(if summary.kind == ClipKind::Files {
                 div()
                     .id("pin-note-scroll")
+                    .occlude()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .bg(palette.bg_window)
+                    .overflow_y_scroll()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(PIN_NOTE_WELL_PAD_X))
+                            .pt(px(PIN_NOTE_WELL_PAD_TOP))
+                            .pb(px(PIN_NOTE_WELL_PAD_BOTTOM))
+                            .child(body_el),
+                    )
+                    .into_any_element()
+            } else {
+                // Avoid nesting an outer `overflow_y_scroll()` around `Textarea` (which manages
+                // its own viewport scroll): nested scroll collapses `h(relative(1.0))` to a tiny
+                // strip and causes aggressive drag-to-scroll jumps on click.
+                div()
+                    .id("pin-note-scroll")
+                    .occlude()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -1183,19 +1246,36 @@ impl PinStickerView {
                     } else {
                         palette.bg_window
                     })
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(PIN_NOTE_WELL_PAD_X))
-                            .pt(px(PIN_NOTE_WELL_PAD_TOP))
-                            .pb(px(PIN_NOTE_WELL_PAD_BOTTOM))
-                            .child(body_el),
-                    ),
-            )
+                    .px(px(PIN_NOTE_WELL_PAD_X))
+                    .pt(px(PIN_NOTE_WELL_PAD_TOP))
+                    .pb(px(PIN_NOTE_WELL_PAD_BOTTOM))
+                    .overflow_hidden()
+                    .child(body_el)
+                    .into_any_element()
+            })
             .child(self.render_footer_toolbar("pin-note", false, palette, cx))
             .into_any_element()
     }
+}
+
+fn pin_sticker_shadows(is_dark: bool) -> Vec<gpui_kit::BoxShadow> {
+    let (primary_alpha, contact_alpha) = if is_dark { (0.42, 0.24) } else { (0.20, 0.10) };
+    vec![
+        gpui_kit::BoxShadow {
+            color: gpui_kit::hsla(0.0, 0.0, 0.0, primary_alpha),
+            offset: gpui_kit::point(px(0.0), px(4.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(-2.0),
+            inset: false,
+        },
+        gpui_kit::BoxShadow {
+            color: gpui_kit::hsla(0.0, 0.0, 0.0, contact_alpha),
+            offset: gpui_kit::point(px(0.0), px(1.0)),
+            blur_radius: px(4.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ]
 }
 
 impl Render for PinStickerView {
@@ -1219,7 +1299,7 @@ impl Render for PinStickerView {
             .w(px(w))
             .h(px(h))
             .rounded(px(style.card_radius))
-            .overflow_hidden()
+            .shadow(pin_sticker_shadows(palette.is_dark))
             .opacity(self.opacity)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if this.card_hovered != *hovered {
@@ -1229,7 +1309,13 @@ impl Render for PinStickerView {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_card_mouse_down))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
-            .child(card);
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(style.card_radius))
+                    .overflow_hidden()
+                    .child(card),
+            );
         if style.uses_native_drag_control_area {
             shell = shell.window_control_area(WindowControlArea::Drag);
         }
@@ -1427,15 +1513,18 @@ mod tests {
     }
 
     #[test]
-    fn pin_window_style_eliminates_outer_shadow_margin() {
+    fn pin_window_style_reserves_compact_shadow_margin_and_soft_shadows() {
         let spec = pin_window_style_spec();
-        assert_eq!(spec.outer_margin, 0.0);
+        assert_eq!(spec.outer_margin, PIN_WINDOW_MARGIN);
+        assert!(spec.outer_margin > 0.0 && spec.outer_margin <= 20.0);
         assert!(spec.uses_native_drag_control_area);
         assert_eq!(spec.card_radius, PIN_CARD_RADIUS);
 
         let (tw, th) = pin_window_total_size(336.0, 210.0);
-        assert_eq!(f32::from(tw), 336.0);
-        assert_eq!(f32::from(th), 210.0);
+        assert_eq!(f32::from(tw), 336.0 + PIN_WINDOW_MARGIN * 2.0);
+        assert_eq!(f32::from(th), 210.0 + PIN_WINDOW_MARGIN * 2.0);
+        assert_eq!(pin_sticker_shadows(false).len(), 2);
+        assert_eq!(pin_sticker_shadows(true).len(), 2);
     }
 
     #[test]

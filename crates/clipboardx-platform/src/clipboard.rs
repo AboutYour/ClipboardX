@@ -127,7 +127,11 @@ impl ClipboardHandler for HandlerAdapter {
             ) {
                 return Ok(None);
             }
-            let payload_and_hash = read_clipboard_payload(&ctx);
+            let payload_and_hash = read_clipboard_payload(
+                &ctx,
+                win_info.app_name.as_deref(),
+                win_info.app_id.as_deref(),
+            );
             if payload_and_hash.is_none() && !formats.is_empty() {
                 return Err("transient empty clipboard read while formats advertised".to_owned());
             }
@@ -409,7 +413,7 @@ pub fn read_payload_snapshot() -> Result<Option<ClipboardPayload>, PlatformError
     retry_clipboard_op(|| {
         let ctx = ClipboardContext::new()
             .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
-        Ok(read_clipboard_payload(&ctx).map(|(payload, _)| payload))
+        Ok(read_clipboard_payload(&ctx, None, None).map(|(payload, _)| payload))
     })
 }
 
@@ -426,10 +430,21 @@ pub fn write_clipboard_payload(
     payload: &ClipboardPayload,
     suppressor: &SelfWriteSuppressor,
 ) -> Result<(), PlatformError> {
-    let hash = payload_hash(payload);
-    suppressor.suppress_for(hash, Duration::from_millis(800));
+    let uses_wildcard_suppression = matches!(
+        payload,
+        ClipboardPayload::Image { .. } | ClipboardPayload::RichText { .. }
+    );
+    if uses_wildcard_suppression {
+        // OS clipboard bitmap (`CF_DIB`/TIFF) and HTML/RTF headers get re-encoded by the OS on
+        // readback, changing raw PNG/HTML bytes and their SHA-256. Use a brief wildcard window so
+        // ClipboardX never re-captures its own paste as a duplicate entry.
+        suppressor.suppress_all_for(Duration::from_millis(1200));
+    } else {
+        let hash = payload_hash(payload);
+        suppressor.suppress_for(hash, Duration::from_millis(900));
+    }
 
-    retry_clipboard_op(|| {
+    let result = retry_clipboard_op(|| {
         let ctx = ClipboardContext::new()
             .map_err(|err| PlatformError::Clipboard(format!("open clipboard failed: {err}")))?;
 
@@ -462,7 +477,12 @@ pub fn write_clipboard_payload(
         }
 
         Ok(())
-    })
+    });
+
+    if uses_wildcard_suppression && result.is_ok() {
+        suppressor.suppress_all_for(Duration::from_millis(1200));
+    }
+    result
 }
 
 /// Decides whether simultaneous `Text + (HTML | RTF)` clipboard representations (such as
@@ -472,12 +492,44 @@ fn prefer_rich_text_over_image(plain: Option<&str>, html: Option<&str>, rtf: Opt
     plain.is_some_and(|p| !p.trim().is_empty()) && (html.is_some() || rtf.is_some())
 }
 
-fn read_clipboard_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, String)> {
-    // 1. Files take precedence when Explorer/Finder puts path lists + text representation.
+fn read_clipboard_payload(
+    ctx: &ClipboardContext,
+    source_app_name: Option<&str>,
+    source_app_id: Option<&str>,
+) -> Option<(ClipboardPayload, String)> {
+    // 1. Files copied from Explorer/Finder or IM apps (WeChat/QQ/Feishu/DingTalk/Telegram).
+    // Only promote a single local image file into `ClipboardPayload::Image` when it originates
+    // from an IM/collaboration app (or its local image cache folder). File manager operations
+    // (Explorer/Finder bulk or single-file copy/move) stay lightweight `ClipboardPayload::Files`
+    // path references with zero file I/O or memory duplication.
     if ctx.has(ContentFormat::Files)
         && let Ok(files) = ctx.get_files()
         && !files.is_empty()
     {
+        if files.len() == 1
+            && let Some(img_path) = normalize_local_file_path(&files[0])
+            && should_promote_image_file_to_image(source_app_name, source_app_id, &img_path)
+        {
+            if let Some((png_bytes, width, height)) = load_image_file_as_png_with_dims(&img_path) {
+                let payload = ClipboardPayload::Image {
+                    png_bytes,
+                    width,
+                    height,
+                };
+                let hash = payload_hash(&payload);
+                return Some((payload, hash));
+            }
+            if let Some((payload, hash)) = read_clipboard_image_payload(ctx) {
+                return Some((payload, hash));
+            }
+        }
+        if is_file_manager_app(source_app_name, source_app_id) {
+            // Skip file copy/move operations originating from OS file managers (Explorer/Finder)
+            // so bulk file transfers never pollute clipboard history. Text copies inside a file
+            // manager (e.g. copying a filename during rename) do not advertise `ContentFormat::Files`
+            // and continue to be captured normally.
+            return None;
+        }
         let payload = ClipboardPayload::Files { paths: files };
         let hash = payload_hash(&payload);
         return Some((payload, hash));
@@ -512,24 +564,8 @@ fn read_clipboard_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, S
     }
 
     // 3. Pure Image data (screenshots, copied images, canvas exports).
-    if ctx.has(ContentFormat::Image)
-        && let Ok(img) = ctx.get_image()
-        && !img.is_empty()
-        && let Ok(dyn_img) = img.get_dynamic_image()
-    {
-        let width = dyn_img.width();
-        let height = dyn_img.height();
-        let mut cursor = Cursor::new(Vec::new());
-        if dyn_img.write_to(&mut cursor, ImageFormat::Png).is_ok() {
-            let png_bytes = cursor.into_inner();
-            let payload = ClipboardPayload::Image {
-                png_bytes,
-                width,
-                height,
-            };
-            let hash = payload_hash(&payload);
-            return Some((payload, hash));
-        }
+    if let Some((payload, hash)) = read_clipboard_image_payload(ctx) {
+        return Some((payload, hash));
     }
 
     // 4. Plain Text or HTML/RTF without plain text.
@@ -551,6 +587,298 @@ fn read_clipboard_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, S
         }
         _ => None,
     }
+}
+
+fn read_clipboard_image_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, String)> {
+    if !ctx.has(ContentFormat::Image) {
+        return None;
+    }
+    let img = ctx.get_image().ok()?;
+    if img.is_empty() {
+        return None;
+    }
+    let dyn_img = img.get_dynamic_image().ok()?;
+    let width = dyn_img.width();
+    let height = dyn_img.height();
+    let mut cursor = Cursor::new(Vec::new());
+    dyn_img.write_to(&mut cursor, ImageFormat::Png).ok()?;
+    let png_bytes = cursor.into_inner();
+    let payload = ClipboardPayload::Image {
+        png_bytes,
+        width,
+        height,
+    };
+    let hash = payload_hash(&payload);
+    Some((payload, hash))
+}
+
+/// Hard byte cap for promoting a local IM cache image file into an encrypted clipboard image.
+/// Larger files remain path references (`ClipKind::Files`) to avoid memory spikes.
+const MAX_IMAGE_FILE_OCR_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard decoded pixel count ceiling (`25 MP`, ~100 MiB RGBA peak) to prevent decompression bombs.
+const MAX_IMAGE_DECODE_PIXELS: u64 = 25_000_000;
+/// Hard single-axis pixel ceiling before refusing decode.
+const MAX_IMAGE_DECODE_DIMENSION: u32 = 12_000;
+/// Hard allocator ceiling passed to `image::Limits` (`128 MiB`) as a defense-in-depth OOM guard.
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum stored edge length when re-encoding non-PNG camera/chat photos (JPG/WebP/BMP/GIF)
+/// into PNG so 4K/tall chat photos stay crisp for OCR while shrinking RAM/disk footprint ~75%.
+const MAX_REENCODED_IMAGE_EDGE: u32 = 2560;
+const PNG_MAGIC_HEADER: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const IMAGE_FILE_READ_ATTEMPTS: usize = 3;
+const IMAGE_FILE_READ_RETRY_DELAY: Duration = Duration::from_millis(35);
+
+const IM_APP_KEYWORDS: &[&str] = &[
+    "wechat", "weixin", "wxwork", "wecom", "qq", "qqnt", "tim", "feishu", "lark", "dingtalk",
+    "telegram", "discord", "slack", "whatsapp", "line",
+];
+
+const IM_CACHE_PATH_HINTS: &[&str] = &[
+    "xwechat_files",
+    "wechat files",
+    "tencent files",
+    "wxwork",
+    "larkshell",
+    "feishu",
+    "dingtalk",
+    "telegram desktop",
+];
+
+const FILE_MANAGER_APP_KEYWORDS: &[&str] = &[
+    "explorer",
+    "finder",
+    "nautilus",
+    "dolphin",
+    "thunar",
+    "nemo",
+    "pcmanfm",
+    "totalcmd",
+    "dopus",
+    "q-dir",
+    "xyplorer",
+    "onecommander",
+];
+
+/// Returns `true` when the active source window is an OS/desktop file manager whose file
+/// copy/paste operations (`ContentFormat::Files`) should not pollute clipboard history.
+pub fn is_file_manager_app(source_app_name: Option<&str>, source_app_id: Option<&str>) -> bool {
+    [source_app_name, source_app_id]
+        .into_iter()
+        .flatten()
+        .any(|raw| {
+            let lower = raw.trim().to_ascii_lowercase();
+            let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+            FILE_MANAGER_APP_KEYWORDS.iter().any(|kw| {
+                stem == *kw
+                    || stem.ends_with(&format!("\\{kw}"))
+                    || stem.ends_with(&format!("/{kw}"))
+            })
+        })
+}
+
+/// Returns `true` when a single copied image file originates from an IM/collaboration app
+/// (or its local cache directory) and should be promoted into `ClipboardPayload::Image`.
+/// Explorer/Finder file copies return `false` so bulk/single file transfers never bloat RAM/disk.
+pub fn should_promote_image_file_to_image(
+    source_app_name: Option<&str>,
+    source_app_id: Option<&str>,
+    path: &std::path::Path,
+) -> bool {
+    let matches_im_app = [source_app_name, source_app_id]
+        .into_iter()
+        .flatten()
+        .any(|s| {
+            let lower = s.to_ascii_lowercase();
+            IM_APP_KEYWORDS.iter().any(|kw| lower.contains(kw))
+        });
+    if matches_im_app {
+        return true;
+    }
+    let path_lower = path.to_string_lossy().to_ascii_lowercase();
+    IM_CACHE_PATH_HINTS
+        .iter()
+        .any(|hint| path_lower.contains(hint))
+}
+
+/// Returns `true` when `path` carries a common raster image extension copied by IM apps
+/// (QQ, WeChat, Feishu/Lark, DingTalk, Enterprise WeChat, Telegram, Explorer, etc.).
+pub fn is_supported_image_file_path(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
+    )
+}
+
+fn percent_decode_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_local_file_path(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let decoded;
+    let cleaned = if let Some(rest) = trimmed.strip_prefix("file:///") {
+        // On Windows `file:///C:/...` maps to `C:/...`; on Unix keep leading `/`.
+        let raw_slice = if rest.as_bytes().get(1) == Some(&b':') {
+            rest
+        } else {
+            &trimmed["file://".len()..]
+        };
+        decoded = percent_decode_uri_path(raw_slice);
+        decoded.as_str()
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        decoded = percent_decode_uri_path(rest);
+        decoded.as_str()
+    } else {
+        trimmed
+    };
+    let path = std::path::PathBuf::from(cleaned);
+    if is_supported_image_file_path(&path) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Extracts a single local image file path from a clipboard payload so file-backed images
+/// copied from QQ, WeChat, Feishu/Lark, DingTalk, and similar apps automatically run OCR.
+pub fn single_image_file_path_from_payload(
+    payload: &ClipboardPayload,
+) -> Option<std::path::PathBuf> {
+    match payload {
+        ClipboardPayload::Files { paths } if paths.len() == 1 => {
+            normalize_local_file_path(&paths[0])
+        }
+        ClipboardPayload::Text { plain } => {
+            let path = normalize_local_file_path(plain)?;
+            path.is_file().then_some(path)
+        }
+        _ => None,
+    }
+}
+
+fn read_png_ihdr_dimensions(raw: &[u8]) -> Option<(u32, u32)> {
+    if raw.len() < 24 || !raw.starts_with(PNG_MAGIC_HEADER) || &raw[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    let h = u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn read_bounded_image_file_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    for attempt in 0..IMAGE_FILE_READ_ATTEMPTS {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_OCR_BYTES {
+                return None;
+            }
+            if meta.len() > 0
+                && let Ok(raw) = std::fs::read(path)
+                && !raw.is_empty()
+            {
+                return Some(raw);
+            }
+        }
+        if attempt + 1 < IMAGE_FILE_READ_ATTEMPTS {
+            thread::sleep(IMAGE_FILE_READ_RETRY_DELAY);
+        }
+    }
+    None
+}
+
+/// Validates decoded dimensions against anti-OOM decompression-bomb bounds.
+fn dimensions_within_decode_budget(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_IMAGE_DECODE_DIMENSION
+        && height <= MAX_IMAGE_DECODE_DIMENSION
+        && u64::from(width).saturating_mul(u64::from(height)) <= MAX_IMAGE_DECODE_PIXELS
+}
+
+/// Reads a local image file (`<= 16 MiB`, `<= 25 MP`) with strict OOM decode guards and returns
+/// PNG-encoded bytes along with `(width, height)`. Valid PNG files are returned zero-copy;
+/// oversized non-PNG chat photos are downscaled within `MAX_REENCODED_IMAGE_EDGE` to keep
+/// memory and encrypted storage compact while preserving OCR legibility.
+pub fn load_image_file_as_png_with_dims(path: &std::path::Path) -> Option<(Vec<u8>, u32, u32)> {
+    if !is_supported_image_file_path(path) {
+        return None;
+    }
+    let raw = read_bounded_image_file_bytes(path)?;
+    if let Some((w, h)) = read_png_ihdr_dimensions(&raw) {
+        return dimensions_within_decode_budget(w, h).then_some((raw, w, h));
+    }
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+
+    let mut header_reader = image::ImageReader::new(Cursor::new(&raw))
+        .with_guessed_format()
+        .ok()?;
+    header_reader.limits(limits.clone());
+    let (raw_w, raw_h) = header_reader.into_dimensions().ok()?;
+    if !dimensions_within_decode_budget(raw_w, raw_h) {
+        tracing::warn!(
+            width = raw_w,
+            height = raw_h,
+            "skipping oversized image file decode to prevent OOM"
+        );
+        return None;
+    }
+
+    let mut decode_reader = image::ImageReader::new(Cursor::new(&raw))
+        .with_guessed_format()
+        .ok()?;
+    decode_reader.limits(limits);
+    let mut dyn_img = decode_reader.decode().ok()?;
+    if dyn_img.width().max(dyn_img.height()) > MAX_REENCODED_IMAGE_EDGE {
+        dyn_img = dyn_img.resize(
+            MAX_REENCODED_IMAGE_EDGE,
+            MAX_REENCODED_IMAGE_EDGE,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let width = dyn_img.width();
+    let height = dyn_img.height();
+    let mut cursor = Cursor::new(Vec::new());
+    dyn_img.write_to(&mut cursor, ImageFormat::Png).ok()?;
+    Some((cursor.into_inner(), width, height))
+}
+
+/// Reads a local image file (`<= 20 MiB`) and returns PNG-encoded bytes suitable for OCR.
+/// Valid PNG files are returned zero-copy without re-encoding.
+pub fn load_image_file_as_png_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    load_image_file_as_png_with_dims(path).map(|(bytes, _, _)| bytes)
 }
 
 fn payload_hash(payload: &ClipboardPayload) -> String {
@@ -588,6 +916,105 @@ fn payload_hash(payload: &ClipboardPayload) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_image_file_path_detects_im_image_files_and_rejects_multi_or_non_image() {
+        let single_jpg = ClipboardPayload::Files {
+            paths: vec![r"C:\Users\Demo\WeChat Files\img_001.JPG".to_owned()],
+        };
+        assert_eq!(
+            single_image_file_path_from_payload(&single_jpg),
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Demo\WeChat Files\img_001.JPG"
+            ))
+        );
+
+        let single_file_uri = ClipboardPayload::Files {
+            paths: vec!["file:///C:/Users/Demo/Lark/%E6%88%AA%E5%9B%BE%2001.webp".to_owned()],
+        };
+        assert_eq!(
+            single_image_file_path_from_payload(&single_file_uri),
+            Some(std::path::PathBuf::from("C:/Users/Demo/Lark/截图 01.webp"))
+        );
+
+        let multi = ClipboardPayload::Files {
+            paths: vec!["a.png".to_owned(), "b.png".to_owned()],
+        };
+        assert!(single_image_file_path_from_payload(&multi).is_none());
+
+        let pdf = ClipboardPayload::Files {
+            paths: vec![r"C:\Docs\report.pdf".to_owned()],
+        };
+        assert!(single_image_file_path_from_payload(&pdf).is_none());
+    }
+
+    #[test]
+    fn loads_single_local_jpeg_and_png_image_files_with_dimensions() {
+        let dir =
+            std::env::temp_dir().join(format!("clipboardx-img-file-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let jpg_path = dir.join("chat_photo.jpg");
+        let png_path = dir.join("chat_shot.png");
+
+        let img = image::RgbImage::from_pixel(12, 8, image::Rgb([40, 120, 240]));
+        assert!(img.save_with_format(&jpg_path, ImageFormat::Jpeg).is_ok());
+        assert!(img.save_with_format(&png_path, ImageFormat::Png).is_ok());
+
+        let loaded_jpg = load_image_file_as_png_with_dims(&jpg_path);
+        assert!(loaded_jpg.is_some());
+        if let Some((png_bytes, w, h)) = loaded_jpg {
+            assert!(png_bytes.starts_with(PNG_MAGIC_HEADER));
+            assert_eq!((w, h), (12, 8));
+        }
+
+        let loaded_png = load_image_file_as_png_with_dims(&png_path);
+        assert!(loaded_png.is_some());
+        if let Some((png_bytes, w, h)) = loaded_png {
+            assert!(png_bytes.starts_with(PNG_MAGIC_HEADER));
+            assert_eq!((w, h), (12, 8));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promotes_only_im_chat_images_and_guards_decompression_bombs() {
+        let im_path = std::path::Path::new(r"E:\xwechat_files\wxid_demo\photo.jpg");
+        let explorer_path = std::path::Path::new(r"C:\Users\Demo\Pictures\holiday.jpg");
+
+        assert!(should_promote_image_file_to_image(
+            Some("Weixin"),
+            None,
+            explorer_path
+        ));
+        assert!(should_promote_image_file_to_image(
+            Some("QQ"),
+            None,
+            explorer_path
+        ));
+        assert!(should_promote_image_file_to_image(
+            Some("Feishu"),
+            None,
+            explorer_path
+        ));
+        assert!(should_promote_image_file_to_image(None, None, im_path));
+        // Explorer file copies stay skipped as file-manager operations.
+        assert!(!should_promote_image_file_to_image(
+            Some("explorer"),
+            None,
+            explorer_path
+        ));
+        assert!(is_file_manager_app(Some("explorer"), None));
+        assert!(is_file_manager_app(Some("Explorer.exe"), None));
+        assert!(is_file_manager_app(Some("Finder"), None));
+        assert!(!is_file_manager_app(Some("Weixin"), None));
+        assert!(!is_file_manager_app(Some("Code"), None));
+
+        // Anti-OOM pixel budget checks.
+        assert!(dimensions_within_decode_budget(3840, 2160));
+        assert!(!dimensions_within_decode_budget(10_000, 10_000));
+        assert!(!dimensions_within_decode_budget(15_000, 100));
+    }
 
     #[test]
     fn prefers_rich_text_for_spreadsheet_cells_while_preserving_pure_screenshots() {

@@ -80,6 +80,7 @@ preview:
   reveal_file: "定位"
   copy_decoded: "复制译文"
   copy_formatted: "复制格式化"
+  copy_selected: "复制选中"
   copy_json: "复制 JSON"
   local_time: "本地时间"
   just_now: "刚刚"
@@ -111,6 +112,7 @@ context_menu:
 pin:
   copied: "已复制"
   copy: "复制"
+  copy_selected: "复制选中"
   opacity_short: "透明"
   ocr_triggered: "已触发 OCR 识别"
   color_title: "色卡贴纸"

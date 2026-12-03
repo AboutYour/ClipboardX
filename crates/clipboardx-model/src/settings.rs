@@ -257,6 +257,12 @@ pub struct AppConfig {
     pub remembered_window_origin: Option<(i32, i32)>,
     #[serde(default)]
     pub remembered_window_height: Option<f32>,
+    #[serde(default)]
+    pub remembered_slim_width: Option<f32>,
+    #[serde(default)]
+    pub remembered_dual_width: Option<f32>,
+    #[serde(default)]
+    pub hover_preview_height: Option<f32>,
     #[serde(default = "default_true")]
     pub pin_double_click_close: bool,
     #[serde(default = "default_true")]
@@ -319,6 +325,9 @@ impl Default for AppConfig {
             popup_position: WindowPopupPosition::AutoEdge,
             remembered_window_origin: None,
             remembered_window_height: None,
+            remembered_slim_width: None,
+            remembered_dual_width: None,
+            hover_preview_height: None,
             pin_double_click_close: true,
             pin_hide_panel_after_pin: true,
             pin_default_opacity_percent: 100,
@@ -371,6 +380,18 @@ impl AppConfig {
     pub const WINDOW_HEIGHT_MIN: f32 = 320.0;
     /// Maximum user-resizable logical main panel height (`1400px`).
     pub const WINDOW_HEIGHT_MAX: f32 = 1400.0;
+    /// Minimum user-resizable logical slim single-column panel width (`280px`).
+    pub const SLIM_WIDTH_MIN: f32 = 280.0;
+    /// Maximum user-resizable logical slim single-column panel width (`640px`).
+    pub const SLIM_WIDTH_MAX: f32 = 640.0;
+    /// Minimum user-resizable logical dual-pane panel width (`560px`).
+    pub const DUAL_WIDTH_MIN: f32 = 560.0;
+    /// Maximum user-resizable logical dual-pane panel width (`1280px`).
+    pub const DUAL_WIDTH_MAX: f32 = 1280.0;
+    /// Minimum user-resizable logical hover preview card height (`160px`).
+    pub const HOVER_PREVIEW_HEIGHT_MIN: f32 = 160.0;
+    /// Maximum user-resizable logical hover preview card height (`560px`).
+    pub const HOVER_PREVIEW_HEIGHT_MAX: f32 = 560.0;
 
     /// Returns the active global UI scale percentage clamped to `[90, 150]`.
     pub const fn normalized_ui_scale_percent(&self) -> u16 {
@@ -416,6 +437,59 @@ impl AppConfig {
                 .clamp(Self::WINDOW_HEIGHT_MIN, Self::WINDOW_HEIGHT_MAX)
         } else {
             LayoutSpec::WINDOW_HEIGHT
+        }
+    }
+
+    /// Clamps a user-specified logical hover preview card height to
+    /// `[HOVER_PREVIEW_HEIGHT_MIN, HOVER_PREVIEW_HEIGHT_MAX]`.
+    pub fn clamp_hover_preview_height(height: f32) -> f32 {
+        if height.is_finite() {
+            height.round().clamp(
+                Self::HOVER_PREVIEW_HEIGHT_MIN,
+                Self::HOVER_PREVIEW_HEIGHT_MAX,
+            )
+        } else {
+            240.0
+        }
+    }
+
+    /// Clamps a user-specified logical slim panel width to `[SLIM_WIDTH_MIN, SLIM_WIDTH_MAX]`.
+    pub fn clamp_slim_width(width: f32) -> f32 {
+        if width.is_finite() {
+            width
+                .round()
+                .clamp(Self::SLIM_WIDTH_MIN, Self::SLIM_WIDTH_MAX)
+        } else {
+            LayoutSpec::WINDOW_SLIM_WIDTH
+        }
+    }
+
+    /// Clamps a user-specified logical dual panel width to `[DUAL_WIDTH_MIN, DUAL_WIDTH_MAX]`.
+    pub fn clamp_dual_width(width: f32) -> f32 {
+        if width.is_finite() {
+            width
+                .round()
+                .clamp(Self::DUAL_WIDTH_MIN, Self::DUAL_WIDTH_MAX)
+        } else {
+            LayoutSpec::WINDOW_DUAL_WIDTH
+        }
+    }
+
+    /// Effective logical slim single-column panel width: honors the user's persisted custom width
+    /// and falls back to `scaled_slim_width()` when unset.
+    pub fn effective_slim_width(&self) -> f32 {
+        match self.remembered_slim_width {
+            Some(w) if w.is_finite() => Self::clamp_slim_width(w),
+            _ => self.scaled_slim_width(),
+        }
+    }
+
+    /// Effective logical dual-pane panel width: honors the user's persisted custom width
+    /// and falls back to `scaled_dual_width()` when unset.
+    pub fn effective_dual_width(&self) -> f32 {
+        match self.remembered_dual_width {
+            Some(w) if w.is_finite() => Self::clamp_dual_width(w),
+            _ => self.scaled_dual_width(),
         }
     }
 
@@ -490,6 +564,20 @@ mod tests {
 
         cfg.remembered_window_height = Some(f32::NAN);
         assert_eq!(cfg.effective_window_height(), cfg.scaled_window_height());
+
+        cfg.remembered_slim_width = Some(412.6);
+        assert_eq!(cfg.effective_slim_width(), 413.0);
+        cfg.remembered_slim_width = Some(100.0);
+        assert_eq!(cfg.effective_slim_width(), AppConfig::SLIM_WIDTH_MIN);
+        cfg.remembered_slim_width = Some(999.0);
+        assert_eq!(cfg.effective_slim_width(), AppConfig::SLIM_WIDTH_MAX);
+
+        cfg.remembered_dual_width = Some(820.2);
+        assert_eq!(cfg.effective_dual_width(), 820.0);
+        cfg.remembered_dual_width = Some(300.0);
+        assert_eq!(cfg.effective_dual_width(), AppConfig::DUAL_WIDTH_MIN);
+        cfg.remembered_dual_width = Some(2000.0);
+        assert_eq!(cfg.effective_dual_width(), AppConfig::DUAL_WIDTH_MAX);
     }
 
     #[test]

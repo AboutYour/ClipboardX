@@ -39,14 +39,22 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
 
 fn run_native_ocr_worker_and_exit() -> ! {
     let mut png_bytes = Vec::new();
-    let exit_code = if std::io::stdin().read_to_end(&mut png_bytes).is_ok()
-        && let Ok(output) = native_provider().recognize_png(&png_bytes, None)
-    {
-        let _ = std::io::stdout().write_all(output.full_text.as_bytes());
-        let _ = std::io::stdout().flush();
-        0
-    } else {
-        1
+    let exit_code = match std::io::stdin().read_to_end(&mut png_bytes) {
+        Ok(_) => match native_provider().recognize_png(&png_bytes, None) {
+            Ok(output) => {
+                let _ = std::io::stdout().write_all(output.full_text.as_bytes());
+                let _ = std::io::stdout().flush();
+                0
+            }
+            Err(err) => {
+                let _ = writeln!(std::io::stderr(), "{err}");
+                1
+            }
+        },
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "read stdin failed: {err}");
+            1
+        }
     };
     std::process::exit(exit_code);
 }

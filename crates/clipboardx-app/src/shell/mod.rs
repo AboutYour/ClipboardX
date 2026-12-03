@@ -50,7 +50,7 @@ use crate::shell::capsule::{
 };
 use crate::shell::hover_preview_popup::{
     HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
-    HoverPreviewPopupView, HoverPreviewSpec, compute_spec_geometry,
+    HoverPreviewPopupView, HoverPreviewSpec, compute_spec_geometry_with_height,
 };
 use crate::shell::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, next_cascade_offset,
@@ -668,6 +668,9 @@ pub struct AppWorkspaceView {
     locked_shell_rect: Option<(f32, f32, f32, f32)>,
     last_observed_visual_height: f32,
     pending_height_persist: Option<f32>,
+    last_observed_visual_width: f32,
+    last_observed_width_is_slim: bool,
+    pending_width_persist: Option<(bool, f32)>,
     frame_scheduled: bool,
 
     shell_morph: Option<ShellMorphAnim>,
@@ -740,6 +743,13 @@ impl AppWorkspaceView {
             locked_shell_rect: None,
             last_observed_visual_height: cfg.effective_window_height(),
             pending_height_persist: None,
+            last_observed_visual_width: if cfg.is_compact_mode {
+                cfg.effective_slim_width()
+            } else {
+                cfg.effective_dual_width()
+            },
+            last_observed_width_is_slim: cfg.is_compact_mode,
+            pending_width_persist: None,
             frame_scheduled: false,
             shell_morph: None,
             capsule_hover_pop_start: None,
@@ -758,11 +768,11 @@ impl AppWorkspaceView {
     }
 
     fn dual_width(&self) -> f32 {
-        self.runtime.snapshot_config().scaled_dual_width()
+        self.runtime.snapshot_config().effective_dual_width()
     }
 
     fn slim_width(&self) -> f32 {
-        self.runtime.snapshot_config().scaled_slim_width()
+        self.runtime.snapshot_config().effective_slim_width()
     }
 
     fn base_height(&self) -> f32 {
@@ -775,6 +785,10 @@ impl AppWorkspaceView {
 
     pub fn take_pending_height_persist(&mut self) -> Option<f32> {
         self.pending_height_persist.take()
+    }
+
+    pub fn take_pending_width_persist(&mut self) -> Option<(bool, f32)> {
+        self.pending_width_persist.take()
     }
 
     pub fn is_window_pinned(&self) -> bool {
@@ -2118,9 +2132,9 @@ impl Render for AppWorkspaceView {
         let palette = self.rendered_palette.clone();
         let is_capsule_mode = self.stage == FloatingStage::MiniCapsuleIdle;
 
-        // Track user-resized full-panel heights so drag-resizing the bottom/top edge persists
-        // cleanly on mouse release without overwriting during morph transitions or capsule idle.
-        if !is_capsule_mode && !self.is_morphing_or_locked() {
+        // Track user-resized full-panel dimensions so drag-resizing any edge persists cleanly
+        // on mouse release without overwriting during morph transitions, mode flips, or capsule idle.
+        if !is_capsule_mode && !self.is_morphing_or_locked() && self.window_geom_task.is_none() {
             let observed_h =
                 (f32::from(window.viewport_size().height) - WINDOW_SHADOW_MARGIN * 2.0).round();
             if observed_h >= AppConfig::WINDOW_HEIGHT_MIN
@@ -2129,6 +2143,40 @@ impl Render for AppWorkspaceView {
                 let clamped_h = AppConfig::clamp_window_height(observed_h);
                 self.last_observed_visual_height = clamped_h;
                 self.pending_height_persist = Some(clamped_h);
+            }
+
+            let cur_is_slim = self.page == ActivePage::History && self.history.read(cx).is_slim();
+            let observed_w =
+                (f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0).round();
+            if cur_is_slim != self.last_observed_width_is_slim {
+                self.last_observed_width_is_slim = cur_is_slim;
+                self.last_observed_visual_width = if cur_is_slim {
+                    self.slim_width()
+                } else {
+                    self.dual_width()
+                };
+                self.pending_width_persist = None;
+            } else {
+                let (min_w, max_w, clamped_w) = if cur_is_slim {
+                    (
+                        AppConfig::SLIM_WIDTH_MIN,
+                        AppConfig::SLIM_WIDTH_MAX,
+                        AppConfig::clamp_slim_width(observed_w),
+                    )
+                } else {
+                    (
+                        AppConfig::DUAL_WIDTH_MIN,
+                        AppConfig::DUAL_WIDTH_MAX,
+                        AppConfig::clamp_dual_width(observed_w),
+                    )
+                };
+                if observed_w >= min_w
+                    && observed_w <= max_w + 4.0
+                    && (clamped_w - self.last_observed_visual_width).abs() >= 1.0
+                {
+                    self.last_observed_visual_width = clamped_w;
+                    self.pending_width_persist = Some((cur_is_slim, clamped_w));
+                }
             }
         }
 
@@ -2682,6 +2730,15 @@ impl ShellController {
         if !self.hover_preview_visible {
             return false;
         }
+        // Keep the hover card pinned open while dragging its bottom resize handle (and briefly
+        // after release) even if the cursor overshoots past the max/min height boundary.
+        if self
+            .hover_preview_window
+            .as_ref()
+            .is_some_and(|(_, view)| view.read(cx).is_resize_guard_active())
+        {
+            return true;
+        }
         if let Some(over) = is_cursor_over_hover_preview() {
             return over;
         }
@@ -2802,6 +2859,18 @@ impl ShellController {
         if !self.hover_preview_visible {
             return;
         }
+        if let Some((handle, view)) = self.hover_preview_window.as_ref().cloned()
+            && view.read(cx).is_resizing_height()
+        {
+            let left_down = is_left_mouse_button_down();
+            let _ = handle.update(cx, |_, win, cx| {
+                view.update(cx, |v, cx| {
+                    v.poll_height_resize(left_down, win, cx);
+                });
+            });
+            self.hover_preview_leave_at = None;
+            return;
+        }
         let over_preview = self.is_pointer_over_hover_preview(cx);
         if over_preview {
             self.hover_preview_leave_at = None;
@@ -2867,7 +2936,8 @@ impl ShellController {
             return;
         };
 
-        let geom = compute_spec_geometry(&content);
+        let custom_hover_h = self.runtime.snapshot_config().hover_preview_height;
+        let geom = compute_spec_geometry_with_height(&content, custom_hover_h);
         let row_center_y = if let Some((_, main_t, _, main_b)) = own_window_visual_rect() {
             let computed = main_t + (req.row_visual_center_y * scale).round() as i32;
             computed.clamp(main_t + 20, (main_b - 20).max(main_t + 20))
@@ -2898,6 +2968,7 @@ impl ShellController {
                 content: content.clone(),
                 geometry: geom,
                 opened_on_left: on_left,
+                anchor_row_center_y: row_center_y,
             };
             #[cfg(not(target_os = "windows"))]
             let non_win_bounds = main_bounds_opt.map(|mb| {
@@ -2996,6 +3067,7 @@ impl ShellController {
             content,
             geometry: geom,
             opened_on_left: initial_on_left,
+            anchor_row_center_y: row_center_y,
         };
         let opened = cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| HoverPreviewPopupView::new(runtime, initial_spec, window, cx));
@@ -3291,9 +3363,9 @@ impl ShellController {
         self.runtime.remember_foreground_window();
 
         let visual_w = if open_settings_immediately || !cfg.is_compact_mode {
-            cfg.scaled_dual_width()
+            cfg.effective_dual_width()
         } else {
-            cfg.scaled_slim_width()
+            cfg.effective_slim_width()
         };
         let cursor_pos = cursor_screen_pos();
         let cursor_work = cursor_monitor_work_area();
@@ -3727,6 +3799,10 @@ impl ShellController {
             let pending_h = view.update(cx, |ws, _| ws.take_pending_height_persist());
             if let Some(h) = pending_h {
                 self.runtime.persist_window_height(Some(h));
+            }
+            let pending_w = view.update(cx, |ws, _| ws.take_pending_width_persist());
+            if let Some((is_slim, w)) = pending_w {
+                self.runtime.persist_window_width(is_slim, Some(w));
             }
         }
 

@@ -16,7 +16,10 @@ pub mod tray;
 
 pub use autofill::{AutofillAction, execute_account_autofill};
 pub use bridge::DesktopPlatformBridge;
-pub use clipboard::start_clipboard_watcher;
+pub use clipboard::{
+    is_supported_image_file_path, load_image_file_as_png_bytes,
+    single_image_file_path_from_payload, start_clipboard_watcher,
+};
 pub use diagnostics::{DesktopSessionDiagnostics, DesktopSessionKind, collect_session_diagnostics};
 pub use ffi::{
     HoverPopupPlacement, SingleInstanceGuard, WindowResizeEdge, apply_own_window_visual_bounds,

@@ -25,8 +25,8 @@ use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     AutofillAction, CaptureGate, DesktopPlatformBridge, DesktopSessionDiagnostics, HotkeyService,
     HotkeyTriggerStateMachine, SelfWriteSuppressor, TrayAction, TrayService,
-    collect_session_diagnostics, execute_account_autofill, start_clipboard_watcher,
-    sync_launch_at_startup,
+    collect_session_diagnostics, execute_account_autofill, load_image_file_as_png_bytes,
+    single_image_file_path_from_payload, start_clipboard_watcher, sync_launch_at_startup,
 };
 use clipboardx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore, crypto::CryptoKeys};
 use clipboardx_updater::{
@@ -257,14 +257,18 @@ impl AppRuntime {
                         .lock()
                         .map(|c| c.clone())
                         .unwrap_or_else(|_| AppConfig::default());
-                    let is_image = event.payload.kind() == ClipKind::Image;
+                    let is_image_event = event.payload.kind() == ClipKind::Image;
+                    let supports_auto_ocr = is_image_event;
                     match service.ingest_event(event, &cfg_snap) {
                         Ok(Some(id)) => {
-                            if is_image && cfg_snap.auto_ocr_native {
+                            if supports_auto_ocr && cfg_snap.auto_ocr_native {
                                 if let Ok(mut set) = in_flight.lock() {
                                     set.insert(id);
                                 }
                                 let _ = ocr_queue.send(id);
+                            }
+                            if is_image_event {
+                                clipboardx_platform::trim_process_working_set();
                             }
                             let _ = tx.send(UiEvent::HistoryUpdated);
                         }
@@ -283,23 +287,15 @@ impl AppRuntime {
             }
         };
 
-        let startup_cfg = shared_config
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or_else(|_| AppConfig::default());
-
         let ocr_download_status = Arc::new(Mutex::new(OcrDownloadStatus::Idle));
         let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let updates_dir = paths.updates_dir.clone();
 
-        if startup_cfg.background_auto_update {
-            spawn_startup_update_check(
-                startup_cfg.update_channel,
-                startup_cfg.ignored_update_version.clone(),
-                Arc::clone(&update_status),
-                ui_tx.clone(),
-            );
-        }
+        spawn_periodic_update_check(
+            Arc::clone(&shared_config),
+            Arc::clone(&update_status),
+            ui_tx.clone(),
+        );
 
         spawn_background_maintenance(
             service.clone(),
@@ -626,6 +622,72 @@ impl AppRuntime {
                 return;
             }
             cfg.remembered_window_height = normalized;
+            Some(cfg.clone())
+        } else {
+            None
+        };
+        if let Some(cfg_snap) = to_save {
+            let store = self.config_store.clone();
+            thread::spawn(move || {
+                let _ = store.save(&cfg_snap);
+            });
+        }
+    }
+
+    /// Silently persists the user's custom logical panel width for either slim or dual mode
+    /// without broadcasting `UiEvent::ConfigUpdated`, so capsule collapse/expand, slim/dual
+    /// toggle, and restarts preserve each mode's preferred width independently.
+    pub fn persist_window_width(&self, is_slim: bool, width: Option<f32>) {
+        let normalized = width.filter(|w| w.is_finite()).map(|w| {
+            if is_slim {
+                AppConfig::clamp_slim_width(w)
+            } else {
+                AppConfig::clamp_dual_width(w)
+            }
+        });
+        let to_save = if let Ok(mut cfg) = self.config.lock() {
+            let slot = if is_slim {
+                &mut cfg.remembered_slim_width
+            } else {
+                &mut cfg.remembered_dual_width
+            };
+            let unchanged = match (*slot, normalized) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() < 0.5,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            *slot = normalized;
+            Some(cfg.clone())
+        } else {
+            None
+        };
+        if let Some(cfg_snap) = to_save {
+            let store = self.config_store.clone();
+            thread::spawn(move || {
+                let _ = store.save(&cfg_snap);
+            });
+        }
+    }
+
+    /// Silently persists the user's preferred hover preview card height without broadcasting
+    /// `UiEvent::ConfigUpdated`. Pass `None` to restore adaptive height sizing.
+    pub fn persist_hover_preview_height(&self, height: Option<f32>) {
+        let normalized = height
+            .filter(|h| h.is_finite())
+            .map(AppConfig::clamp_hover_preview_height);
+        let to_save = if let Ok(mut cfg) = self.config.lock() {
+            let unchanged = match (cfg.hover_preview_height, normalized) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() < 0.5,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            cfg.hover_preview_height = normalized;
             Some(cfg.clone())
         } else {
             None
@@ -1247,19 +1309,61 @@ fn download_rapidocr_manifest_and_install(
         .map_err(|err| err.to_string())
 }
 
-fn spawn_startup_update_check(
-    channel: clipboardx_model::UpdateChannel,
-    ignored_version: Option<String>,
+const UPDATE_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(15);
+const UPDATE_CHECK_RETRY_DELAY: Duration = Duration::from_secs(180);
+const UPDATE_CHECK_PERIODIC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+fn next_periodic_update_delay(is_first_attempt: bool, failed: bool) -> Duration {
+    if is_first_attempt && failed {
+        UPDATE_CHECK_RETRY_DELAY
+    } else {
+        UPDATE_CHECK_PERIODIC_INTERVAL
+    }
+}
+
+fn spawn_periodic_update_check(
+    config: Arc<Mutex<AppConfig>>,
     status_arc: Arc<Mutex<UpdateStatus>>,
     ui_tx: Sender<UiEvent>,
 ) {
     thread::Builder::new()
-        .name("clipboardx-startup-update".to_owned())
+        .name("clipboardx-periodic-update".to_owned())
         .spawn(move || {
-            thread::sleep(Duration::from_secs(12));
-            {
+            let mut next_sleep = UPDATE_CHECK_STARTUP_DELAY;
+            let mut is_first_attempt = true;
+
+            loop {
+                thread::sleep(next_sleep);
+
+                let (enabled, channel, ignored_version) = config
+                    .lock()
+                    .map(|c| {
+                        (
+                            c.background_auto_update,
+                            c.update_channel,
+                            c.ignored_update_version.clone(),
+                        )
+                    })
+                    .unwrap_or((false, clipboardx_model::UpdateChannel::Stable, None));
+
+                let already_actionable = status_arc.lock().is_ok_and(|s| {
+                    matches!(
+                        *s,
+                        UpdateStatus::Checking
+                            | UpdateStatus::Available(_)
+                            | UpdateStatus::Downloading(_)
+                            | UpdateStatus::ReadyToRestart { .. }
+                    )
+                });
+
+                if !enabled || already_actionable {
+                    is_first_attempt = false;
+                    next_sleep = UPDATE_CHECK_PERIODIC_INTERVAL;
+                    continue;
+                }
+
                 let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-                match client.check_latest(channel) {
+                let failed = match client.check_latest(channel) {
                     Ok(Some(info)) => {
                         let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
                         let is_ignored = ignored_version.as_deref().is_some_and(|ign| {
@@ -1273,15 +1377,20 @@ fn spawn_startup_update_check(
                             }
                             let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                         }
+                        false
                     }
-                    Ok(None) => {}
+                    Ok(None) => false,
                     Err(err) => {
-                        // Offline or rate-limited checks remain quiet during startup.
+                        // Offline or rate-limited checks remain quiet in background.
                         tracing::debug!(error = %err, "background update check skipped");
+                        true
                     }
-                }
+                };
+
+                clipboardx_platform::trim_process_working_set();
+                next_sleep = next_periodic_update_delay(is_first_attempt, failed);
+                is_first_attempt = false;
             }
-            clipboardx_platform::trim_process_working_set();
         })
         .ok();
 }
@@ -1335,9 +1444,13 @@ fn spawn_background_ocr_worker(
         .spawn(move || {
             while let Ok(item_id) = ocr_rx.recv() {
                 {
-                    let recognized = if let Ok(ClipboardPayload::Image { png_bytes, .. }) =
-                        service.load_payload_for_paste(item_id, false)
-                    {
+                    let ocr_png_bytes = match service.load_payload_for_paste(item_id, false) {
+                        Ok(ClipboardPayload::Image { png_bytes, .. }) => Some(png_bytes),
+                        Ok(payload) => single_image_file_path_from_payload(&payload)
+                            .and_then(|path| load_image_file_as_png_bytes(&path)),
+                        Err(_) => None,
+                    };
+                    let recognized = if let Some(png_bytes) = ocr_png_bytes {
                         let active_plugin =
                             config.lock().ok().and_then(|c| c.active_ocr_plugin.clone());
                         if active_plugin.is_none() && cfg!(target_os = "windows") {
@@ -1377,17 +1490,27 @@ fn spawn_background_ocr_worker(
 
 /// Executes native Windows WinRT OCR inside a short-lived `--native-ocr-worker` child
 /// process so Windows.Media.Ocr language models and COM heaps never remain resident in
-/// the main ClipboardX UI process.
+/// the main ClipboardX UI process. Falls back to in-process recognition if spawning fails.
 fn run_isolated_native_ocr(png_bytes: &[u8]) -> Option<String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let exe = std::env::current_exe().ok()?;
+    let fallback_in_process = |bytes: &[u8]| {
+        clipboardx_ocr::native_provider()
+            .recognize_png(bytes, None)
+            .ok()
+            .map(|out| out.full_text.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    };
+
+    let Ok(exe) = std::env::current_exe() else {
+        return fallback_in_process(png_bytes);
+    };
     let mut cmd = Command::new(exe);
     cmd.arg("--native-ocr-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1395,16 +1518,26 @@ fn run_isolated_native_ocr(png_bytes: &[u8]) -> Option<String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd.spawn().ok()?;
+    let Ok(mut child) = cmd.spawn() else {
+        return fallback_in_process(png_bytes);
+    };
     if let Some(mut stdin) = child.stdin.take()
         && stdin.write_all(png_bytes).is_err()
     {
         let _ = child.kill();
         let _ = child.wait();
-        return None;
+        return fallback_in_process(png_bytes);
     }
-    let output = child.wait_with_output().ok()?;
+    let Ok(output) = child.wait_with_output() else {
+        return fallback_in_process(png_bytes);
+    };
     if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        tracing::warn!(
+            code = output.status.code(),
+            error = %err_msg,
+            "isolated native OCR worker exited with failure"
+        );
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -1544,6 +1677,27 @@ mod tests {
         assert_eq!(
             sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, Instant::now()),
             TriggerOutcome::Hide
+        );
+    }
+
+    #[test]
+    fn periodic_update_check_delay_policy_retries_startup_failure_then_runs_every_six_hours() {
+        assert_eq!(UPDATE_CHECK_STARTUP_DELAY, Duration::from_secs(15));
+        assert_eq!(
+            next_periodic_update_delay(true, true),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            next_periodic_update_delay(true, false),
+            Duration::from_secs(6 * 60 * 60)
+        );
+        assert_eq!(
+            next_periodic_update_delay(false, true),
+            Duration::from_secs(6 * 60 * 60)
+        );
+        assert_eq!(
+            next_periodic_update_delay(false, false),
+            Duration::from_secs(6 * 60 * 60)
         );
     }
 }

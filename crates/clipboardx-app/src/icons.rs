@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clipboardx_model::{
@@ -9,12 +10,13 @@ use clipboardx_platform::{
     own_window_visual_origin,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AssetSource, ElementId, Hsla, Image, ImageFormat, ImageSource, IntoElement,
-    MouseButton, MouseMoveEvent, ObjectFit, Pixels, Point, Result, SharedString, Styled, Window,
-    div, img, px, svg,
+    AnyElement, App, AssetSource, ElementId, Entity, Hsla, Image, ImageFormat, ImageSource,
+    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, ObjectFit, Pixels, Point, Result,
+    SharedString, Styled, Window, div, img, px, relative, svg,
 };
 
 static WINDOW_INPUT_ARBITER: OnceLock<Mutex<WindowInputArbiter>> = OnceLock::new();
@@ -277,6 +279,90 @@ pub fn kit_icon(name: IconName, size_px: f32, color: Hsla) -> AnyElement {
     Icon::new(name)
         .with_size(px(size_px))
         .text_color(color)
+        .into_any_element()
+}
+
+/// Extracts the currently selected non-empty text slice from a read-only `TextareaState`.
+pub fn selected_textarea_snippet(state: &Entity<TextareaState>, cx: &App) -> Option<String> {
+    let selected = state.read(cx).selected_text().to_string();
+    if selected.is_empty() {
+        None
+    } else {
+        Some(selected)
+    }
+}
+
+/// Synchronizes a read-only `TextareaState` only when its content actually changed,
+/// preserving any active user text selection across re-renders.
+pub fn sync_readonly_textarea(
+    state: &Entity<TextareaState>,
+    value: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let unchanged = state.read(cx).value().as_ref() == value;
+    if !unchanged {
+        let next = value.to_owned();
+        state.update(cx, |st, cx| {
+            st.set_value(next, window, cx);
+        });
+    }
+}
+
+/// Callback invoked when copying a highlighted text selection silently (suppressed from history).
+pub type CopySelectedCallback = Rc<dyn Fn(String, &mut App)>;
+
+/// Renders a borderless, transparent, read-only selectable multi-line text area shielded
+/// from outer blind window dragging and native drag hitboxes so users can highlight and
+/// copy partial snippets freely. Intercepts `Ctrl+C` / `Cmd+C` to route selected snippets
+/// through `on_copy_selected` (silently suppressed from polluting clipboard history).
+pub fn render_selectable_text_box(
+    id: impl Into<ElementId>,
+    state: &Entity<TextareaState>,
+    font_px: f32,
+    line_px: f32,
+    font_family: impl Into<SharedString>,
+    text_color: Hsla,
+    on_copy_selected: CopySelectedCallback,
+) -> AnyElement {
+    let state_for_key = state.clone();
+    let font_family: SharedString = font_family.into();
+    div()
+        .id(id)
+        .occlude()
+        .size_full()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            with_input_arbiter(WindowInputArbiter::on_text_input_mouse_down);
+            cx.stop_propagation();
+        })
+        .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+            let ks = &ev.keystroke;
+            let primary_mod = if cfg!(target_os = "macos") {
+                ks.modifiers.platform && !ks.modifiers.control
+            } else {
+                ks.modifiers.control && !ks.modifiers.alt
+            };
+            if primary_mod
+                && !ks.modifiers.shift
+                && ks.key.eq_ignore_ascii_case("c")
+                && let Some(selected) = selected_textarea_snippet(&state_for_key, cx)
+            {
+                on_copy_selected(selected, cx);
+                cx.stop_propagation();
+            }
+        })
+        .child(
+            Textarea::new(state)
+                .appearance(false)
+                .bordered(false)
+                .readonly(true)
+                .h(relative(1.0))
+                .p_0()
+                .font_family(font_family)
+                .text_size(px(font_px))
+                .line_height(px(line_px))
+                .text_color(text_color),
+        )
         .into_any_element()
 }
 

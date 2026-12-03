@@ -43,12 +43,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MA_NOACTIVATE,
-    MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO,
+    PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR};
 
@@ -1534,11 +1533,6 @@ unsafe extern "system" fn preview_passthrough_wndproc(
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
-    if msg == WM_MOUSEACTIVATE {
-        // Never activate the hover preview window when clicking inline copy buttons or
-        // scrolling so external focus and the main panel's focus state remain untouched.
-        return LRESULT(MA_NOACTIVATE as isize);
-    }
     if msg == WM_NCHITTEST {
         let sx = (lparam.0 & 0xFFFF) as i16 as i32;
         let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1672,16 +1666,17 @@ fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
     let gap = placement.gap_phys.max(0);
 
     // SAFETY: `preview_hwnd` was validated by `IsWindow`; disables DWM frame once per HWND,
-    // installs `preview_passthrough_wndproc` (`MA_NOACTIVATE` + card-exact `HTTRANSPARENT`),
-    // and positions beside the main panel without stealing focus.
+    // installs `preview_passthrough_wndproc` (card-exact `HTTRANSPARENT`), and positions
+    // beside the main panel with `SWP_NOACTIVATE` so glancing never steals focus while direct
+    // clicks can activate the popup to render text-selection highlights and accept `Ctrl+C`.
     unsafe {
         let preview_raw = preview_hwnd.0 as isize;
         if CONFIGURED_PREVIEW_HWND.load(Ordering::Acquire) != preview_raw {
             suppress_dwm_frame_and_shadow(preview_hwnd);
             let cur_ex = GetWindowLongPtrW(preview_hwnd, GWL_EXSTYLE);
-            let desired_ex = (cur_ex & !(WS_EX_TRANSPARENT.0 as isize))
-                | (WS_EX_NOACTIVATE.0 as isize)
-                | (WS_EX_TOOLWINDOW.0 as isize);
+            let desired_ex =
+                (cur_ex & !(WS_EX_TRANSPARENT.0 as isize) & !(WS_EX_NOACTIVATE.0 as isize))
+                    | (WS_EX_TOOLWINDOW.0 as isize);
             if desired_ex != cur_ex {
                 let _ = SetWindowLongPtrW(preview_hwnd, GWL_EXSTYLE, desired_ex);
             }

@@ -28,7 +28,8 @@ use crate::history::preview::{
 };
 use crate::icons::{
     AppIcon, allows_search_focus, app_icon, handle_hotkey_key_down, input_shield,
-    is_blind_dragging, kit_icon, reset_blind_drag_click_guard, was_blind_drag_consumed,
+    is_blind_dragging, kit_icon, reset_blind_drag_click_guard, selected_textarea_snippet,
+    sync_readonly_textarea, was_blind_drag_consumed,
 };
 use crate::shell::hover_preview_popup::HoverPreviewContent;
 use crate::state::AppRuntime;
@@ -186,6 +187,7 @@ pub struct HistoryPanel {
     group_editing_id: Option<ClipItemId>,
     content_input: Entity<TextareaState>,
     content_editing_id: Option<ClipItemId>,
+    preview_textarea: Entity<TextareaState>,
     group_popover_open: bool,
     image_actual_size: bool,
     vault_ui: VaultUiState,
@@ -255,6 +257,7 @@ impl HistoryPanel {
             .new(|cx| InputState::new(window, cx).placeholder("输入新分组名称，回车新建并归类..."));
         let content_input =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("编辑剪贴板文本内容..."));
+        let preview_textarea = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true));
 
         let vault_ui = VaultUiState::new(
             window,
@@ -310,6 +313,7 @@ impl HistoryPanel {
             group_editing_id: None,
             content_input,
             content_editing_id: None,
+            preview_textarea,
             group_popover_open: false,
             image_actual_size: false,
             vault_ui,
@@ -1552,11 +1556,27 @@ impl HistoryPanel {
 }
 
 impl Render for HistoryPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
         let slim_visual = self.is_slim;
         let is_accounts = self.active_tab == FilterTab::Accounts;
+
+        if !slim_visual
+            && !is_accounts
+            && self.content_editing_id.is_none()
+            && let (Some(item), Some(prep)) = (&self.selected_item, &self.prepared_preview)
+            && matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
+        {
+            let text_opt = match item.summary.subtype {
+                SmartSubtype::Plain => Some(prep.plain_truncated.as_str()),
+                SmartSubtype::Code | SmartSubtype::Json => Some(prep.code_visible.as_str()),
+                _ => None,
+            };
+            if let Some(text) = text_opt {
+                sync_readonly_textarea(&self.preview_textarea, text, window, cx);
+            }
+        }
 
         let copied_badge = self.current_copied_label();
         let is_paused = self.runtime.is_paused();
@@ -3167,6 +3187,7 @@ impl HistoryPanel {
             .as_ref()
             .is_some_and(|it| self.runtime.is_ocr_running(it.summary.id));
 
+        let selected_snippet = selected_textarea_snippet(&self.preview_textarea, cx);
         render_preview_card(
             PreviewRenderProps {
                 item: self.selected_item.as_ref(),
@@ -3180,6 +3201,8 @@ impl HistoryPanel {
                 ocr_running,
                 search_query: &self.search_query,
                 ui_scale: self.runtime.snapshot_config().ui_scale_factor(),
+                selectable_textarea: Some(&self.preview_textarea),
+                selected_snippet,
             },
             palette,
             &callbacks,
@@ -3941,7 +3964,7 @@ fn render_clip_row(
         format!("{source} · {snippet}")
     } else if let Some(gname) = group_label {
         format!("{source} · {gname}")
-    } else if summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
+    } else if !summary.ocr_text.trim().is_empty() {
         format!("{source} · {}", t!("preview.ocr_done_tag"))
     } else {
         source.to_owned()

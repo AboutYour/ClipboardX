@@ -21,6 +21,10 @@ jobs:
           - os: macos-15
             target: macos-aarch64
             bin: clipboardx-app
+          - os: macos-15
+            target: macos-x86_64
+            rust_target: x86_64-apple-darwin
+            bin: clipboardx-app
           - os: ubuntu-latest
             target: linux-x86_64
             bin: clipboardx-app
@@ -40,8 +44,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install cross-compilation target
+        if: matrix.rust_target != ''
+        run: rustup target add ${{ matrix.rust_target }}
+
       - name: Build release binary
-        run: cargo build --release -p clipboardx-app
+        run: |
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            cargo build --release --target ${{ matrix.rust_target }} -p clipboardx-app
+          else
+            cargo build --release -p clipboardx-app
+          fi
+        shell: bash
 
       - name: Package Windows Portable ZIP & NSIS Setup Installer
         if: runner.os == 'Windows'
@@ -134,7 +148,12 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p dist ClipboardX.app/Contents/MacOS ClipboardX.app/Contents/Resources ClipboardX.iconset
-          cp target/release/${{ matrix.bin }} ClipboardX.app/Contents/MacOS/ClipboardX
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            BIN_PATH="target/${{ matrix.rust_target }}/release/${{ matrix.bin }}"
+          else
+            BIN_PATH="target/release/${{ matrix.bin }}"
+          fi
+          cp "$BIN_PATH" ClipboardX.app/Contents/MacOS/ClipboardX
           chmod +x ClipboardX.app/Contents/MacOS/ClipboardX
 
           BASE_PNG="assets/brand/app_icon_1024.png"
@@ -177,11 +196,11 @@ jobs:
           EOF
           codesign --force --deep --sign - ClipboardX.app
           codesign --verify --deep --strict ClipboardX.app
-          ditto -c -k --sequesterRsrc --keepParent ClipboardX.app dist/clipboardx-macos-aarch64.zip
+          ditto -c -k --sequesterRsrc --keepParent ClipboardX.app dist/clipboardx-${{ matrix.target }}.zip
           mkdir -p dmg_root
           cp -R ClipboardX.app dmg_root/
           ln -s /Applications dmg_root/Applications
-          hdiutil create -volname "ClipboardX" -srcfolder dmg_root -ov -format UDZO dist/clipboardx-macos-aarch64.dmg
+          hdiutil create -volname "ClipboardX" -srcfolder dmg_root -ov -format UDZO dist/clipboardx-${{ matrix.target }}.dmg
 
       - name: Package Linux Tarball & AppImage
         if: runner.os == 'Linux'
