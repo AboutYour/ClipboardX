@@ -423,6 +423,14 @@ impl PlatformFfi for WindowsFfi {
         hide_hover_preview_popup();
     }
 
+    fn activate_hover_preview_popup() {
+        activate_hover_preview_popup();
+    }
+
+    fn restore_main_window_focus_from_hover_preview() {
+        restore_main_window_focus_from_hover_preview();
+    }
+
     fn reset_hover_preview_popup_hwnd() {
         reset_hover_preview_popup_hwnd();
     }
@@ -2083,7 +2091,50 @@ fn finish_atomic_window_transition(wait_vsync: bool) {
     }
 }
 
+fn activate_hover_preview_popup() {
+    if !is_own_process_foreground() {
+        return;
+    }
+    let cached = WINDOW_ROLES.get(WindowRole::HoverPreview);
+    if cached == 0 || WINDOW_ROLES.is_reserved_for_other_role(cached, WindowRole::HoverPreview) {
+        return;
+    }
+    let hwnd = HWND(cached as *mut core::ffi::c_void);
+    // SAFETY: `IsWindow` and `IsWindowVisible` validate `hwnd`; `SetForegroundWindow` activates
+    // the visible same-process popup in-place without changing its bounds or Z-order.
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && GetForegroundWindow() != hwnd
+        {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+fn restore_main_window_focus_from_hover_preview() {
+    let preview_cached = WINDOW_ROLES.get(WindowRole::HoverPreview);
+    if preview_cached == 0 {
+        return;
+    }
+    let Some(main_hwnd) = resolve_own_hwnd() else {
+        return;
+    };
+    // SAFETY: `GetForegroundWindow` is read-only; only transfers activation back to `main_hwnd`
+    // when the hover preview popup itself currently holds foreground activation.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0 as isize == preview_cached
+            && IsWindow(Some(main_hwnd)).as_bool()
+            && IsWindowVisible(main_hwnd).as_bool()
+        {
+            let _ = SetForegroundWindow(main_hwnd);
+        }
+    }
+}
+
 fn hide_hover_preview_popup() {
+    restore_main_window_focus_from_hover_preview();
     let cached = WINDOW_ROLES.get(WindowRole::HoverPreview);
     if cached == 0 {
         return;

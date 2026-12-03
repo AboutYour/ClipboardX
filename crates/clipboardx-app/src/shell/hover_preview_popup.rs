@@ -7,15 +7,16 @@ use clipboardx_model::{
     AppConfig, ClipItem, ClipKind, ClipboardPayload, PlatformBridge, SmartSubtype, VaultEntry,
 };
 use clipboardx_platform::{
-    HoverPopupPlacement, cursor_screen_y, open_external_url, position_hover_preview_popup,
-    reveal_file_in_os,
+    HoverPopupPlacement, activate_hover_preview_popup, cursor_screen_y, is_cursor_over_own_window,
+    is_left_mouse_button_down, is_own_process_foreground, open_external_url,
+    position_hover_preview_popup, restore_main_window_focus_from_hover_preview, reveal_file_in_os,
 };
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, FontWeight, Image, ImageSource, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Render, SharedString, StyledText, Task, Window, div,
-    img, px,
+    AnyElement, Context, Entity, Focusable, FontWeight, Image, ImageSource, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, SharedString, StyledText,
+    Task, Window, div, img, px,
 };
 use rust_i18n::t;
 
@@ -329,6 +330,10 @@ impl HoverPreviewPopupView {
                 .soft_wrap(true)
                 .default_value(initial_text)
         });
+        // Pre-focus the read-only textarea inside this popup window (in-window logical focus only;
+        // does not steal OS foreground activation) so the very first mouse drag selects text immediately.
+        let text_focus = selectable_text.read(cx).focus_handle(cx);
+        window.focus(&text_focus, cx);
         cx.notify();
         Self {
             runtime,
@@ -360,6 +365,8 @@ impl HoverPreviewPopupView {
         }
         let next_text = extract_hover_selectable_text(&spec, cfg.mask_sensitive_preview);
         sync_readonly_textarea(&self.selectable_text, &next_text, window, cx);
+        let text_focus = self.selectable_text.read(cx).focus_handle(cx);
+        window.focus(&text_focus, cx);
         self.spec = spec;
         self.resizing_height = None;
         self.resize_finished_at = None;
@@ -373,7 +380,6 @@ impl HoverPreviewPopupView {
         cx.notify();
     }
 
-    #[cfg(target_os = "windows")]
     pub fn set_opened_on_left(&mut self, on_left: bool, cx: &mut Context<'_, Self>) {
         if self.spec.opened_on_left != on_left {
             self.spec.opened_on_left = on_left;
@@ -1940,7 +1946,25 @@ impl Render for HoverPreviewPopupView {
             .child(
                 div()
                     .id("hover-preview-card")
-                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                    .on_hover(cx.listener(|this, hovered, window, cx| {
+                        if *hovered {
+                            // Activate the hover popup *before* the user's first mouse press so
+                            // GPUI's asynchronous `WM_ACTIVATE -> active_status_change -> bounds_changed`
+                            // cycle finishes upfront instead of cancelling `TextareaState.selecting`
+                            // mid-drag on the very first text selection.
+                            if !window.is_window_active() && is_own_process_foreground() {
+                                activate_hover_preview_popup();
+                            }
+                            let text_focus = this.selectable_text.read(cx).focus_handle(cx);
+                            if !text_focus.is_focused(window) {
+                                window.focus(&text_focus, cx);
+                            }
+                        } else if !is_left_mouse_button_down()
+                            && this.resizing_height.is_none()
+                            && is_cursor_over_own_window() == Some(true)
+                        {
+                            restore_main_window_focus_from_hover_preview();
+                        }
                         if this.pointer_inside != *hovered {
                             this.pointer_inside = *hovered;
                             cx.notify();

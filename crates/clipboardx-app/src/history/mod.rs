@@ -14,8 +14,8 @@ use clipboardx_model::{
     VaultEntryId, VaultUnlockPolicy,
 };
 use clipboardx_platform::{
-    AutofillAction, NativeDragData, is_cursor_over_own_window, open_external_url,
-    reveal_file_in_os, start_native_drag, write_temp_drag_png,
+    AutofillAction, NativeDragData, is_cursor_over_own_window, is_native_drag_active,
+    open_external_url, reveal_file_in_os, start_native_drag, write_temp_drag_png,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -23,8 +23,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
     ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, Render, SharedString, StyledText, Subscription, Task, Window, div,
-    img, list, px,
+    ObjectFit, Pixels, Point, Render, SharedString, StyledText, Subscription, Task, Window, canvas,
+    div, img, list, px,
 };
 use rust_i18n::t;
 
@@ -483,10 +483,32 @@ impl HistoryPanel {
         self.is_editing_inline_form() || self.group_popover_open || self.context_menu.is_some()
     }
 
+    /// Returns `true` while an in-list pin reorder drag or an OS-native drag-out session is active.
+    pub fn is_dragging_clip(&self) -> bool {
+        self.row_icon_drag.is_some()
+            || self.native_drag_in_flight.load(Ordering::Acquire)
+            || is_native_drag_active()
+    }
+
     /// Returns `true` when focus loss should NOT auto-hide or collapse the panel
-    /// (inline editors, open popovers/context menus, or active IME composition).
+    /// (inline editing forms, active clip drag-out sessions, or active IME composition).
+    /// Transient popovers (context menus / group dropdowns) intentionally dismiss on outside clicks.
     pub fn is_blur_exempt(&self, window: &mut Window, cx: &mut App) -> bool {
-        self.is_editing_inline() || self.has_active_ime_composition(window, cx)
+        self.is_editing_inline_form()
+            || self.is_dragging_clip()
+            || self.has_active_ime_composition(window, cx)
+    }
+
+    /// Dismisses any open transient popover (`context_menu` / `group_popover_open`) when the user
+    /// clicks outside the panel or the window loses focus.
+    pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let had_popover = self.context_menu.is_some() || self.group_popover_open;
+        if had_popover {
+            self.context_menu = None;
+            self.group_popover_open = false;
+            cx.notify();
+        }
+        had_popover
     }
 
     pub fn is_editing_inline_form(&self) -> bool {
@@ -1864,26 +1886,26 @@ impl HistoryPanel {
             (self.on_request)(PanelRequest::HoverPreview(None));
         }
 
-        if is_cursor_over_own_window() == Some(false) {
+        let horizontal_pull_out = dx.abs() >= 36.0 && dx.abs() > dy.abs() * 1.35;
+        let outside_panel = is_cursor_over_own_window() == Some(false);
+        if !drag.is_top_pinned || outside_panel || horizontal_pull_out {
             self.launch_native_drag_for_clip(drag.item_id, cx);
             return;
         }
 
-        if drag.is_top_pinned {
-            let pinned_count = self.pinned_clip_count();
-            if pinned_count > 1 {
-                let cfg = self.runtime.snapshot_config();
-                let stride = cfg.scaled_list_row_stride().max(24.0);
-                let delta_rows = (dy / stride).round() as isize;
-                let base_pin_idx = self
-                    .rows
-                    .iter()
-                    .take(drag.source_row_index)
-                    .filter(|r| matches!(r, RowEntry::Clip(s) if s.is_top_pinned()))
-                    .count() as isize;
-                let clamped = (base_pin_idx + delta_rows).clamp(0, (pinned_count - 1) as isize);
-                drag.target_pinned_index = Some(clamped as usize);
-            }
+        let pinned_count = self.pinned_clip_count();
+        if pinned_count > 1 {
+            let cfg = self.runtime.snapshot_config();
+            let stride = cfg.scaled_list_row_stride().max(24.0);
+            let delta_rows = (dy / stride).round() as isize;
+            let base_pin_idx = self
+                .rows
+                .iter()
+                .take(drag.source_row_index)
+                .filter(|r| matches!(r, RowEntry::Clip(s) if s.is_top_pinned()))
+                .count() as isize;
+            let clamped = (base_pin_idx + delta_rows).clamp(0, (pinned_count - 1) as isize);
+            drag.target_pinned_index = Some(clamped as usize);
         }
         self.row_icon_drag = Some(drag);
         cx.notify();
@@ -2100,12 +2122,44 @@ impl Render for HistoryPanel {
             t!("footer.encrypted_local").to_string()
         };
 
+        let row_drag_listener = {
+            let weak_move = cx.weak_entity();
+            let weak_up = cx.weak_entity();
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    let weak_move = weak_move.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if !phase.capture() {
+                            return;
+                        }
+                        let _ = weak_move.update(cx, |this, cx| {
+                            if this.row_icon_drag.is_some() {
+                                this.handle_row_icon_drag_move(ev, window, cx);
+                            }
+                        });
+                    });
+                    let weak_up = weak_up.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                        if !phase.capture() || ev.button != MouseButton::Left {
+                            return;
+                        }
+                        let _ = weak_up.update(cx, |this, cx| {
+                            if this.row_icon_drag.is_some() {
+                                this.handle_row_icon_drag_end(ev, window, cx);
+                            }
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .size(px(0.0))
+        };
+
         div()
             .id("clipboardx-history-root")
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
-            .on_mouse_move(cx.listener(Self::handle_row_icon_drag_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_row_icon_drag_end))
             .relative()
             .size_full()
             .font_family(ui_font_family())
@@ -2113,6 +2167,7 @@ impl Render for HistoryPanel {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .child(row_drag_listener)
             // 1. Topbar (full-width search input + borderless icon actions)
             .child(
                 div()
@@ -2781,9 +2836,8 @@ impl Render for HistoryPanel {
                                                     });
                                                 },
                                             );
-                                            let is_drag_source = active_row_drag.is_some_and(|d| {
-                                                d.active && d.item_id == summary.id
-                                            });
+                                            let is_drag_source = active_row_drag
+                                                .is_some_and(|d| d.item_id == summary.id);
                                             let is_pin_drop_target =
                                                 active_row_drag.is_some_and(|d| {
                                                     d.active
@@ -4594,16 +4648,43 @@ fn render_clip_row(
     let is_pinned = summary.is_pinned;
     let is_top_pinned = summary.is_top_pinned();
     let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
+    let left_visual: AnyElement = if is_top_pinned && (is_pointer_hovered || is_drag_source) {
+        let dot_color = palette.accent_blue;
+        let grip_bg = if is_drag_source {
+            palette.accent_blue_soft
+        } else {
+            palette.bg_elevated
+        };
+        let dot = move || div().size(px(2.4)).rounded(px(999.0)).bg(dot_color);
+        div()
+            .size(px(22.0))
+            .rounded(px(6.0))
+            .bg(grip_bg)
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.2))
+            .child(div().flex().gap(px(2.6)).child(dot()).child(dot()))
+            .child(div().flex().gap(px(2.6)).child(dot()).child(dot()))
+            .child(div().flex().gap(px(2.6)).child(dot()).child(dot()))
+            .into_any_element()
+    } else {
+        left_icon_inner
+    };
     let left_slot = div()
         .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
         .size(px(22.0))
+        .rounded(px(6.0))
+        .hover(|s| s.bg(palette.bg_hover))
         .flex_shrink_0()
         .cursor_grab()
         .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
             cx.stop_propagation();
             on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
         })
-        .child(left_icon_inner);
+        .child(left_visual);
 
     let title_div = div()
         .flex_1()

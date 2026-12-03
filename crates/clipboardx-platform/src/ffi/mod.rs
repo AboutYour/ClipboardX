@@ -7,6 +7,8 @@
 
 pub(crate) mod hotkey_hook;
 pub mod native_drag;
+#[cfg(any(not(target_os = "windows"), test))]
+mod shared;
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -27,8 +29,9 @@ use clipboardx_model::{ForegroundWindowToken, PlatformError, SimulatedKey};
 
 pub use native_drag::{
     DROPFILES_HEADER_BYTES, NativeDragData, NativeDragOutcome, cleanup_stale_temp_drag_pngs,
-    cleanup_temp_drag_dir_older_than, encode_drop_files, encode_unicode_text, start_native_drag,
-    temp_drag_dir, write_temp_drag_png, write_temp_drag_png_in,
+    cleanup_temp_drag_dir_older_than, encode_drop_files, encode_unicode_text, encode_uri_list,
+    is_http_url, is_native_drag_active, start_native_drag, temp_drag_dir, write_temp_drag_png,
+    write_temp_drag_png_in,
 };
 
 #[derive(Debug, Clone)]
@@ -126,6 +129,8 @@ pub(super) trait PlatformFfi {
     fn is_cursor_over_hover_preview() -> Option<bool>;
     fn local_utc_offset_seconds() -> i32;
     fn hide_hover_preview_popup();
+    fn activate_hover_preview_popup();
+    fn restore_main_window_focus_from_hover_preview();
     fn reset_hover_preview_popup_hwnd();
     fn own_window_visual_origin() -> Option<(i32, i32)>;
     fn predict_clamped_visual_origin(
@@ -468,6 +473,19 @@ pub fn hide_hover_preview_popup() {
     ActiveFfi::hide_hover_preview_popup();
 }
 
+/// Activates the visible hover preview popup in-place (without moving, resizing, or altering
+/// Z-order) when this process is already in the foreground, so GPUI finishes its asynchronous
+/// window-activation / `bounds_changed` cycle before the user's first mouse-down text selection.
+pub fn activate_hover_preview_popup() {
+    ActiveFfi::activate_hover_preview_popup();
+}
+
+/// Smoothly hands OS foreground activation back to the main ClipboardX panel when the hover
+/// preview popup is currently the active foreground window (never steals focus from other apps).
+pub fn restore_main_window_focus_from_hover_preview() {
+    ActiveFfi::restore_main_window_focus_from_hover_preview();
+}
+
 /// Clears the cached hover preview popup HWND when the preview window is destroyed.
 pub fn reset_hover_preview_popup_hwnd() {
     ActiveFfi::reset_hover_preview_popup_hwnd();
@@ -649,6 +667,8 @@ mod tests {
         let _: fn() -> Option<bool> = T::is_cursor_over_hover_preview;
         let _: fn() -> i32 = T::local_utc_offset_seconds;
         let _: fn() = T::hide_hover_preview_popup;
+        let _: fn() = T::activate_hover_preview_popup;
+        let _: fn() = T::restore_main_window_focus_from_hover_preview;
         let _: fn() = T::reset_hover_preview_popup_hwnd;
         let _: fn() -> Option<ScreenPoint> = T::own_window_visual_origin;
         let _: fn(i32, i32, Option<ScreenPoint>, i32) -> Option<ScreenPoint> =

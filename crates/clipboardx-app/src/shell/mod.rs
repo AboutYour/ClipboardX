@@ -21,24 +21,22 @@ use clipboardx_model::{
     AppConfig, CapsuleExpandTrigger, ClipItemId, ClipKind, HotkeyEventKind, LayoutSpec,
     PlatformBridge, SettingsTab, SmartSubtype, WindowBlurBehavior, WindowPopupPosition,
 };
+#[cfg(target_os = "windows")]
+use clipboardx_platform::begin_native_window_resize;
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     HoverPopupPlacement, TrayAction, WindowResizeEdge, all_monitor_work_areas,
     apply_own_window_visual_bounds, begin_atomic_window_transition, bring_own_window_to_front,
     cleanup_stale_temp_drag_pngs, configure_custom_shadow_window, configure_transient_popup_window,
     cursor_monitor_work_area, cursor_screen_pos, cursor_screen_y, flush_own_window_paint,
-    foreground_caret_screen_rect, is_any_mouse_button_down, is_cursor_over_hover_preview,
-    is_cursor_over_own_window, is_hotkey_any_key_held, is_hotkey_main_key_held,
-    is_left_mouse_button_down, monitor_work_area_at, move_own_window_visual_to,
-    own_window_monitor_work_area, own_window_visual_origin, own_window_visual_rect,
-    position_hover_preview_popup, predict_clamped_visual_origin, register_hover_preview_hwnd,
-    register_tray_popup_hwnd, remember_own_window_hwnd, reset_hover_preview_popup_hwnd,
-    reset_transient_popup_hwnd, resize_own_window_clamped, set_own_window_topmost,
-    trim_process_working_set,
-};
-#[cfg(target_os = "windows")]
-use clipboardx_platform::{
-    begin_native_window_resize, hide_hover_preview_popup, is_own_process_foreground,
+    foreground_caret_screen_rect, hide_hover_preview_popup, is_any_mouse_button_down,
+    is_cursor_over_hover_preview, is_cursor_over_own_window, is_hotkey_any_key_held,
+    is_hotkey_main_key_held, is_left_mouse_button_down, is_own_process_foreground,
+    monitor_work_area_at, move_own_window_visual_to, own_window_monitor_work_area,
+    own_window_visual_origin, own_window_visual_rect, position_hover_preview_popup,
+    predict_clamped_visual_origin, register_hover_preview_hwnd, register_tray_popup_hwnd,
+    remember_own_window_hwnd, reset_hover_preview_popup_hwnd, reset_transient_popup_hwnd,
+    resize_own_window_clamped, set_own_window_topmost, trim_process_working_set,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -1019,6 +1017,12 @@ impl AppWorkspaceView {
         }
         self.history
             .update(cx, |h, cx| h.is_blur_exempt(window, cx))
+    }
+
+    /// Dismisses transient history overlays (context menu / group dropdown) on outside clicks or blur.
+    pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        self.history
+            .update(cx, |h, cx| h.dismiss_transient_popovers(cx))
     }
 
     /// Cancels any in-flight async geometry/morph/hover tasks and returns a fresh generation token
@@ -3235,15 +3239,12 @@ impl Render for AppWorkspaceView {
                     spring.retarget(1.0);
                 }
                 cx.notify();
-            } else {
-                #[cfg(not(target_os = "windows"))]
-                if this.is_pointer_over {
-                    this.is_pointer_over = false;
-                    this.suppress_hover_until_leave = false;
-                    this.hover_left_at = Some(now);
-                    this.hover_entered_at = None;
-                    cx.notify();
-                }
+            } else if is_cursor_over_own_window().is_none() && this.is_pointer_over {
+                this.is_pointer_over = false;
+                this.suppress_hover_until_leave = false;
+                this.hover_left_at = Some(now);
+                this.hover_entered_at = None;
+                cx.notify();
             }
         }));
 
@@ -3695,13 +3696,9 @@ impl ShellController {
             return;
         }
         self.hover_preview_visible = false;
-        #[cfg(target_os = "windows")]
-        {
-            let _ = cx;
+        if own_window_visual_rect().is_some() {
             hide_hover_preview_popup();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
+        } else {
             if let Some((handle, _)) = self.hover_preview_window.take() {
                 let _ = handle.update(cx, |_, window, _| {
                     window.remove_window();
@@ -3935,35 +3932,31 @@ impl ShellController {
         if let Some((handle, view)) = &self.hover_preview_window {
             let view = view.clone();
             let animate_entrance = !self.hover_preview_visible;
-            let on_left = position_hover_preview_popup(placement);
+            let has_native_positioning = own_window_visual_rect().is_some();
+            let on_left = if has_native_positioning {
+                position_hover_preview_popup(placement)
+            } else {
+                main_bounds_opt
+                    .map(|mb| {
+                        compute_logical_popup_bounds(
+                            mb,
+                            req.row_visual_center_y,
+                            geom.card_w,
+                            total_w,
+                            total_h,
+                        )
+                        .1
+                    })
+                    .unwrap_or(true)
+            };
             let spec = HoverPreviewSpec {
                 content: content.clone(),
                 geometry: geom,
                 opened_on_left: on_left,
                 anchor_row_center_y: row_center_y,
             };
-            #[cfg(not(target_os = "windows"))]
-            let non_win_bounds = main_bounds_opt.map(|mb| {
-                compute_logical_popup_bounds(
-                    mb,
-                    req.row_visual_center_y,
-                    geom.card_w,
-                    total_w,
-                    total_h,
-                )
-            });
             let ok = handle
                 .update(cx, |_, win, cx| {
-                    #[cfg(not(target_os = "windows"))]
-                    if let Some((b, left_side)) = non_win_bounds {
-                        view.update(cx, |v, cx| {
-                            let mut adjusted = spec.clone();
-                            adjusted.opened_on_left = left_side;
-                            v.update_spec(adjusted, animate_entrance, win, cx);
-                        });
-                        let _ = b;
-                        return;
-                    }
                     view.update(cx, |v, cx| v.update_spec(spec, animate_entrance, win, cx));
                 })
                 .is_ok();
@@ -4063,8 +4056,7 @@ impl ShellController {
         });
 
         if let (Ok(handle), Some(view)) = (opened, built_view) {
-            #[cfg(target_os = "windows")]
-            let effective_on_left = {
+            let effective_on_left = if own_window_visual_rect().is_some() {
                 let on_left = position_hover_preview_popup(placement);
                 if on_left != initial_on_left {
                     let _ = handle.update(cx, |_, _, cx| {
@@ -4072,9 +4064,9 @@ impl ShellController {
                     });
                 }
                 on_left
+            } else {
+                initial_on_left
             };
-            #[cfg(not(target_os = "windows"))]
-            let effective_on_left = initial_on_left;
             let now = Instant::now();
             self.hover_preview_window = Some((handle.into(), view));
             self.hover_preview_visible = true;
@@ -4354,10 +4346,8 @@ impl ShellController {
                 } else {
                     set_own_window_topmost(keep_topmost);
                 }
-                #[cfg(target_os = "windows")]
-                let focused_now = is_own_process_foreground();
-                #[cfg(not(target_os = "windows"))]
-                let focused_now = true;
+                let focused_now = is_own_process_foreground()
+                    || (!cfg!(target_os = "windows") && own_window_visual_rect().is_none());
                 self.last_window_focused = focused_now;
                 self.awaiting_initial_focus = !focused_now;
                 self.panel_opened_at = Some(Instant::now());
@@ -4499,10 +4489,8 @@ impl ShellController {
                     apply_own_window_visual_bounds(px_x, px_y, phys_w, phys_h, Some(keep_topmost));
                 }
                 bring_own_window_to_front(keep_topmost);
-                #[cfg(target_os = "windows")]
-                let focused_now = is_own_process_foreground();
-                #[cfg(not(target_os = "windows"))]
-                let focused_now = true;
+                let focused_now = is_own_process_foreground()
+                    || (!cfg!(target_os = "windows") && own_window_visual_rect().is_none());
                 self.active_window = Some((any_handle, view));
                 self.last_window_focused = focused_now;
                 self.awaiting_initial_focus = !focused_now;
@@ -4742,10 +4730,7 @@ impl ShellController {
             }
         }
 
-        #[cfg(target_os = "windows")]
         let os_fg = is_own_process_foreground();
-        #[cfg(not(target_os = "windows"))]
-        let os_fg = false;
 
         if !os_fg {
             self.runtime.remember_foreground_window();
@@ -4794,15 +4779,19 @@ impl ShellController {
         let mut left_window = false;
         let mut blur_exempt =
             on_settings || window_pinned || self.runtime.has_active_modal_dialog();
-        #[cfg(target_os = "windows")]
+        if os_fg {
+            remember_own_window_hwnd();
+        }
         let now_focused = {
-            if os_fg {
-                remember_own_window_hwnd();
-            }
-            let need_window_update = hover_state_changed || capsule_timer_pending || !os_fg;
+            let need_window_update = !cfg!(target_os = "windows")
+                || hover_state_changed
+                || capsule_timer_pending
+                || !os_fg;
+            let mut main_active = false;
             if need_window_update {
                 let ok = handle
                     .update(cx, |_, window, cx| {
+                        main_active = window.is_window_active();
                         blur_exempt = view.update(cx, |ws, cx| ws.is_blur_exempt(window, cx));
                         if hover_state_changed || capsule_timer_pending {
                             view.update(cx, |ws, cx| {
@@ -4821,32 +4810,19 @@ impl ShellController {
                     return;
                 }
             }
-            os_fg
-        };
-
-        #[cfg(not(target_os = "windows"))]
-        let now_focused = {
-            let mut active = false;
-            let ok = handle
-                .update(cx, |_, window, cx| {
-                    active = window.is_window_active();
-                    blur_exempt = view.update(cx, |ws, cx| ws.is_blur_exempt(window, cx));
-                    if hover_state_changed || capsule_timer_pending {
-                        view.update(cx, |ws, cx| {
-                            left_window = ws.tick_capsule_hover(now, cursor_over_opt, window, cx);
-                        });
-                    }
-                })
-                .is_ok();
-            if !ok {
-                self.active_window = None;
-                if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-                    sm.mark_hidden();
+            if cfg!(target_os = "windows") {
+                os_fg
+            } else {
+                let mut preview_active = false;
+                if self.hover_preview_visible
+                    && let Some((preview_handle, _)) = self.hover_preview_window.as_ref().cloned()
+                {
+                    let _ = preview_handle.update(cx, |_, window, _| {
+                        preview_active = window.is_window_active();
+                    });
                 }
-                self.close_hover_preview(cx);
-                return;
+                os_fg || main_active || preview_active
             }
-            active
         };
 
         if left_window && self.hover_preview_visible && !over_preview {
@@ -4857,6 +4833,24 @@ impl ShellController {
         let any_mouse_down = is_any_mouse_button_down();
         let mouse_just_pressed = any_mouse_down && !self.last_any_mouse_down;
         self.last_any_mouse_down = any_mouse_down;
+
+        if !in_capsule
+            && !over_preview
+            && !any_mouse_down
+            && is_cursor_over_own_window() == Some(true)
+        {
+            clipboardx_platform::restore_main_window_focus_from_hover_preview();
+        }
+
+        // Immediately dismiss transient popovers (context menu / group dropdown) whenever the user
+        // clicks outside the panel or the window loses foreground focus, even while pinned on top.
+        if !in_capsule && (!now_focused || (mouse_just_pressed && cursor_over_opt == Some(false))) {
+            let _ = handle.update(cx, |_, _, cx| {
+                view.update(cx, |ws, cx| {
+                    ws.dismiss_transient_popovers(cx);
+                });
+            });
+        }
 
         if !any_mouse_down {
             let _ = handle.update(cx, |_, window, cx| {
