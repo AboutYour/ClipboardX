@@ -239,7 +239,7 @@ impl UiFontScale {
 }
 
 /// Persistent application configuration schema (SSOT).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub locale: Locale,
@@ -255,6 +255,8 @@ pub struct AppConfig {
     pub popup_position: WindowPopupPosition,
     #[serde(default)]
     pub remembered_window_origin: Option<(i32, i32)>,
+    #[serde(default)]
+    pub remembered_window_height: Option<f32>,
     #[serde(default = "default_true")]
     pub pin_double_click_close: bool,
     #[serde(default = "default_true")]
@@ -316,6 +318,7 @@ impl Default for AppConfig {
             blur_behavior: WindowBlurBehavior::DockRightCapsule,
             popup_position: WindowPopupPosition::AutoEdge,
             remembered_window_origin: None,
+            remembered_window_height: None,
             pin_double_click_close: true,
             pin_hide_panel_after_pin: true,
             pin_default_opacity_percent: 100,
@@ -364,6 +367,10 @@ impl AppConfig {
     pub const UI_SCALE_MAX: u16 = 150;
     /// Fine step increment for `-` / `+` buttons (`5%`).
     pub const UI_SCALE_STEP: u16 = 5;
+    /// Minimum user-resizable logical main panel height (`320px`).
+    pub const WINDOW_HEIGHT_MIN: f32 = 320.0;
+    /// Maximum user-resizable logical main panel height (`1400px`).
+    pub const WINDOW_HEIGHT_MAX: f32 = 1400.0;
 
     /// Returns the active global UI scale percentage clamped to `[90, 150]`.
     pub const fn normalized_ui_scale_percent(&self) -> u16 {
@@ -399,6 +406,26 @@ impl AppConfig {
     /// Scaled default logical window height (e.g. `420px` at 100%, `525px` at 125%).
     pub fn scaled_window_height(&self) -> f32 {
         (LayoutSpec::WINDOW_HEIGHT * self.ui_scale_factor()).round()
+    }
+
+    /// Clamps a user-specified logical window height to `[WINDOW_HEIGHT_MIN, WINDOW_HEIGHT_MAX]`.
+    pub fn clamp_window_height(height: f32) -> f32 {
+        if height.is_finite() {
+            height
+                .round()
+                .clamp(Self::WINDOW_HEIGHT_MIN, Self::WINDOW_HEIGHT_MAX)
+        } else {
+            LayoutSpec::WINDOW_HEIGHT
+        }
+    }
+
+    /// Effective logical main panel height: honors the user's persisted custom height
+    /// (clamped to `[320, 1400]`) and falls back to `scaled_window_height()` when unset.
+    pub fn effective_window_height(&self) -> f32 {
+        match self.remembered_window_height {
+            Some(h) if h.is_finite() => Self::clamp_window_height(h),
+            _ => self.scaled_window_height(),
+        }
     }
 
     /// Scaled left list column width in dual-pane mode.
@@ -443,6 +470,26 @@ mod tests {
         assert_eq!(cfg.ui_scale_percent, 100);
         assert!(cfg.custom_surface_hex.is_none());
         assert!(cfg.custom_accent_hex.is_none());
+        assert!(cfg.remembered_window_height.is_none());
+        assert_eq!(cfg.effective_window_height(), LayoutSpec::WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn effective_window_height_honors_and_clamps_custom_height() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.effective_window_height(), 420.0);
+
+        cfg.remembered_window_height = Some(640.0);
+        assert_eq!(cfg.effective_window_height(), 640.0);
+
+        cfg.remembered_window_height = Some(180.0);
+        assert_eq!(cfg.effective_window_height(), AppConfig::WINDOW_HEIGHT_MIN);
+
+        cfg.remembered_window_height = Some(2600.0);
+        assert_eq!(cfg.effective_window_height(), AppConfig::WINDOW_HEIGHT_MAX);
+
+        cfg.remembered_window_height = Some(f32::NAN);
+        assert_eq!(cfg.effective_window_height(), cfg.scaled_window_height());
     }
 
     #[test]

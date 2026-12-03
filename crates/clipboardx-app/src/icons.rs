@@ -341,17 +341,18 @@ pub fn reset_window_input_arbiter() {
 }
 
 /// Stateless bridge forwarding shell pointer events into the process-wide [`WindowInputArbiter`]
-/// so borderless blind-drag (`>= 4px`), text-input shielding, and click-guarding share one SSOT.
+/// so DPI-scaled borderless blind-drag, text-input shielding, and click-guarding share one SSOT.
 #[derive(Default)]
 pub struct BlindDragTracker;
 
 impl BlindDragTracker {
-    pub fn on_mouse_down(&mut self, position: Point<Pixels>) {
+    pub fn on_mouse_down(&mut self, position: Point<Pixels>, scale_factor: f32) {
         let origin = BlindDragOrigin {
             window_x: f32::from(position.x),
             window_y: f32::from(position.y),
             screen_cursor: cursor_screen_pos(),
             visual_origin: own_window_visual_origin(),
+            scale_factor,
         };
         with_input_arbiter(|arbiter| arbiter.on_shell_mouse_down(origin));
     }
@@ -369,7 +370,6 @@ impl BlindDragTracker {
                 f32::from(ev.position.x),
                 f32::from(ev.position.y),
                 cursor_screen_pos(),
-                own_window_visual_origin(),
             )
         });
         match decision {
@@ -412,16 +412,17 @@ mod tests {
         assert!(!is_hotkey_held());
         assert!(allows_search_focus());
 
-        // Simulate >= 4px drag via arbiter bridge and verify consumption stays armed until next press.
+        // Simulate DPI-scaled drag via arbiter bridge and verify consumption stays armed until next press.
         with_input_arbiter(|a| {
             a.on_shell_mouse_down(BlindDragOrigin {
                 window_x: 10.0,
                 window_y: 10.0,
                 screen_cursor: Some((100, 100)),
                 visual_origin: Some((90, 90)),
+                scale_factor: 1.0,
             });
             assert_eq!(
-                a.on_pointer_move(true, 16.0, 10.0, Some((106, 100)), Some((90, 90))),
+                a.on_pointer_move(true, 16.0, 10.0, Some((106, 100))),
                 BlindDragMoveDecision::MoveVisualTo { x: 96, y: 90 }
             );
         });
@@ -439,7 +440,7 @@ mod tests {
             with_input_arbiter(|a| a.phase()),
             WindowInputPhase::TextInputShielded
         );
-        tracker.on_mouse_down(point(px(40.0), px(60.0)));
+        tracker.on_mouse_down(point(px(40.0), px(60.0)), 1.0);
         assert_eq!(
             with_input_arbiter(|a| a.phase()),
             WindowInputPhase::BlindDragArmed

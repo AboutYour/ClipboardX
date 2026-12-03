@@ -1,15 +1,26 @@
 //! Single Source of Truth (SSOT) explicit window input & focus arbitration state machine.
 //!
 //! Unifies hotkey hold protection (preventing auto-repeat leakage such as `vvvvvv` into the
-//! search box when releasing `Alt` before `V`), text-input drag shielding, and borderless
-//! window blind-drag thresholding (`>= 4px`) into one deterministic, unit-testable state machine.
+//! search box when releasing `Alt` before `V`), text-input drag shielding, and DPI-aware
+//! borderless window blind-drag thresholding into one deterministic, unit-testable state machine.
 
-/// Minimum pointer travel distance in pixels required to promote an armed press into a blind drag.
-pub const BLIND_DRAG_THRESHOLD_PX: f32 = 4.0;
-/// Squared physical pixel threshold (`4^2 = 16`) for integer screen-space cursor deltas.
-pub const BLIND_DRAG_THRESHOLD_SQ_I32: i32 = 16;
-/// Squared logical pixel threshold (`4.0^2 = 16.0`) for window-local fallback deltas.
-pub const BLIND_DRAG_THRESHOLD_SQ_F32: f32 = 16.0;
+/// Minimum logical pointer travel distance in pixels required to promote an armed press into
+/// a blind window drag (`6.0px` logical -> `6px` @100%, `9px` @150%, `12px` @200% DPI).
+pub const BLIND_DRAG_THRESHOLD_LOGICAL_PX: f32 = 6.0;
+/// Squared logical pixel threshold (`6.0^2 = 36.0`) for window-local fallback deltas.
+pub const BLIND_DRAG_THRESHOLD_SQ_F32: f32 =
+    BLIND_DRAG_THRESHOLD_LOGICAL_PX * BLIND_DRAG_THRESHOLD_LOGICAL_PX;
+
+/// Computes the squared physical pixel travel threshold for a given display `scale_factor`.
+pub fn blind_drag_threshold_sq_phys(scale_factor: f32) -> i32 {
+    let clamped = if scale_factor.is_finite() {
+        scale_factor.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let px = (BLIND_DRAG_THRESHOLD_LOGICAL_PX * clamped).round() as i32;
+    px * px
+}
 
 /// Extracts the lower-case main trigger key token from a shortcut specification
 /// (e.g. `"Alt+V"` -> `Some("v")`, `"Ctrl+Shift+Space"` -> `Some("space")`).
@@ -58,10 +69,10 @@ pub enum WindowInputPhase {
     /// Pointer left-button press started inside a text input shield; dragging selects text
     /// and never promotes into window movement.
     TextInputShielded,
-    /// Pointer left-button press started on a draggable window surface, below the `4px` drag threshold.
+    /// Pointer left-button press started on a draggable window surface, below the DPI-scaled threshold.
     BlindDragArmed,
-    /// Pointer travel reached `>= 4px`; the borderless window is actively being dragged and
-    /// hover previews, blur collapse, and click activation are suppressed.
+    /// Pointer travel reached the DPI-scaled threshold; the borderless window is actively being
+    /// dragged and hover previews, blur collapse, and click activation are suppressed.
     BlindDragging,
 }
 
@@ -72,6 +83,7 @@ pub struct BlindDragOrigin {
     pub window_y: f32,
     pub screen_cursor: Option<(i32, i32)>,
     pub visual_origin: Option<(i32, i32)>,
+    pub scale_factor: f32,
 }
 
 /// Arbitration outcome produced when a keyboard key-down event reaches the panel host.
@@ -164,7 +176,7 @@ impl WindowInputArbiter {
         matches!(self.pointer, PointerGesture::BlindDragging(_))
     }
 
-    /// Returns `true` when the latest press-move-release cycle was consumed by a blind drag (`>= 4px`),
+    /// Returns `true` when the latest press-move-release cycle was consumed by a blind drag,
     /// suppressing subsequent click activation until a fresh pointer press occurs.
     pub fn was_blind_drag_consumed(&self) -> bool {
         self.last_drag_consumed
@@ -222,24 +234,22 @@ impl WindowInputArbiter {
     }
 
     /// Handles a left-button press intercepted by a text input container (`input_shield`).
-    /// Prevents text-selection drags from initiating window movement and clears stale drag consumption.
+    /// Prevents text-selection drags from initiating window movement and clears stale drag states.
     pub fn on_text_input_mouse_down(&mut self) {
         self.pointer = PointerGesture::TextInputShielded;
         self.last_drag_consumed = false;
     }
 
-    /// Resets click-consumption guard on a fresh left-button press inside an interactive control
-    /// (list row, filter tab, toolbar pill, capsule). Also clears any stale `TextInputShielded`
-    /// left behind when a previous text selection ended outside the window.
+    /// Resets click-consumption guard and forcibly converges any stale pointer gesture
+    /// (`TextInputShielded`, `BlindDragArmed`, or `BlindDragging` left over when a prior drag
+    /// ended outside the window) on a fresh left-button press inside an interactive control.
     pub fn on_interactive_mouse_down(&mut self) {
-        if matches!(self.pointer, PointerGesture::TextInputShielded) {
-            self.pointer = PointerGesture::Idle;
-        }
+        self.pointer = PointerGesture::Idle;
         self.last_drag_consumed = false;
     }
 
     /// Arms a fresh potential blind drag when a non-shielded left-button press reaches the outer shell.
-    /// Always overrides any stale `TextInputShielded` state (e.g. if a text-box drag was released outside).
+    /// Always converges any stale `TextInputShielded` or prior `BlindDragging` state cleanly.
     pub fn on_shell_mouse_down(&mut self, origin: BlindDragOrigin) {
         self.pointer = PointerGesture::BlindDragArmed(origin);
         self.last_drag_consumed = false;
@@ -247,31 +257,19 @@ impl WindowInputArbiter {
 
     /// Evaluates pointer movement and decides whether to stay idle, move the window visually,
     /// or fall back to native OS window drag.
+    ///
+    /// Never synthesizes a drag origin when `pointer == Idle`, preventing external drag-in
+    /// gestures from hijacking the floating window.
     pub fn on_pointer_move(
         &mut self,
         left_button_pressed: bool,
         window_x: f32,
         window_y: f32,
         current_screen_cursor: Option<(i32, i32)>,
-        current_visual_origin: Option<(i32, i32)>,
     ) -> BlindDragMoveDecision {
         if !left_button_pressed {
             self.pointer = PointerGesture::Idle;
             return BlindDragMoveDecision::Idle;
-        }
-
-        if matches!(self.pointer, PointerGesture::TextInputShielded) {
-            return BlindDragMoveDecision::Idle;
-        }
-
-        if matches!(self.pointer, PointerGesture::Idle) {
-            self.pointer = PointerGesture::BlindDragArmed(BlindDragOrigin {
-                window_x,
-                window_y,
-                screen_cursor: current_screen_cursor,
-                visual_origin: current_visual_origin,
-            });
-            self.last_drag_consumed = false;
         }
 
         let (origin, already_dragging) = match self.pointer {
@@ -289,7 +287,8 @@ impl WindowInputArbiter {
         ) {
             let dx = cur_cx - start_cx;
             let dy = cur_cy - start_cy;
-            let dragging = already_dragging || (dx * dx + dy * dy) >= BLIND_DRAG_THRESHOLD_SQ_I32;
+            let threshold_sq = blind_drag_threshold_sq_phys(origin.scale_factor);
+            let dragging = already_dragging || (dx * dx + dy * dy) >= threshold_sq;
             if dragging {
                 self.pointer = PointerGesture::BlindDragging(origin);
                 self.last_drag_consumed = true;
@@ -356,7 +355,6 @@ mod tests {
         assert_eq!(arbiter.phase(), WindowInputPhase::Idle);
         assert!(arbiter.allows_search_focus());
 
-        // Alt+V pressed to wake panel while user keeps holding V (and even lifts Alt first).
         assert!(arbiter.arm_hotkey_hold("Alt+V"));
         assert_eq!(
             arbiter.phase(),
@@ -367,26 +365,21 @@ mod tests {
         assert!(!arbiter.allows_search_focus());
         assert!(arbiter.is_hotkey_held());
 
-        // Modifier key event does not prematurely drop the guard.
         assert_eq!(arbiter.on_key_down("alt"), HotkeyKeyDecision::PassThrough);
         assert!(!arbiter.allows_search_focus());
 
-        // OS starts auto-repeating bare 'v'/'V' after Alt is lifted before V: all swallowed.
         assert_eq!(arbiter.on_key_down("v"), HotkeyKeyDecision::SwallowRepeat);
         assert_eq!(arbiter.on_key_down("V"), HotkeyKeyDecision::SwallowRepeat);
         assert!(!arbiter.allows_search_focus());
 
-        // Physical key still held -> poll keeps guard armed.
         assert!(!arbiter.on_hotkey_physical_poll(true));
         assert!(!arbiter.allows_search_focus());
 
-        // Physical key V released -> transitions cleanly to Idle and requests search focus once.
         assert!(arbiter.on_hotkey_physical_poll(false));
         assert_eq!(arbiter.phase(), WindowInputPhase::Idle);
         assert!(arbiter.allows_search_focus());
         assert!(!arbiter.is_hotkey_held());
 
-        // Subsequent polls are idempotent and do not re-trigger focus.
         assert!(!arbiter.on_hotkey_physical_poll(false));
         assert_eq!(arbiter.on_key_down("v"), HotkeyKeyDecision::PassThrough);
     }
@@ -407,31 +400,26 @@ mod tests {
     fn text_input_shield_blocks_drag_and_recovers_after_outside_window_release() {
         let mut arbiter = WindowInputArbiter::new();
 
-        // Press inside search input shield -> enter TextInputShielded.
         arbiter.on_text_input_mouse_down();
         assert_eq!(arbiter.phase(), WindowInputPhase::TextInputShielded);
         assert!(!arbiter.is_blind_dragging());
         assert!(!arbiter.was_blind_drag_consumed());
 
-        // Dragging 120px to select text must never trigger window movement.
-        let decision =
-            arbiter.on_pointer_move(true, 150.0, 20.0, Some((600, 120)), Some((450, 80)));
+        let decision = arbiter.on_pointer_move(true, 150.0, 20.0, Some((600, 120)));
         assert_eq!(decision, BlindDragMoveDecision::Idle);
         assert_eq!(arbiter.phase(), WindowInputPhase::TextInputShielded);
         assert!(!arbiter.was_blind_drag_consumed());
 
-        // Suppose user releases mouse OUTSIDE the window (no on_pointer_up received),
-        // then presses on a non-input region of the outer shell: stale shield must clear cleanly.
         arbiter.on_shell_mouse_down(BlindDragOrigin {
             window_x: 40.0,
             window_y: 120.0,
             screen_cursor: Some((500, 300)),
             visual_origin: Some((460, 180)),
+            scale_factor: 1.0,
         });
         assert_eq!(arbiter.phase(), WindowInputPhase::BlindDragArmed);
 
-        // Moving 10px now promotes cleanly into BlindDragging.
-        let moved = arbiter.on_pointer_move(true, 50.0, 120.0, Some((510, 300)), Some((460, 180)));
+        let moved = arbiter.on_pointer_move(true, 50.0, 120.0, Some((510, 300)));
         assert_eq!(
             moved,
             BlindDragMoveDecision::MoveVisualTo { x: 470, y: 180 }
@@ -440,63 +428,61 @@ mod tests {
         assert!(arbiter.is_blind_dragging());
         assert!(arbiter.was_blind_drag_consumed());
 
-        // Also verify recovery when moving back over window with left button already released.
         arbiter.on_text_input_mouse_down();
         assert_eq!(arbiter.phase(), WindowInputPhase::TextInputShielded);
-        let idle = arbiter.on_pointer_move(false, 20.0, 20.0, Some((480, 200)), Some((460, 180)));
+        let idle = arbiter.on_pointer_move(false, 20.0, 20.0, Some((480, 200)));
         assert_eq!(idle, BlindDragMoveDecision::Idle);
         assert_eq!(arbiter.phase(), WindowInputPhase::Idle);
     }
 
     #[test]
-    fn blind_drag_sub_threshold_preserves_click_and_4px_drag_consumes_click() {
+    fn blind_drag_threshold_scales_with_dpi_and_consumes_click_only_past_threshold() {
+        assert_eq!(blind_drag_threshold_sq_phys(1.0), 36);
+        assert_eq!(blind_drag_threshold_sq_phys(1.5), 81);
+        assert_eq!(blind_drag_threshold_sq_phys(2.0), 144);
+
         let mut arbiter = WindowInputArbiter::new();
 
-        // Sub-4px click (< 4px): does not drag and does not consume click activation.
+        // At 200% DPI (12px physical threshold), 10px physical jitter must NOT trigger drag.
         arbiter.on_interactive_mouse_down();
         arbiter.on_shell_mouse_down(BlindDragOrigin {
             window_x: 100.0,
             window_y: 100.0,
             screen_cursor: Some((500, 500)),
             visual_origin: Some((400, 400)),
+            scale_factor: 2.0,
         });
-        assert_eq!(arbiter.phase(), WindowInputPhase::BlindDragArmed);
-
-        // Delta (3, 2) => 3^2 + 2^2 = 13 < 16 -> still armed, not dragging.
         assert_eq!(
-            arbiter.on_pointer_move(true, 103.0, 102.0, Some((503, 502)), Some((400, 400))),
+            arbiter.on_pointer_move(true, 105.0, 100.0, Some((510, 500))),
             BlindDragMoveDecision::Idle
         );
         assert!(!arbiter.is_blind_dragging());
         assert!(!arbiter.was_blind_drag_consumed());
         assert!(!arbiter.on_pointer_up());
-        assert_eq!(arbiter.phase(), WindowInputPhase::Idle);
         assert!(!arbiter.was_blind_drag_consumed());
 
-        // Threshold drag (>= 4px): promotes to BlindDragging and consumes click through release.
+        // Reaching 12px physical @200% DPI promotes into BlindDragging and consumes click.
         arbiter.on_interactive_mouse_down();
         arbiter.on_shell_mouse_down(BlindDragOrigin {
             window_x: 100.0,
             window_y: 100.0,
             screen_cursor: Some((500, 500)),
             visual_origin: Some((400, 400)),
+            scale_factor: 2.0,
         });
-        // Delta (4, 0) => 16 >= 16 -> exact boundary triggers drag.
         assert_eq!(
-            arbiter.on_pointer_move(true, 104.0, 100.0, Some((504, 500)), Some((400, 400))),
-            BlindDragMoveDecision::MoveVisualTo { x: 404, y: 400 }
+            arbiter.on_pointer_move(true, 106.0, 100.0, Some((512, 500))),
+            BlindDragMoveDecision::MoveVisualTo { x: 412, y: 400 }
         );
         assert_eq!(arbiter.phase(), WindowInputPhase::BlindDragging);
         assert!(arbiter.is_blind_dragging());
         assert!(arbiter.was_blind_drag_consumed());
 
-        // Pointer release exits BlindDragging but preserves consumed flag for click listeners.
         assert!(arbiter.on_pointer_up());
         assert_eq!(arbiter.phase(), WindowInputPhase::Idle);
         assert!(!arbiter.is_blind_dragging());
         assert!(arbiter.was_blind_drag_consumed());
 
-        // Next fresh press clears consumed flag.
         arbiter.on_interactive_mouse_down();
         assert!(!arbiter.was_blind_drag_consumed());
     }
@@ -509,13 +495,14 @@ mod tests {
             window_y: 10.0,
             screen_cursor: None,
             visual_origin: None,
+            scale_factor: 1.5,
         });
         assert_eq!(
-            arbiter.on_pointer_move(true, 12.0, 12.0, None, None),
+            arbiter.on_pointer_move(true, 14.0, 13.0, None),
             BlindDragMoveDecision::Idle
         );
         assert_eq!(
-            arbiter.on_pointer_move(true, 14.0, 10.0, None, None),
+            arbiter.on_pointer_move(true, 16.0, 10.0, None),
             BlindDragMoveDecision::StartNativeDrag
         );
         assert_eq!(arbiter.phase(), WindowInputPhase::Idle);
@@ -523,25 +510,64 @@ mod tests {
     }
 
     #[test]
+    fn pointer_move_without_prior_mouse_down_never_hijacks_window_drag() {
+        let mut arbiter = WindowInputArbiter::new();
+        // Dragging from another window into ClipboardX with left button held must stay Idle.
+        assert_eq!(
+            arbiter.on_pointer_move(true, 20.0, 30.0, Some((200, 300))),
+            BlindDragMoveDecision::Idle
+        );
+        assert_eq!(
+            arbiter.on_pointer_move(true, 80.0, 90.0, Some((260, 360))),
+            BlindDragMoveDecision::Idle
+        );
+        assert_eq!(arbiter.phase(), WindowInputPhase::Idle);
+        assert!(!arbiter.is_blind_dragging());
+        assert!(!arbiter.was_blind_drag_consumed());
+    }
+
+    #[test]
+    fn fresh_mouse_down_converges_stale_blind_dragging_after_outside_release() {
+        let mut arbiter = WindowInputArbiter::new();
+        arbiter.on_shell_mouse_down(BlindDragOrigin {
+            window_x: 20.0,
+            window_y: 20.0,
+            screen_cursor: Some((200, 200)),
+            visual_origin: Some((180, 180)),
+            scale_factor: 1.0,
+        });
+        assert_eq!(
+            arbiter.on_pointer_move(true, 30.0, 20.0, Some((210, 200))),
+            BlindDragMoveDecision::MoveVisualTo { x: 190, y: 180 }
+        );
+        assert!(arbiter.is_blind_dragging());
+
+        // Mouse released outside window and user clicks back inside before 32ms poll runs.
+        arbiter.on_interactive_mouse_down();
+        assert!(!arbiter.is_blind_dragging());
+        assert!(!arbiter.was_blind_drag_consumed());
+        assert_eq!(arbiter.phase(), WindowInputPhase::Idle);
+    }
+
+    #[test]
     fn compound_hotkey_hold_and_blind_drag_preserves_hotkey_guard_until_physical_release() {
         let mut arbiter = WindowInputArbiter::new();
         assert!(arbiter.arm_hotkey_hold("Alt+V"));
 
-        // User drags window while still holding V.
         arbiter.on_shell_mouse_down(BlindDragOrigin {
             window_x: 50.0,
             window_y: 50.0,
             screen_cursor: Some((300, 300)),
             visual_origin: Some((250, 250)),
+            scale_factor: 1.0,
         });
         assert_eq!(
-            arbiter.on_pointer_move(true, 60.0, 50.0, Some((310, 300)), Some((250, 250))),
+            arbiter.on_pointer_move(true, 60.0, 50.0, Some((310, 300))),
             BlindDragMoveDecision::MoveVisualTo { x: 260, y: 250 }
         );
         assert_eq!(arbiter.phase(), WindowInputPhase::BlindDragging);
         assert!(!arbiter.allows_search_focus());
 
-        // Releasing mouse returns to HotkeyHeld (not Idle!) because V is still held.
         assert!(arbiter.on_pointer_up());
         assert_eq!(
             arbiter.phase(),
@@ -552,27 +578,9 @@ mod tests {
         assert!(!arbiter.allows_search_focus());
         assert_eq!(arbiter.on_key_down("v"), HotkeyKeyDecision::SwallowRepeat);
 
-        // Hiding or collapsing resets all transient guards cleanly.
         arbiter.on_window_hidden_or_standby();
         assert_eq!(arbiter.phase(), WindowInputPhase::Idle);
         assert!(arbiter.allows_search_focus());
         assert!(!arbiter.was_blind_drag_consumed());
-    }
-
-    #[test]
-    fn lazy_arms_drag_on_move_when_child_swallowed_mouse_down() {
-        let mut arbiter = WindowInputArbiter::new();
-        // First move with left button pressed lazily captures origin.
-        assert_eq!(
-            arbiter.on_pointer_move(true, 20.0, 30.0, Some((200, 300)), Some((180, 270))),
-            BlindDragMoveDecision::Idle
-        );
-        assert_eq!(arbiter.phase(), WindowInputPhase::BlindDragArmed);
-        // Subsequent move >= 4px activates blind dragging.
-        assert_eq!(
-            arbiter.on_pointer_move(true, 25.0, 30.0, Some((205, 300)), Some((180, 270))),
-            BlindDragMoveDecision::MoveVisualTo { x: 185, y: 270 }
-        );
-        assert!(arbiter.is_blind_dragging());
     }
 }

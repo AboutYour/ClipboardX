@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -133,6 +133,29 @@ pub struct CachedImageThumb {
     pub orig_h: u32,
 }
 
+/// RAII scope guard incremented while an OS native modal file dialog is open so focus-blur
+/// auto-hide / capsule collapse never dismisses the floating panel mid-dialog.
+pub struct ModalDialogGuard {
+    depth: Arc<AtomicUsize>,
+}
+
+impl ModalDialogGuard {
+    fn acquire(depth: Arc<AtomicUsize>) -> Self {
+        depth.fetch_add(1, Ordering::AcqRel);
+        Self { depth }
+    }
+}
+
+impl Drop for ModalDialogGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .depth
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+}
+
 /// Shared application runtime assembling encrypted storage (`history.db` + `vault.db`),
 /// core services, and cross-platform OS bridges.
 pub struct AppRuntime {
@@ -152,6 +175,7 @@ pub struct AppRuntime {
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
     update_status: Arc<Mutex<UpdateStatus>>,
     update_banner_dismissed: AtomicBool,
+    modal_dialog_depth: Arc<AtomicUsize>,
     pub platform: Arc<DesktopPlatformBridge>,
     capture_gate: CaptureGate,
     pub suppressor: SelfWriteSuppressor,
@@ -302,6 +326,7 @@ impl AppRuntime {
             ocr_download_status,
             update_status,
             update_banner_dismissed: AtomicBool::new(false),
+            modal_dialog_depth: Arc::new(AtomicUsize::new(0)),
             platform,
             capture_gate: gate,
             suppressor,
@@ -565,6 +590,64 @@ impl AppRuntime {
         }
     }
 
+    /// Silently persists the last manually dragged panel origin without broadcasting
+    /// `UiEvent::ConfigUpdated`, avoiding full list re-queries and hover flicker on drag release.
+    pub fn persist_window_origin(&self, origin: (i32, i32)) {
+        let to_save = if let Ok(mut cfg) = self.config.lock() {
+            if cfg.remembered_window_origin == Some(origin) {
+                return;
+            }
+            cfg.remembered_window_origin = Some(origin);
+            Some(cfg.clone())
+        } else {
+            None
+        };
+        if let Some(cfg_snap) = to_save {
+            let store = self.config_store.clone();
+            thread::spawn(move || {
+                let _ = store.save(&cfg_snap);
+            });
+        }
+    }
+
+    /// Silently persists the user's custom logical panel height without broadcasting
+    /// `UiEvent::ConfigUpdated`, so collapse/expand, slim/dual toggle, and restarts preserve it.
+    pub fn persist_window_height(&self, height: Option<f32>) {
+        let normalized = height
+            .filter(|h| h.is_finite())
+            .map(AppConfig::clamp_window_height);
+        let to_save = if let Ok(mut cfg) = self.config.lock() {
+            let unchanged = match (cfg.remembered_window_height, normalized) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() < 0.5,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            cfg.remembered_window_height = normalized;
+            Some(cfg.clone())
+        } else {
+            None
+        };
+        if let Some(cfg_snap) = to_save {
+            let store = self.config_store.clone();
+            thread::spawn(move || {
+                let _ = store.save(&cfg_snap);
+            });
+        }
+    }
+
+    /// Acquires a RAII guard indicating an OS modal dialog (open/save file picker) is active.
+    pub fn enter_modal_dialog(&self) -> ModalDialogGuard {
+        ModalDialogGuard::acquire(Arc::clone(&self.modal_dialog_depth))
+    }
+
+    /// Returns `true` while any OS modal file dialog initiated by the panel is currently open.
+    pub fn has_active_modal_dialog(&self) -> bool {
+        self.modal_dialog_depth.load(Ordering::Acquire) > 0
+    }
+
     pub fn remember_foreground_window(&self) {
         if clipboardx_platform::is_own_process_foreground() {
             return;
@@ -575,6 +658,10 @@ impl AppRuntime {
         {
             *guard = token;
         }
+    }
+
+    fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
+        self.last_foreground.lock().ok().and_then(|guard| *guard)
     }
 
     /// Writes `id`'s payload to the OS clipboard and triggers focus restoration + paste
@@ -594,22 +681,10 @@ impl AppRuntime {
             && !self.platform.is_restricted_wayland();
 
         if should_auto_paste {
-            let token = self
-                .last_foreground
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.take());
-            let platform = Arc::clone(&self.platform);
-            thread::spawn(move || {
-                if let Some(target) = token {
-                    let _ = platform.restore_foreground_window(target);
-                }
-                // Brief settle delay allows the target window to become active before Ctrl+V.
-                thread::sleep(Duration::from_millis(65));
-                if let Err(err) = platform.simulate_paste() {
-                    tracing::warn!(error = %err, "auto-paste simulation failed");
-                }
-            });
+            // Copy rather than `.take()` so pinned windows can auto-paste multiple items in a row
+            // into the same target application without pasting into ClipboardX's own search box.
+            let token = self.current_foreground_target();
+            spawn_restore_and_paste(Arc::clone(&self.platform), token, "auto-paste");
         }
 
         Ok(())
@@ -627,21 +702,8 @@ impl AppRuntime {
         let should_auto_paste =
             cfg.paste_mode == PasteActionMode::AutoPaste && !self.platform.is_restricted_wayland();
         if should_auto_paste {
-            let token = self
-                .last_foreground
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.take());
-            let platform = Arc::clone(&self.platform);
-            thread::spawn(move || {
-                if let Some(target) = token {
-                    let _ = platform.restore_foreground_window(target);
-                }
-                thread::sleep(Duration::from_millis(65));
-                if let Err(err) = platform.simulate_paste() {
-                    tracing::warn!(error = %err, "raw text auto-paste simulation failed");
-                }
-            });
+            let token = self.current_foreground_target();
+            spawn_restore_and_paste(Arc::clone(&self.platform), token, "raw text auto-paste");
         }
     }
 
@@ -650,11 +712,7 @@ impl AppRuntime {
     pub fn execute_vault_autofill(&self, entry: VaultEntry, action: AutofillAction) {
         let cfg = self.snapshot_config();
         let restore = cfg.restore_clipboard_after_autofill;
-        let token = self
-            .last_foreground
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
+        let token = self.current_foreground_target();
         let platform = Arc::clone(&self.platform);
         let suppressor = self.suppressor.clone();
 
@@ -672,8 +730,12 @@ impl AppRuntime {
         });
     }
 
-    /// Consumes and translates global hotkey state transitions cleanly.
-    pub fn handle_hotkey_tick(&self) -> (Option<HotkeyEventKind>, TriggerOutcome) {
+    /// Consumes and translates global hotkey state transitions cleanly, reconciling
+    /// `trigger_sm.visible` against the true window visibility before evaluating toggle presses.
+    pub fn handle_hotkey_tick(
+        &self,
+        panel_actually_visible: bool,
+    ) -> (Option<HotkeyEventKind>, TriggerOutcome) {
         let cfg = self.snapshot_config();
         let ev = self
             .hotkey_service
@@ -685,6 +747,7 @@ impl AppRuntime {
             self.trigger_sm
                 .lock()
                 .map(|mut sm| {
+                    sync_trigger_visibility(&mut sm, panel_actually_visible);
                     sm.on_hotkey_pressed(cfg.hotkey_trigger_mode, std::time::Instant::now())
                 })
                 .unwrap_or(TriggerOutcome::None)
@@ -1367,6 +1430,64 @@ fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+fn sync_trigger_visibility(sm: &mut HotkeyTriggerStateMachine, panel_actually_visible: bool) {
+    if sm.needs_modifier_polling() {
+        return;
+    }
+    if panel_actually_visible {
+        sm.mark_shown();
+    } else {
+        sm.mark_hidden();
+    }
+}
+
+/// Restores focus to the previous external foreground window and verifies our process has yielded
+/// foreground before emitting `Ctrl+V`; degrades safely to clipboard-only copy on focus refusal.
+fn spawn_restore_and_paste(
+    platform: Arc<DesktopPlatformBridge>,
+    token: Option<ForegroundWindowToken>,
+    label: &'static str,
+) {
+    let Some(target) = token else {
+        tracing::debug!(
+            action = label,
+            "skipping simulated paste: no prior foreground window"
+        );
+        return;
+    };
+    thread::spawn(move || {
+        if let Err(err) = platform.restore_foreground_window(target) {
+            tracing::warn!(
+                action = label,
+                error = %err,
+                "foreground restore failed; degrading to clipboard-only copy"
+            );
+            return;
+        }
+        // Poll briefly until OS foreground focus genuinely leaves ClipboardX (up to ~150ms)
+        // so Ctrl+V can never land back inside our own search box.
+        let mut yielded = false;
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(15));
+            if !clipboardx_platform::is_own_process_foreground() {
+                yielded = true;
+                break;
+            }
+        }
+        if !yielded {
+            tracing::warn!(
+                action = label,
+                "foreground remained on ClipboardX after restore; skipping simulated paste"
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+        if let Err(err) = platform.simulate_paste() {
+            tracing::warn!(action = label, error = %err, "auto-paste simulation failed");
+        }
+    });
+}
+
 fn dir_size(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -1382,4 +1503,47 @@ fn dir_size(dir: &Path) -> u64 {
             }
         })
         .fold(0_u64, u64::saturating_add)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipboardx_model::HotkeyTriggerMode;
+    use std::time::Instant;
+
+    #[test]
+    fn modal_dialog_guard_tracks_nested_scopes_and_clears_on_drop() {
+        let depth = Arc::new(AtomicUsize::new(0));
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+        {
+            let _g1 = ModalDialogGuard::acquire(Arc::clone(&depth));
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+            {
+                let _g2 = ModalDialogGuard::acquire(Arc::clone(&depth));
+                assert_eq!(depth.load(Ordering::Acquire), 2);
+            }
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn trigger_visibility_reconciles_stale_visible_state_before_hotkey_press() {
+        let mut sm = HotkeyTriggerStateMachine::new();
+        sm.mark_shown();
+        // Window silently collapsed to capsule standby without notifying trigger_sm.
+        sync_trigger_visibility(&mut sm, false);
+        assert_eq!(
+            sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, Instant::now()),
+            TriggerOutcome::Show
+        );
+
+        // Window expanded via hover without notifying trigger_sm.
+        sm.mark_hidden();
+        sync_trigger_visibility(&mut sm, true);
+        assert_eq!(
+            sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, Instant::now()),
+            TriggerOutcome::Hide
+        );
+    }
 }

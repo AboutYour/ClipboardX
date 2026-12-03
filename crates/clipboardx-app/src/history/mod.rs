@@ -206,6 +206,7 @@ pub struct HistoryPanel {
     total_count: u64,
     active_index: Option<usize>,
     pointer_hovered_index: Option<usize>,
+    pressed_clip_id: Option<ClipItemId>,
     context_menu: Option<ContextMenuState>,
     selected_item: Option<ClipItem>,
     prepared_preview: Option<PreparedPreview>,
@@ -328,6 +329,7 @@ impl HistoryPanel {
             total_count: 0,
             active_index: None,
             pointer_hovered_index: None,
+            pressed_clip_id: None,
             context_menu: None,
             selected_item: None,
             prepared_preview: None,
@@ -357,6 +359,12 @@ impl HistoryPanel {
 
     pub fn is_editing_inline(&self) -> bool {
         self.is_editing_inline_form() || self.group_popover_open || self.context_menu.is_some()
+    }
+
+    /// Returns `true` when focus loss should NOT auto-hide or collapse the panel
+    /// (inline editors, open popovers/context menus, or active IME composition).
+    pub fn is_blur_exempt(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.is_editing_inline() || self.has_active_ime_composition(window, cx)
     }
 
     pub fn is_editing_inline_form(&self) -> bool {
@@ -667,7 +675,7 @@ impl HistoryPanel {
         let half = stride * 0.5;
         let top_y = (SLIM_LIST_TOP_LOGICAL_Y * cfg.ui_scale_factor()).round();
         let center = top_y + rel_y + half;
-        center.clamp(top_y + half, cfg.scaled_window_height() - 33.0)
+        center.clamp(top_y + half, cfg.effective_window_height() - 33.0)
     }
 
     pub(crate) fn hover_preview_request_for_index(
@@ -1525,8 +1533,10 @@ impl HistoryPanel {
         };
         let default_dir = self.runtime.backup_dir();
         let suggested = format!("clipboardx-{}.png", id.0);
+        let modal_guard = self.runtime.enter_modal_dialog();
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
+            let _modal_guard = modal_guard;
             if let Ok(Ok(Some(path))) = rx.await {
                 if let Err(err) = std::fs::write(&path, &png_bytes) {
                     tracing::warn!(error = %err, "save PNG image failed");
@@ -2194,6 +2204,34 @@ impl Render for HistoryPanel {
                                     let is_active = active_index == Some(ix);
                                     let is_pointer_hovered = pointer_hovered_index == Some(ix);
 
+                                    let weak_press = list_weak.clone();
+                                    let on_clip_press: ClipItemCb =
+                                        Rc::new(move |clip_id, cx: &mut App| {
+                                            let _ = weak_press.update(cx, |panel, _| {
+                                                panel.pressed_clip_id = Some(clip_id);
+                                            });
+                                        });
+
+                                    let weak_clip_act = list_weak.clone();
+                                    let on_clip_activate: ClipItemCb =
+                                        Rc::new(move |clip_id, cx: &mut App| {
+                                            let _ = weak_clip_act.update(cx, |panel, cx| {
+                                                let pressed = panel.pressed_clip_id.take();
+                                                if !should_activate_pressed_clip(pressed, clip_id) {
+                                                    return;
+                                                }
+                                                if let Some(cur_idx) = panel.rows.iter().position(
+                                                    |row| matches!(row, RowEntry::Clip(s) if s.id == clip_id),
+                                                ) {
+                                                    panel.select_index(cur_idx, cx);
+                                                }
+                                                let _ = panel
+                                                    .runtime
+                                                    .execute_paste(clip_id, false, false);
+                                                (panel.on_request)(PanelRequest::AfterPaste);
+                                            });
+                                        });
+
                                     let weak_act = list_weak.clone();
                                     let on_activate: RowIndexCb =
                                         Rc::new(move |idx, cx: &mut App| {
@@ -2277,7 +2315,8 @@ impl Render for HistoryPanel {
                                                     .map(|g| g.name.as_str())
                                             });
                                             let actions = ClipRowActions {
-                                                on_activate,
+                                                on_press: on_clip_press,
+                                                on_activate: on_clip_activate,
                                                 on_hover,
                                                 on_context_menu,
                                             };
@@ -2366,6 +2405,9 @@ impl Render for HistoryPanel {
                             .flex()
                             .items_center()
                             .gap(px(5.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if is_paused && !was_blind_drag_consumed() {
                                     let _ = this.runtime.toggle_pause();
@@ -2664,7 +2706,7 @@ impl HistoryPanel {
         } else {
             cfg.scaled_dual_width()
         };
-        let win_h = cfg.scaled_window_height();
+        let win_h = cfg.effective_window_height();
 
         // Convert window-space click coordinates into the visual shell coordinate space
         // by subtracting the outer transparent shadow margin so the menu aligns under the cursor.
@@ -3827,8 +3869,15 @@ impl HistoryPanel {
     }
 }
 
+type ClipItemCb = Rc<dyn Fn(ClipItemId, &mut App)>;
+
+fn should_activate_pressed_clip(pressed: Option<ClipItemId>, released: ClipItemId) -> bool {
+    pressed == Some(released)
+}
+
 struct ClipRowActions {
-    on_activate: RowIndexCb,
+    on_press: ClipItemCb,
+    on_activate: ClipItemCb,
     on_hover: RowHoverCb,
     on_context_menu: RowContextMenuCb,
 }
@@ -3972,9 +4021,6 @@ fn render_clip_row(
 
     let id = summary.id;
     let is_pinned = summary.is_pinned;
-    let on_activate = Rc::clone(&actions.on_activate);
-    let on_hover = Rc::clone(&actions.on_hover);
-    let on_ctx = Rc::clone(&actions.on_context_menu);
 
     let title_div = div()
         .flex_1()
@@ -4012,6 +4058,11 @@ fn render_clip_row(
                 .into_any_element()
         });
 
+    let on_press = Rc::clone(&actions.on_press);
+    let on_activate = Rc::clone(&actions.on_activate);
+    let on_hover = Rc::clone(&actions.on_hover);
+    let on_ctx = Rc::clone(&actions.on_context_menu);
+
     div()
         .id(SharedString::from(format!("clip-row-{}", id.0)))
         .w_full()
@@ -4022,12 +4073,13 @@ fn render_clip_row(
                 on_hover(ix, *hovered, cx);
             }
         })
-        .on_mouse_down(MouseButton::Left, |_, _, _| {
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             reset_blind_drag_click_guard();
+            on_press(id, cx);
         })
         .on_mouse_up(MouseButton::Left, move |_, _, cx| {
             if !is_blind_dragging() && !was_blind_drag_consumed() {
-                on_activate(ix, cx);
+                on_activate(id, cx);
             }
         })
         .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
@@ -4657,5 +4709,14 @@ mod tests {
         let cramped = compute_context_menu_layout(&items, 40.0, 200.0, 260.0, 280.0);
         assert!(cramped.flipped_upward);
         assert_eq!(cramped.top, CONTEXT_MENU_MARGIN);
+    }
+
+    #[test]
+    fn clip_row_activation_requires_matching_pressed_and_released_item_id() {
+        let a = ClipItemId(10);
+        let b = ClipItemId(11);
+        assert!(should_activate_pressed_clip(Some(a), a));
+        assert!(!should_activate_pressed_clip(Some(a), b));
+        assert!(!should_activate_pressed_clip(None, a));
     }
 }
