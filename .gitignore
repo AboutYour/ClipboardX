@@ -53,3 +53,7 @@ Desktop.ini
 *.swp
 *.swo
 *~
+
+# Python cache
+__pycache__/
+*.py[cod]
