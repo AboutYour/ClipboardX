@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clipboardx_core::inspector::parse_data_image_uri;
@@ -159,6 +160,23 @@ struct RowIconDragState {
     target_pinned_index: Option<usize>,
 }
 
+/// RAII re-entrancy guard ensuring at most one modal OS `DoDragDrop` loop is active at a time.
+struct NativeDragFlightGuard(Arc<AtomicBool>);
+
+impl NativeDragFlightGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for NativeDragFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ContextMenuItem {
     id: &'static str,
@@ -289,6 +307,7 @@ pub struct HistoryPanel {
     pointer_hovered_index: Option<usize>,
     pressed_clip_id: Option<ClipItemId>,
     row_icon_drag: Option<RowIconDragState>,
+    native_drag_in_flight: Arc<AtomicBool>,
     revealed_sensitive_id: Option<ClipItemId>,
     context_menu: Option<ContextMenuState>,
     selected_item: Option<ClipItem>,
@@ -419,6 +438,7 @@ impl HistoryPanel {
             pointer_hovered_index: None,
             pressed_clip_id: None,
             row_icon_drag: None,
+            native_drag_in_flight: Arc::new(AtomicBool::new(false)),
             revealed_sensitive_id: None,
             context_menu: None,
             selected_item: None,
@@ -1798,12 +1818,25 @@ impl HistoryPanel {
         self.row_icon_drag = None;
         self.pressed_clip_id = None;
         (self.on_request)(PanelRequest::HoverPreview(None));
-        let Some(drag_data) = self.build_native_drag_data(id) else {
+        let Some(guard) = NativeDragFlightGuard::try_acquire(&self.native_drag_in_flight) else {
             cx.notify();
             return;
         };
-        let _ = start_native_drag(&drag_data);
+        let Some(drag_data) = self.build_native_drag_data(id) else {
+            drop(guard);
+            cx.notify();
+            return;
+        };
         cx.notify();
+        // Defer modal OS `DoDragDrop` to the top-level foreground executor tick so it runs
+        // outside GPUI's `AppCell`/`Entity` mutable borrow stack and cannot trigger `BorrowMutError`
+        // when the nested Win32 modal loop re-enters `WndProc`.
+        cx.foreground_executor()
+            .spawn(async move {
+                let _guard = guard;
+                let _ = start_native_drag(&drag_data);
+            })
+            .detach();
     }
 
     fn handle_row_icon_drag_move(
@@ -1815,6 +1848,11 @@ impl HistoryPanel {
         let Some(mut drag) = self.row_icon_drag else {
             return;
         };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.row_icon_drag = None;
+            cx.notify();
+            return;
+        }
         let dx = f32::from(ev.position.x - drag.start_pos.x);
         let dy = f32::from(ev.position.y - drag.start_pos.y);
         if !drag.active {
@@ -2724,6 +2762,12 @@ impl Render for HistoryPanel {
                                             let on_icon_drag_start: RowIconDragStartCb = Rc::new(
                                                 move |row_ix, clip_id, is_top_pinned, pos, cx| {
                                                     let _ = weak_drag.update(cx, |panel, cx| {
+                                                        if panel
+                                                            .native_drag_in_flight
+                                                            .load(Ordering::Acquire)
+                                                        {
+                                                            return;
+                                                        }
                                                         panel.row_icon_drag =
                                                             Some(RowIconDragState {
                                                                 item_id: clip_id,
@@ -5406,5 +5450,17 @@ mod tests {
             + wide_slim.body_gap
             + wide_slim.right_viewport_w;
         assert!(wide_used <= 580.01);
+    }
+
+    #[test]
+    fn native_drag_flight_guard_blocks_reentrant_drag_and_releases_on_drop() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let first = NativeDragFlightGuard::try_acquire(&flag);
+        assert!(first.is_some());
+        assert!(flag.load(Ordering::Acquire));
+        assert!(NativeDragFlightGuard::try_acquire(&flag).is_none());
+        drop(first);
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(NativeDragFlightGuard::try_acquire(&flag).is_some());
     }
 }
