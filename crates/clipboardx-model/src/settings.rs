@@ -179,6 +179,8 @@ pub struct AppConfig {
     pub active_ocr_plugin: Option<String>,
     pub background_auto_update: bool,
     pub update_channel: UpdateChannel,
+    #[serde(default)]
+    pub ignored_update_version: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -224,6 +226,7 @@ impl Default for AppConfig {
             active_ocr_plugin: None,
             background_auto_update: true,
             update_channel: UpdateChannel::Stable,
+            ignored_update_version: None,
         }
     }
 }

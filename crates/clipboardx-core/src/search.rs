@@ -429,7 +429,13 @@ mod tests {
         assert_eq!(q2.regex_pattern.as_deref(), Some("^#[0-9a-fA-F]{6}$"));
         assert!(q2.free_text.is_empty());
 
-        for alias in ["type:favorites", "type:favorite", "type:fav", "type:star", "type:starred"] {
+        for alias in [
+            "type:favorites",
+            "type:favorite",
+            "type:fav",
+            "type:star",
+            "type:starred",
+        ] {
             let q_fav = parse_query(alias);
             assert_eq!(q_fav.type_filter, Some(FilterTab::Favorites));
             assert!(q_fav.has_filters());

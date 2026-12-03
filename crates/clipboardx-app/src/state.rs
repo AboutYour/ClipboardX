@@ -61,13 +61,33 @@ pub enum UpdateStatus {
     Checking,
     UpToDate,
     Available(UpdateReleaseInfo),
-    Downloading(String),
+    Downloading(UpdateReleaseInfo),
     ReadyToRestart {
-        version: String,
+        info: UpdateReleaseInfo,
         staged_binary: PathBuf,
     },
     AppliedPendingRelaunch(String),
     Error(String),
+}
+
+impl UpdateStatus {
+    /// Returns the active release metadata across `Available`, `Downloading`, and `ReadyToRestart`.
+    pub fn release_info(&self) -> Option<&UpdateReleaseInfo> {
+        match self {
+            Self::Available(info) | Self::Downloading(info) | Self::ReadyToRestart { info, .. } => {
+                Some(info)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns whether an actionable update should surface subtle indicators in the UI.
+    pub fn has_actionable_update(&self) -> bool {
+        matches!(
+            self,
+            Self::Available(_) | Self::Downloading(_) | Self::ReadyToRestart { .. }
+        )
+    }
 }
 
 /// Download & SHA-256 verification state machine for the optional RapidOCR ONNX plugin.
@@ -131,6 +151,7 @@ pub struct AppRuntime {
     ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
     update_status: Arc<Mutex<UpdateStatus>>,
+    update_banner_dismissed: AtomicBool,
     pub platform: Arc<DesktopPlatformBridge>,
     capture_gate: CaptureGate,
     pub suppressor: SelfWriteSuppressor,
@@ -274,6 +295,7 @@ impl AppRuntime {
         if hotkey_cfg.background_auto_update {
             spawn_startup_update_check(
                 hotkey_cfg.update_channel,
+                hotkey_cfg.ignored_update_version.clone(),
                 Arc::clone(&update_status),
                 ui_tx.clone(),
             );
@@ -303,6 +325,7 @@ impl AppRuntime {
             ocr_in_flight,
             ocr_download_status,
             update_status,
+            update_banner_dismissed: AtomicBool::new(false),
             platform,
             capture_gate: gate,
             suppressor,
@@ -969,6 +992,29 @@ impl AppRuntime {
             .unwrap_or_default()
     }
 
+    pub fn is_update_banner_dismissed(&self) -> bool {
+        self.update_banner_dismissed.load(Ordering::Acquire)
+    }
+
+    pub fn dismiss_update_banner(&self) {
+        self.update_banner_dismissed.store(true, Ordering::Release);
+        self.notify_ui(UiEvent::UpdateStateChanged);
+    }
+
+    pub fn ignore_update_version(&self, version: &str) {
+        let normalized = version.trim().trim_start_matches(['v', 'V']).to_owned();
+        if !normalized.is_empty() {
+            self.update_config(|cfg| {
+                cfg.ignored_update_version = Some(normalized);
+            });
+        }
+        if let Ok(mut s) = self.update_status.lock() {
+            *s = UpdateStatus::Idle;
+        }
+        self.update_banner_dismissed.store(true, Ordering::Release);
+        self.notify_ui(UiEvent::UpdateStateChanged);
+    }
+
     pub fn check_updates_manual(&self) {
         if let Ok(mut s) = self.update_status.lock() {
             if matches!(*s, UpdateStatus::Checking | UpdateStatus::Downloading(_)) {
@@ -976,6 +1022,7 @@ impl AppRuntime {
             }
             *s = UpdateStatus::Checking;
         }
+        self.update_banner_dismissed.store(false, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
 
         let channel = self.snapshot_config().update_channel;
@@ -999,13 +1046,13 @@ impl AppRuntime {
     }
 
     pub fn download_update_async(&self, info: UpdateReleaseInfo) {
-        let ver = info.version.clone();
         if let Ok(mut s) = self.update_status.lock() {
             if matches!(*s, UpdateStatus::Downloading(_)) {
                 return;
             }
-            *s = UpdateStatus::Downloading(ver.clone());
+            *s = UpdateStatus::Downloading(info.clone());
         }
+        self.update_banner_dismissed.store(false, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
 
         let staging_dir = self.updates_dir.clone();
@@ -1033,7 +1080,7 @@ impl AppRuntime {
                     &exe_name,
                 ) {
                     Ok(staged_binary) => UpdateStatus::ReadyToRestart {
-                        version: ver,
+                        info,
                         staged_binary,
                     },
                     Err(err) => UpdateStatus::Error(err.to_string()),
@@ -1049,9 +1096,9 @@ impl AppRuntime {
     pub fn apply_staged_update(&self) -> Result<bool, ClipboardXError> {
         let staged = match self.update_status() {
             UpdateStatus::ReadyToRestart {
-                version,
+                info,
                 staged_binary,
-            } => (version, staged_binary),
+            } => (info.version, staged_binary),
             _ => return Ok(false),
         };
 
@@ -1109,6 +1156,7 @@ fn download_rapidocr_manifest_and_install(
 
 fn spawn_startup_update_check(
     channel: clipboardx_model::UpdateChannel,
+    ignored_version: Option<String>,
     status_arc: Arc<Mutex<UpdateStatus>>,
     ui_tx: Sender<UiEvent>,
 ) {
@@ -1120,10 +1168,18 @@ fn spawn_startup_update_check(
                 let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
                 match client.check_latest(channel) {
                     Ok(Some(info)) => {
-                        if let Ok(mut s) = status_arc.lock() {
-                            *s = UpdateStatus::Available(info);
+                        let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
+                        let is_ignored = ignored_version.as_deref().is_some_and(|ign| {
+                            ign.trim()
+                                .trim_start_matches(['v', 'V'])
+                                .eq_ignore_ascii_case(clean_found)
+                        });
+                        if !is_ignored {
+                            if let Ok(mut s) = status_arc.lock() {
+                                *s = UpdateStatus::Available(info);
+                            }
+                            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                         }
-                        let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                     }
                     Ok(None) => {}
                     Err(err) => {

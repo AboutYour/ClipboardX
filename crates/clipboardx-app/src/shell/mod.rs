@@ -8,7 +8,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use clipboardx_model::{
-    CapsuleExpandTrigger, HotkeyEventKind, LayoutSpec, PlatformBridge, ThemeId, WindowBlurBehavior,
+    CapsuleExpandTrigger, HotkeyEventKind, LayoutSpec, PlatformBridge, SettingsTab, ThemeId,
+    WindowBlurBehavior,
 };
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
@@ -1084,6 +1085,7 @@ impl AppWorkspaceView {
 
     fn prepare_settings_for_capsule_expand(
         &mut self,
+        target_tab: Option<SettingsTab>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -1093,14 +1095,28 @@ impl AppWorkspaceView {
         let rendered_palette = self.rendered_palette.clone();
         let settings_view = self.ensure_settings_view(window, cx);
         settings_view.update(cx, |s, cx| {
-            s.refresh_active_tab_metrics();
+            if let Some(tab) = target_tab {
+                s.select_tab(tab, cx);
+            } else {
+                s.refresh_active_tab_metrics();
+            }
             s.set_animated_palette(rendered_palette, cx);
         });
         self.page = ActivePage::Settings;
     }
 
-    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub fn open_settings(
+        &mut self,
+        target_tab: Option<SettingsTab>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.page == ActivePage::Settings {
+            if let Some(tab) = target_tab
+                && let Some(settings_view) = &self.settings
+            {
+                settings_view.update(cx, |s, cx| s.select_tab(tab, cx));
+            }
             return;
         }
         let slim_now = self.history.read(cx).is_slim();
@@ -1116,7 +1132,11 @@ impl AppWorkspaceView {
         let rendered_palette = self.rendered_palette.clone();
         let settings_view = self.ensure_settings_view(window, cx);
         settings_view.update(cx, |s, cx| {
-            s.refresh_active_tab_metrics();
+            if let Some(tab) = target_tab {
+                s.select_tab(tab, cx);
+            } else {
+                s.refresh_active_tab_metrics();
+            }
             s.set_animated_palette(rendered_palette, cx);
             s.focus_self(window, cx);
         });
@@ -1646,6 +1666,7 @@ impl AppWorkspaceView {
         &mut self,
         history_changed: bool,
         config_changed: bool,
+        update_changed: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -1680,6 +1701,11 @@ impl AppWorkspaceView {
                 self.history.update(cx, |view, cx| {
                     view.refresh_items(cx);
                 });
+            }
+        } else if update_changed {
+            self.history.update(cx, |_, cx| cx.notify());
+            if let Some(settings) = &self.settings {
+                settings.update(cx, |_, cx| cx.notify());
             }
         } else if self.page == ActivePage::Settings
             && let Some(settings) = &self.settings
@@ -2633,7 +2659,9 @@ impl ShellController {
         }
     }
 
-    fn ensure_window(&mut self, open_settings_immediately: bool, cx: &mut App) {
+    fn ensure_window(&mut self, settings_target: Option<Option<SettingsTab>>, cx: &mut App) {
+        let open_settings_immediately = settings_target.is_some();
+        let target_tab = settings_target.flatten();
         self.quiet_idle_since = None;
         self.idle_reclaimed = false;
         self.close_hover_preview(cx);
@@ -2652,12 +2680,12 @@ impl ShellController {
                     is_pinned = ws.is_window_pinned();
                     was_capsule_standby = ws.stage != FloatingStage::FullPanel;
                     if was_capsule_standby && open_settings_immediately {
-                        ws.prepare_settings_for_capsule_expand(window, cx);
+                        ws.prepare_settings_for_capsule_expand(target_tab, window, cx);
                         ws.restore_full_panel(true, false, window, cx);
                     } else {
                         ws.restore_full_panel(true, false, window, cx);
                         if open_settings_immediately {
-                            ws.open_settings(window, cx);
+                            ws.open_settings(target_tab, window, cx);
                         } else if ws.history_snapshot_dirty && !was_capsule_standby {
                             ws.history_snapshot_dirty = false;
                             ws.history.update(cx, |h, cx| h.refresh_items(cx));
@@ -2746,7 +2774,7 @@ impl ShellController {
                     cx,
                 );
                 if open_settings_immediately {
-                    ws.open_settings(window, cx);
+                    ws.open_settings(target_tab, window, cx);
                 }
                 ws
             });
@@ -2787,11 +2815,15 @@ impl ShellController {
     }
 
     fn show_panel(&mut self, cx: &mut App) {
-        self.ensure_window(false, cx);
+        self.ensure_window(None, cx);
     }
 
     fn show_settings_inline(&mut self, cx: &mut App) {
-        self.ensure_window(true, cx);
+        self.ensure_window(Some(None), cx);
+    }
+
+    fn show_settings_tab_inline(&mut self, tab: SettingsTab, cx: &mut App) {
+        self.ensure_window(Some(Some(tab)), cx);
     }
 
     fn hide_panel(&mut self, cx: &mut App) {
@@ -3171,6 +3203,9 @@ impl ShellController {
                 }
                 ShellAction::Panel(PanelRequest::AfterPaste) => self.handle_after_paste(cx),
                 ShellAction::Panel(PanelRequest::OpenSettings) => self.show_settings_inline(cx),
+                ShellAction::Panel(PanelRequest::OpenSettingsAbout) => {
+                    self.show_settings_tab_inline(SettingsTab::AboutUpdates, cx)
+                }
                 ShellAction::Panel(PanelRequest::ToggleCompact) => {
                     self.close_hover_preview(cx);
                     if let Some((handle, view)) = &self.active_window {
@@ -3297,6 +3332,7 @@ impl ShellController {
             }
             let config_changed = updates.contains(&UiEvent::ConfigUpdated);
             let history_changed = updates.contains(&UiEvent::HistoryUpdated);
+            let update_changed = updates.contains(&UiEvent::UpdateStateChanged);
             if config_changed {
                 let is_pinned = self
                     .active_window
@@ -3309,7 +3345,13 @@ impl ShellController {
                 let view = view.clone();
                 let res = handle.update(cx, |_, window, cx| {
                     view.update(cx, |ws, cx| {
-                        ws.refresh_events(history_changed, config_changed, window, cx)
+                        ws.refresh_events(
+                            history_changed,
+                            config_changed,
+                            update_changed,
+                            window,
+                            cx,
+                        )
                     });
                 });
                 if res.is_err() {

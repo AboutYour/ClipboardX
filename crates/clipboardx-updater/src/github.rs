@@ -12,6 +12,8 @@ use crate::manifest::{
 const DEFAULT_GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/GXSZone/ClipboardX/releases";
 const DEFAULT_GITHUB_LATEST_WEB_URL: &str = "https://github.com/GXSZone/ClipboardX/releases/latest";
+const DEFAULT_GITHUB_RELEASE_TAG_BASE_URL: &str =
+    "https://github.com/GXSZone/ClipboardX/releases/tag";
 const DEFAULT_GITHUB_DOWNLOAD_BASE_URL: &str =
     "https://github.com/GXSZone/ClipboardX/releases/download";
 
@@ -20,6 +22,10 @@ struct GitHubReleaseDto {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    body: String,
     #[serde(default)]
     assets: Vec<GitHubAssetDto>,
 }
@@ -110,8 +116,15 @@ impl GitHubUpdateClient {
             canonical_asset_signing_bytes(&manifest.version, &self.platform_key, &asset.sha256_hex);
         verify_ed25519_hex(&self.public_key_hex, &msg, &asset.signature_hex)?;
 
+        let release_url = format!(
+            "{DEFAULT_GITHUB_RELEASE_TAG_BASE_URL}/v{}",
+            manifest.version.trim_start_matches(['v', 'V'])
+        );
+
         Ok(Some(UpdateReleaseInfo {
             version: manifest.version,
+            published_at: manifest.published_at,
+            release_url,
             notes: manifest.notes,
             download_url: asset.url.clone(),
             sha256_hex: asset.sha256_hex.clone(),
@@ -171,7 +184,15 @@ impl GitHubUpdateClient {
             .text()
             .map_err(|err| UpdaterError::Network(format_reqwest_error(&err)))?;
 
-            if let Some(verified) = self.evaluate_manifest_json(&manifest_json, channel)? {
+            if let Some(mut verified) = self.evaluate_manifest_json(&manifest_json, channel)? {
+                if rel.html_url.starts_with("https://") {
+                    verified.release_url = rel.html_url;
+                }
+                if is_generic_placeholder_notes(&verified.notes, &verified.version)
+                    && let Some(fallback) = extract_notes_from_release_body(&rel.body)
+                {
+                    verified.notes = fallback;
+                }
                 return Ok(Some(verified));
             }
         }
@@ -214,6 +235,49 @@ impl GitHubUpdateClient {
             .map_err(|err| UpdaterError::Network(format_reqwest_error(&err)))?;
 
         self.evaluate_manifest_json(&manifest_json, channel)
+    }
+}
+
+fn is_generic_placeholder_notes(notes: &str, version: &str) -> bool {
+    let trimmed = notes.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let clean_ver = version.trim_start_matches(['v', 'V']);
+    trimmed.eq_ignore_ascii_case(&format!("ClipboardX v{clean_ver} release"))
+        || trimmed.eq_ignore_ascii_case(&format!("ClipboardX {clean_ver} release"))
+        || trimmed.eq_ignore_ascii_case(&format!("ClipboardX v{clean_ver}"))
+}
+
+fn extract_notes_from_release_body(body: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("**Full Changelog**")
+            || trimmed.starts_with("Full Changelog:")
+        {
+            continue;
+        }
+        let cleaned = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+            .unwrap_or(trimmed)
+            .replace("**", "");
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() {
+            lines.push(format!("• {cleaned}"));
+        }
+        if lines.len() >= 8 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
     }
 }
 
@@ -336,6 +400,22 @@ mod tests {
         assert_eq!(
             extract_release_tag_from_url("https://github.com/GXSZone/ClipboardX/releases"),
             None
+        );
+    }
+
+    #[test]
+    fn falls_back_to_release_body_when_manifest_notes_are_generic() {
+        assert!(is_generic_placeholder_notes(
+            "ClipboardX v0.3.1 release",
+            "0.3.1"
+        ));
+        assert!(!is_generic_placeholder_notes("• 新增收藏功能", "0.3.2"));
+
+        let body = "### ✨ 新功能\n- **收藏功能**：支持星标收藏\n- 修复若干问题\n\n**Full Changelog**: https://github.com/GXSZone/ClipboardX/compare/v0.3.1...v0.3.2";
+        let extracted = extract_notes_from_release_body(body);
+        assert_eq!(
+            extracted.as_deref(),
+            Some("• 收藏功能：支持星标收藏\n• 修复若干问题")
         );
     }
 }

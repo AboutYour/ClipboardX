@@ -185,14 +185,7 @@ impl HistoryStore {
 
         // Subsequence fuzzy fallback when exact/FTS/LIKE recall yields zero rows on a short query.
         let fallback_limit = (limit.saturating_mul(3)).clamp(80, 240);
-        self.run_candidate_query(
-            &conn,
-            tab,
-            group_id,
-            "",
-            exclude_favorites,
-            fallback_limit,
-        )
+        self.run_candidate_query(&conn, tab, group_id, "", exclude_favorites, fallback_limit)
     }
 
     fn run_candidate_query(
