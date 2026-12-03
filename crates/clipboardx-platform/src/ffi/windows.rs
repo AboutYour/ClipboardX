@@ -12,16 +12,19 @@ use std::sync::{Mutex, OnceLock};
 
 use clipboardx_model::{ForegroundWindowToken, PlatformError};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
-    DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmSetWindowAttribute,
+    DWMWA_CLOAK, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
+    AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CAPTUREBLT,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -39,15 +42,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumWindows, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO,
-    PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, EnumWindows, GW_HWNDPREV, GWL_EXSTYLE,
+    GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible,
+    LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassExW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR};
 
@@ -61,6 +66,7 @@ pub(super) struct SingleInstanceHandle(isize);
 static OWN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOVER_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
+static FREEZE_CURTAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static PIN_STICKER_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static CONFIGURED_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 static PREVIEW_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -198,13 +204,6 @@ impl PlatformFfi for WindowsFfi {
         move_own_window_visual_to(phys_visual_x, phys_visual_y)
     }
 
-    fn snap_capsule_after_drag(
-        phys_margin: i32,
-        snap_threshold_phys: i32,
-    ) -> Option<(i32, i32, Option<bool>)> {
-        snap_capsule_after_drag(phys_margin, snap_threshold_phys)
-    }
-
     fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
         own_window_monitor_work_area()
     }
@@ -221,6 +220,30 @@ impl PlatformFfi for WindowsFfi {
         topmost: Option<bool>,
     ) -> bool {
         apply_own_window_visual_bounds(phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h, topmost)
+    }
+
+    fn flush_own_window_paint() {
+        flush_own_window_paint();
+    }
+
+    fn begin_atomic_window_transition(
+        phys_vis_x: i32,
+        phys_vis_y: i32,
+        phys_vis_w: i32,
+        phys_vis_h: i32,
+        flush_before_capture: bool,
+    ) -> bool {
+        begin_atomic_window_transition(
+            phys_vis_x,
+            phys_vis_y,
+            phys_vis_w,
+            phys_vis_h,
+            flush_before_capture,
+        )
+    }
+
+    fn finish_atomic_window_transition(wait_vsync: bool) {
+        finish_atomic_window_transition(wait_vsync);
     }
 
     fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
@@ -672,7 +695,12 @@ fn is_pin_sticker_hwnd(raw: isize) -> bool {
         .unwrap_or(false)
 }
 
+fn is_freeze_curtain_hwnd(raw: isize) -> bool {
+    raw != 0 && FREEZE_CURTAIN_HWND.load(Ordering::Acquire) == raw
+}
+
 fn reset_own_window_hwnd() {
+    hide_freeze_curtain();
     OWN_WINDOW_HWND.store(0, Ordering::Release);
     SUBCLASSED_HWND.store(0, Ordering::Release);
     ORIG_WNDPROC.store(0, Ordering::Release);
@@ -741,7 +769,10 @@ fn remember_own_window_hwnd() {
     let cached = OWN_WINDOW_HWND.load(Ordering::Acquire);
     if cached != 0 {
         let cached_hwnd = HWND(cached as *mut core::ffi::c_void);
-        if !is_pin_sticker_hwnd(cached) && is_substantial_visible_hwnd(cached_hwnd).is_some() {
+        if !is_pin_sticker_hwnd(cached)
+            && !is_freeze_curtain_hwnd(cached)
+            && is_substantial_visible_hwnd(cached_hwnd).is_some()
+        {
             return;
         }
         OWN_WINDOW_HWND.store(0, Ordering::Release);
@@ -760,7 +791,11 @@ fn remember_own_window_hwnd() {
         }
         if !hwnd.0.is_null() {
             let raw = hwnd.0 as isize;
-            if raw != preview_raw && raw != tray_raw && !is_pin_sticker_hwnd(raw) {
+            if raw != preview_raw
+                && raw != tray_raw
+                && !is_pin_sticker_hwnd(raw)
+                && !is_freeze_curtain_hwnd(raw)
+            {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 if pid == self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
@@ -785,7 +820,11 @@ fn remember_own_window_hwnd() {
         // SAFETY: `lparam` points to the stack-pinned `MainFinder` for the duration of `EnumWindows`.
         let finder = unsafe { &mut *(lparam.0 as *mut MainFinder) };
         let raw = hwnd.0 as isize;
-        if raw == finder.exclude_a || raw == finder.exclude_b || is_pin_sticker_hwnd(raw) {
+        if raw == finder.exclude_a
+            || raw == finder.exclude_b
+            || is_pin_sticker_hwnd(raw)
+            || is_freeze_curtain_hwnd(raw)
+        {
             return BOOL(1);
         }
         let mut pid: u32 = 0;
@@ -832,7 +871,7 @@ fn is_own_process_foreground() -> bool {
             return false;
         }
         let raw = hwnd.0 as isize;
-        if is_pin_sticker_hwnd(raw) {
+        if is_pin_sticker_hwnd(raw) || is_freeze_curtain_hwnd(raw) {
             return false;
         }
         let mut pid: u32 = 0;
@@ -1089,7 +1128,11 @@ fn configure_transient_popup_window(
             let raw = hwnd.0 as isize;
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == self_pid && raw != main_raw && raw != preview_raw && !is_pin_sticker_hwnd(raw)
+            if pid == self_pid
+                && raw != main_raw
+                && raw != preview_raw
+                && !is_pin_sticker_hwnd(raw)
+                && !is_freeze_curtain_hwnd(raw)
             {
                 valid = true;
             }
@@ -1105,7 +1148,11 @@ fn configure_transient_popup_window(
                 // SAFETY: `lp` points to stack-pinned `PopupFinder` during `EnumWindows`.
                 let f = unsafe { &mut *(lp.0 as *mut PopupFinder) };
                 let raw = h.0 as isize;
-                if raw == f.main_raw || raw == f.preview_raw || is_pin_sticker_hwnd(raw) {
+                if raw == f.main_raw
+                    || raw == f.preview_raw
+                    || is_pin_sticker_hwnd(raw)
+                    || is_freeze_curtain_hwnd(raw)
+                {
                     return BOOL(1);
                 }
                 let mut pid: u32 = 0;
@@ -1199,7 +1246,11 @@ fn configure_pin_sticker_window() {
         let active = GetActiveWindow();
         if !active.0.is_null() {
             let raw = active.0 as isize;
-            if raw != main_raw && raw != preview_raw && raw != tray_raw {
+            if raw != main_raw
+                && raw != preview_raw
+                && raw != tray_raw
+                && !is_freeze_curtain_hwnd(raw)
+            {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(active, Some(&mut pid));
                 if pid == self_pid && is_substantial_visible_hwnd(active).is_some() {
@@ -1224,7 +1275,11 @@ fn configure_pin_sticker_window() {
             // SAFETY: `lparam` points to stack-pinned `StickerSuppressor` for `EnumWindows`.
             let ctx = unsafe { &*(lparam.0 as *const StickerSuppressor) };
             let raw = hwnd.0 as isize;
-            if raw == ctx.main_raw || raw == ctx.preview_raw || raw == ctx.tray_raw {
+            if raw == ctx.main_raw
+                || raw == ctx.preview_raw
+                || raw == ctx.tray_raw
+                || is_freeze_curtain_hwnd(raw)
+            {
                 return BOOL(1);
             }
             let mut pid: u32 = 0;
@@ -1330,92 +1385,6 @@ fn move_own_window_visual_to(phys_visual_x: i32, phys_visual_y: i32) -> bool {
     }
 }
 
-fn snap_capsule_after_drag(
-    phys_margin: i32,
-    snap_threshold_phys: i32,
-) -> Option<(i32, i32, Option<bool>)> {
-    let hwnd = resolve_own_hwnd()?;
-    let shadow_pad = shadow_margin_for_hwnd(hwnd);
-    let (nc_w, nc_h) = non_client_size_delta(hwnd);
-    let edge_margin = phys_margin.max(0);
-    let threshold = snap_threshold_phys.max(0);
-
-    // SAFETY: `hwnd` was validated by `IsWindow`; queries capsule rect and monitor work area,
-    // snapping to nearby edges only when within `threshold` and keeping free mid-screen positions intact.
-    unsafe {
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return None;
-        }
-        let cur_vis_x = rect.left + shadow_pad;
-        let cur_vis_y = rect.top + shadow_pad;
-        let vis_w = (rect.right - rect.left - shadow_pad * 2 - nc_w).max(24);
-        let vis_h = (rect.bottom - rect.top - shadow_pad * 2 - nc_h).max(24);
-
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return Some((cur_vis_x, cur_vis_y, None));
-        }
-        let work = info.rcWork;
-        let min_x = work.left + edge_margin;
-        let max_x = (work.right - vis_w - edge_margin).max(min_x);
-        let min_y = work.top + edge_margin;
-        let max_y = (work.bottom - vis_h - edge_margin).max(min_y);
-
-        let (snapped_x, snapped_y, docked_right) = if threshold > 0 {
-            let clamped_x = cur_vis_x.clamp(min_x, max_x);
-            let clamped_y = cur_vis_y.clamp(min_y, max_y);
-            let dist_left = (clamped_x - min_x).abs();
-            let dist_right = (max_x - clamped_x).abs();
-            let (sx, docked) = if dist_right <= threshold && dist_right <= dist_left {
-                (max_x, Some(true))
-            } else if dist_left <= threshold {
-                (min_x, Some(false))
-            } else {
-                (clamped_x, None)
-            };
-            let dist_top = (clamped_y - min_y).abs();
-            let dist_bottom = (max_y - clamped_y).abs();
-            let sy = if dist_top <= threshold && dist_top <= dist_bottom {
-                min_y
-            } else if dist_bottom <= threshold {
-                max_y
-            } else {
-                clamped_y
-            };
-            (sx, sy, docked)
-        } else {
-            let safe_x = cur_vis_x.clamp(work.left, (work.right - vis_w).max(work.left));
-            let safe_y = cur_vis_y.clamp(work.top, (work.bottom - vis_h).max(work.top));
-            let docked = if (safe_x - max_x).abs() <= 3 {
-                Some(true)
-            } else if (safe_x - min_x).abs() <= 3 {
-                Some(false)
-            } else {
-                None
-            };
-            (safe_x, safe_y, docked)
-        };
-
-        if snapped_x != cur_vis_x || snapped_y != cur_vis_y {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                snapped_x - shadow_pad,
-                snapped_y - shadow_pad,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-        }
-        Some((snapped_x, snapped_y, docked_right))
-    }
-}
-
 fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
     let hwnd = resolve_own_hwnd()?;
     // SAFETY: Read-only Win32 monitor query for the validated `hwnd`.
@@ -1487,9 +1456,379 @@ fn apply_own_window_visual_bounds(
     }
 }
 
+fn flush_own_window_paint() {
+    let Some(hwnd) = resolve_own_hwnd() else {
+        return;
+    };
+    // SAFETY: `hwnd` was validated by `IsWindow`; triggers a synchronous `WM_PAINT` to present
+    // the freshly resized swapchain immediately when no GPUI `App` borrow is held.
+    unsafe {
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+    }
+}
+
+unsafe extern "system" fn freeze_curtain_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    // SAFETY: Delegates all non-passthrough messages for the transient freeze curtain window.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn ensure_freeze_curtain_hwnd() -> Option<HWND> {
+    let cached = FREEZE_CURTAIN_HWND.load(Ordering::Acquire);
+    if cached != 0 {
+        let hwnd = HWND(cached as *mut core::ffi::c_void);
+        // SAFETY: `IsWindow` safely validates the cached curtain HWND before reuse.
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return Some(hwnd);
+        }
+        FREEZE_CURTAIN_HWND.store(0, Ordering::Release);
+    }
+
+    static CLASS_NAME_UTF16: [u16; 28] = [
+        b'C' as u16,
+        b'l' as u16,
+        b'i' as u16,
+        b'p' as u16,
+        b'b' as u16,
+        b'o' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'd' as u16,
+        b'X' as u16,
+        b'_' as u16,
+        b'F' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b'e' as u16,
+        b'z' as u16,
+        b'e' as u16,
+        b'C' as u16,
+        b'u' as u16,
+        b'r' as u16,
+        b't' as u16,
+        b'a' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        b'_' as u16,
+        b'v' as u16,
+        b'1' as u16,
+        0,
+    ];
+    static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+    // SAFETY: Registers a minimal process-local Win32 popup window class once and creates a
+    // hidden, click-through, non-activating layered window reused for zero-tear window swaps.
+    unsafe {
+        let hmodule = GetModuleHandleW(None).ok()?;
+        let registered = *CLASS_REGISTERED.get_or_init(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(freeze_curtain_wndproc),
+                hInstance: hmodule.into(),
+                lpszClassName: PCWSTR(CLASS_NAME_UTF16.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc) != 0
+        });
+        if !registered {
+            return None;
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            PCWSTR(CLASS_NAME_UTF16.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(hmodule.into()),
+            None,
+        )
+        .ok()?;
+        if hwnd.0.is_null() {
+            return None;
+        }
+        FREEZE_CURTAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
+        Some(hwnd)
+    }
+}
+
+fn set_window_cloaked(hwnd: HWND, cloaked: bool) -> bool {
+    let flag = BOOL::from(cloaked);
+    // SAFETY: `hwnd` is a validated live window owned by this process; `DWMWA_CLOAK` takes a
+    // `BOOL` pointer matching `size_of::<BOOL>()` bytes.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&flag as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+fn hide_freeze_curtain() {
+    let cached = FREEZE_CURTAIN_HWND.load(Ordering::Acquire);
+    if cached == 0 {
+        return;
+    }
+    let hwnd = HWND(cached as *mut core::ffi::c_void);
+    // SAFETY: `IsWindow` validates the cached curtain HWND before hiding it via `ShowWindow`.
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        } else {
+            FREEZE_CURTAIN_HWND.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn sync_curtain_topmost_band(curtain_hwnd: HWND, target_topmost: bool) {
+    // SAFETY: Both `curtain_hwnd` and `target_topmost` apply strictly to our process-owned
+    // freeze curtain. Win32 `SetWindowPos` cannot promote or demote across the topmost/non-topmost
+    // Z-order boundary by passing a sibling HWND, so we align the band explicitly first.
+    unsafe {
+        let curtain_topmost =
+            (GetWindowLongPtrW(curtain_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+        if curtain_topmost != target_topmost {
+            let band = if target_topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            let _ = SetWindowPos(
+                curtain_hwnd,
+                Some(band),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
+fn show_curtain_directly_above_main(curtain_hwnd: HWND, main_hwnd: HWND) -> bool {
+    // SAFETY: `curtain_hwnd` and `main_hwnd` are validated live handles owned by this process.
+    // Places `curtain_hwnd` strictly above `main_hwnd` within the exact same topmost band so it
+    // never drops behind a topmost main window or stays stuck above other apps after unpinning.
+    unsafe {
+        let main_topmost =
+            (GetWindowLongPtrW(main_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+        sync_curtain_topmost_band(curtain_hwnd, main_topmost);
+
+        let mut prev = GetWindow(main_hwnd, GW_HWNDPREV).ok();
+        let same_band_prev = loop {
+            match prev {
+                Some(h) if !h.0.is_null() => {
+                    if h == curtain_hwnd {
+                        prev = GetWindow(h, GW_HWNDPREV).ok();
+                        continue;
+                    }
+                    let h_topmost =
+                        (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+                    if h_topmost == main_topmost {
+                        break Some(h);
+                    }
+                    // Crossed out of the non-topmost band into topmost windows: `main_hwnd` is
+                    // already at the very top of its band.
+                    break None;
+                }
+                _ => break None,
+            }
+        };
+
+        let z_insert = same_band_prev.unwrap_or(if main_topmost { HWND_TOPMOST } else { HWND_TOP });
+        SetWindowPos(
+            curtain_hwnd,
+            Some(z_insert),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+        )
+        .is_ok()
+    }
+}
+
+fn begin_atomic_window_transition(
+    phys_vis_x: i32,
+    phys_vis_y: i32,
+    phys_vis_w: i32,
+    phys_vis_h: i32,
+    flush_before_capture: bool,
+) -> bool {
+    const MAX_CURTAIN_DIM: i32 = 4096;
+    let Some(main_hwnd) = resolve_own_hwnd() else {
+        return false;
+    };
+    let shadow_pad = shadow_margin_for_hwnd(main_hwnd);
+    let cap_x = phys_vis_x - shadow_pad;
+    let cap_y = phys_vis_y - shadow_pad;
+    let cap_w = phys_vis_w.max(24) + shadow_pad * 2;
+    let cap_h = phys_vis_h.max(24) + shadow_pad * 2;
+    if cap_w <= 0 || cap_h <= 0 || cap_w > MAX_CURTAIN_DIM || cap_h > MAX_CURTAIN_DIM {
+        return false;
+    }
+
+    // SAFETY: Validates `main_hwnd` visibility, ensures no stale curtain obscures the screen,
+    // optionally flushes DWM so a just-presented frame is composed, snapshots its screen pixels
+    // into a temporary 32bpp DIB, presents them synchronously onto the click-through layered
+    // curtain directly above `main_hwnd`, waits one DWM composition cycle so the curtain is
+    // latched before cloaking `main_hwnd`, and releases all GDI handles cleanly.
+    unsafe {
+        if !IsWindowVisible(main_hwnd).as_bool() || IsIconic(main_hwnd).as_bool() {
+            return false;
+        }
+        let Some(curtain_hwnd) = ensure_freeze_curtain_hwnd() else {
+            return false;
+        };
+        let mut need_flush = flush_before_capture;
+        if IsWindowVisible(curtain_hwnd).as_bool() {
+            let _ = ShowWindow(curtain_hwnd, SW_HIDE);
+            let _ = set_window_cloaked(main_hwnd, false);
+            need_flush = true;
+        }
+        if need_flush {
+            let _ = DwmFlush();
+        }
+
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return false;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return false;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: cap_w,
+                biHeight: -cap_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbm) = CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return false;
+        };
+
+        let old_obj = SelectObject(mem_dc, hbm.into());
+        let blit_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            cap_w,
+            cap_h,
+            Some(screen_dc),
+            cap_x,
+            cap_y,
+            SRCCOPY | CAPTUREBLT,
+        )
+        .is_ok();
+
+        let layered_ok = if blit_ok {
+            let pt_dst = POINT { x: cap_x, y: cap_y };
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE {
+                cx: cap_w,
+                cy: cap_h,
+            };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 0,
+            };
+            UpdateLayeredWindow(
+                curtain_hwnd,
+                Some(screen_dc),
+                Some(&pt_dst),
+                Some(&sz),
+                Some(mem_dc),
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok()
+        } else {
+            false
+        };
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(hbm.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+
+        if !layered_ok {
+            return false;
+        }
+
+        if !show_curtain_directly_above_main(curtain_hwnd, main_hwnd) {
+            return false;
+        }
+
+        // Wait one VSync so DWM latches the newly revealed layered curtain before cloaking
+        // `main_hwnd`, preventing a 1-frame empty cutout at VSync boundaries.
+        let _ = DwmFlush();
+
+        if !set_window_cloaked(main_hwnd, true) {
+            hide_freeze_curtain();
+            return false;
+        }
+        true
+    }
+}
+
+fn finish_atomic_window_transition(wait_vsync: bool) {
+    // SAFETY: Uncloaks `main_hwnd` underneath the matching freeze curtain, then waits one DWM
+    // VSync cycle so both the freshly rendered swapchain and the uncloak state latch together
+    // atomically before hiding the curtain.
+    unsafe {
+        if let Some(main_hwnd) = resolve_own_hwnd() {
+            let _ = set_window_cloaked(main_hwnd, false);
+        }
+        if wait_vsync {
+            let _ = DwmFlush();
+        }
+        hide_freeze_curtain();
+    }
+}
+
 fn hide_hover_preview_popup() {
     let cached = HOVER_PREVIEW_HWND.load(Ordering::Acquire);
     if cached == 0 {
+        return;
+    }
+    if is_freeze_curtain_hwnd(cached) || is_pin_sticker_hwnd(cached) {
+        HOVER_PREVIEW_HWND.store(0, Ordering::Release);
         return;
     }
     let hwnd = HWND(cached as *mut core::ffi::c_void);
@@ -1599,7 +1938,10 @@ fn resolve_hover_preview_hwnd() -> Option<HWND> {
     if cached != 0 {
         let hwnd = HWND(cached as *mut core::ffi::c_void);
         // SAFETY: `IsWindow` validates the cached HWND.
-        if !is_pin_sticker_hwnd(cached) && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        if !is_pin_sticker_hwnd(cached)
+            && !is_freeze_curtain_hwnd(cached)
+            && unsafe { IsWindow(Some(hwnd)).as_bool() }
+        {
             return Some(hwnd);
         }
         HOVER_PREVIEW_HWND.store(0, Ordering::Release);
@@ -1616,15 +1958,22 @@ fn resolve_hover_preview_hwnd() -> Option<HWND> {
         // SAFETY: `lparam` points to the stack-pinned `Finder` for the duration of `EnumWindows`.
         let finder = unsafe { &mut *(lparam.0 as *mut Finder) };
         let raw = hwnd.0 as isize;
-        if raw == finder.main_hwnd || raw == finder.tray_hwnd || is_pin_sticker_hwnd(raw) {
+        if raw == finder.main_hwnd
+            || raw == finder.tray_hwnd
+            || is_pin_sticker_hwnd(raw)
+            || is_freeze_curtain_hwnd(raw)
+        {
             return BOOL(1);
         }
         let mut pid: u32 = 0;
-        // SAFETY: `pid` is a valid stack mutable u32.
-        unsafe {
+        // SAFETY: `pid` is a valid stack mutable u32; `GetWindowLongPtrW` is read-only.
+        let is_layered = unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
-        if pid == finder.self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
+            (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize) != 0
+        };
+        // GPUI hover preview windows use DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) rather
+        // than legacy `WS_EX_LAYERED` surfaces (used by the native freeze curtain).
+        if pid == finder.self_pid && !is_layered && is_substantial_visible_hwnd(hwnd).is_some() {
             finder.found = raw;
             return BOOL(0);
         }
@@ -2222,5 +2571,102 @@ mod tests {
             assert_eq!(inputs[3].Anonymous.ki.wVk, VK_CONTROL);
             assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
         }
+    }
+
+    #[test]
+    fn atomic_window_transition_degrades_safely_without_main_window_or_oversized_bounds() {
+        reset_own_window_hwnd();
+        // Without a live main window, beginning an atomic transition cleanly returns false.
+        assert!(!begin_atomic_window_transition(100, 100, 328, 420, false));
+        // Oversized capture bounds are rejected safely without allocating a giant DIB.
+        assert!(!begin_atomic_window_transition(0, 0, 8192, 420, true));
+        // Finishing / hiding when inactive is an idempotent no-op.
+        finish_atomic_window_transition(false);
+        hide_freeze_curtain();
+    }
+
+    #[test]
+    fn freeze_curtain_window_supports_layered_dib_and_dwm_cloak_roundtrip() {
+        let Some(curtain) = ensure_freeze_curtain_hwnd() else {
+            return;
+        };
+        assert!(is_freeze_curtain_hwnd(curtain.0 as isize));
+
+        // Verify the exact 32bpp top-down DIB + `UpdateLayeredWindow(ULW_ALPHA, AlphaFormat=0)`
+        // + `DWMWA_CLOAK` roundtrip on the real Win32 desktop compositor while keeping the
+        // curtain window hidden (`SW_HIDE`) so no visual artifact appears during test runs.
+        // SAFETY: Operates strictly on our process-owned hidden `curtain` HWND and frees all GDI
+        // handles before returning.
+        unsafe {
+            let screen_dc = GetDC(None);
+            assert!(!screen_dc.is_invalid());
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            assert!(!mem_dc.is_invalid());
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 16,
+                    biHeight: -16,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hbm = CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+            assert!(hbm.is_ok());
+            if let Ok(hbm) = hbm {
+                let old_obj = SelectObject(mem_dc, hbm.into());
+                let pt_dst = POINT {
+                    x: -32000,
+                    y: -32000,
+                };
+                let pt_src = POINT { x: 0, y: 0 };
+                let sz = SIZE { cx: 16, cy: 16 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: 0,
+                };
+                let layered = UpdateLayeredWindow(
+                    curtain,
+                    Some(screen_dc),
+                    Some(&pt_dst),
+                    Some(&sz),
+                    Some(mem_dc),
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+                assert!(layered.is_ok());
+                let _ = SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(hbm.into());
+            }
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+        }
+
+        assert!(set_window_cloaked(curtain, true));
+        assert!(set_window_cloaked(curtain, false));
+
+        // Verify explicit topmost band promotion & demotion so unpinning the main window never
+        // leaves the freeze curtain stuck in the `WS_EX_TOPMOST` band.
+        sync_curtain_topmost_band(curtain, true);
+        // SAFETY: Read-only extended style query on our process-owned hidden `curtain` HWND.
+        let is_topmost_after_promote =
+            unsafe { (GetWindowLongPtrW(curtain, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0 };
+        assert!(is_topmost_after_promote);
+
+        sync_curtain_topmost_band(curtain, false);
+        // SAFETY: Read-only extended style query on our process-owned hidden `curtain` HWND.
+        let is_topmost_after_demote =
+            unsafe { (GetWindowLongPtrW(curtain, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0 };
+        assert!(!is_topmost_after_demote);
+
+        hide_freeze_curtain();
     }
 }

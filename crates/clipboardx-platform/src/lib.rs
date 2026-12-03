@@ -22,10 +22,11 @@ pub use clipboard::{
 };
 pub use diagnostics::{DesktopSessionDiagnostics, DesktopSessionKind, collect_session_diagnostics};
 pub use ffi::{
-    HoverPopupPlacement, SingleInstanceGuard, WindowResizeEdge, apply_own_window_visual_bounds,
-    begin_native_window_drag, begin_native_window_resize, bring_own_window_to_front,
-    configure_custom_shadow_window, configure_pin_sticker_window, configure_transient_popup_window,
-    cursor_monitor_work_area, cursor_screen_pos, cursor_screen_y, hide_hover_preview_popup,
+    AtomicWindowTransitionGuard, HoverPopupPlacement, SingleInstanceGuard, WindowResizeEdge,
+    apply_own_window_visual_bounds, begin_atomic_window_transition, begin_native_window_drag,
+    begin_native_window_resize, bring_own_window_to_front, configure_custom_shadow_window,
+    configure_pin_sticker_window, configure_transient_popup_window, cursor_monitor_work_area,
+    cursor_screen_pos, cursor_screen_y, flush_own_window_paint, hide_hover_preview_popup,
     is_any_mouse_button_down, is_cursor_over_hover_preview, is_cursor_over_own_window,
     is_hotkey_any_key_held, is_hotkey_main_key_held, is_left_mouse_button_down,
     is_own_process_foreground, list_running_desktop_apps, local_utc_offset_seconds,
@@ -33,7 +34,7 @@ pub use ffi::{
     own_window_visual_rect, position_hover_preview_popup, predict_clamped_visual_origin,
     remember_own_window_hwnd, reset_hover_preview_popup_hwnd, reset_own_window_hwnd,
     reset_transient_popup_hwnd, resize_own_window_clamped, set_own_window_topmost,
-    snap_capsule_after_drag, trim_process_working_set, try_acquire_single_instance,
+    trim_process_working_set, try_acquire_single_instance,
 };
 pub use hotkey::{
     CapturedHotkeyEvent, HotkeyCaptureGuard, HotkeyService, HotkeyTriggerStateMachine,

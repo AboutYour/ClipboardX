@@ -92,10 +92,6 @@ pub(super) trait PlatformFfi {
     fn is_left_mouse_button_down() -> bool;
     fn is_any_mouse_button_down() -> bool;
     fn move_own_window_visual_to(phys_visual_x: i32, phys_visual_y: i32) -> bool;
-    fn snap_capsule_after_drag(
-        phys_margin: i32,
-        snap_threshold_phys: i32,
-    ) -> Option<(i32, i32, Option<bool>)>;
     fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)>;
     fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)>;
     fn apply_own_window_visual_bounds(
@@ -105,6 +101,15 @@ pub(super) trait PlatformFfi {
         phys_vis_h: i32,
         topmost: Option<bool>,
     ) -> bool;
+    fn flush_own_window_paint();
+    fn begin_atomic_window_transition(
+        phys_vis_x: i32,
+        phys_vis_y: i32,
+        phys_vis_w: i32,
+        phys_vis_h: i32,
+        flush_before_capture: bool,
+    ) -> bool;
+    fn finish_atomic_window_transition(wait_vsync: bool);
     fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool;
     fn is_cursor_over_hover_preview() -> Option<bool>;
     fn local_utc_offset_seconds() -> i32;
@@ -294,18 +299,6 @@ pub fn move_own_window_visual_to(phys_visual_x: i32, phys_visual_y: i32) -> bool
     ActiveFfi::move_own_window_visual_to(phys_visual_x, phys_visual_y)
 }
 
-/// Inspects the mini-capsule bounds after dragging: when `snap_threshold_phys > 0` and the
-/// capsule lies within `snap_threshold_phys` of a monitor work-area edge, magnetically snaps it
-/// to that edge; otherwise leaves it freely floating in place.
-/// Returns `(settled_vis_x, settled_vis_y, docked_right_opt)` where `docked_right_opt` is
-/// `Some(true)` when docked right, `Some(false)` when docked left, or `None` when floating freely.
-pub fn snap_capsule_after_drag(
-    phys_margin: i32,
-    snap_threshold_phys: i32,
-) -> Option<(i32, i32, Option<bool>)> {
-    ActiveFfi::snap_capsule_after_drag(phys_margin, snap_threshold_phys)
-}
-
 /// Returns the monitor work area `(left, top, right, bottom)` in physical screen pixels for the
 /// monitor currently hosting the main floating window.
 pub fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
@@ -331,6 +324,75 @@ pub fn apply_own_window_visual_bounds(
     ActiveFfi::apply_own_window_visual_bounds(
         phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h, topmost,
     )
+}
+
+/// Forces an immediate synchronous repaint (`WM_PAINT`) of the main panel on Windows so a
+/// newly resized/repositioned swapchain presents its pre-committed morph frame within the same
+/// DWM composition cycle. Must only be called when no GPUI `App` borrow is active (e.g. outside
+/// `window.update` inside an async task).
+pub fn flush_own_window_paint() {
+    ActiveFfi::flush_own_window_paint();
+}
+
+/// RAII guard for a zero-tear atomic window reposition/resize handoff on Windows.
+///
+/// While active, a native layered freeze-frame curtain covers the panel's exact pre-transition
+/// screen pixels and the main HWND is DWM-cloaked (`DWMWA_CLOAK = TRUE`) so `SetWindowPos` and
+/// DXGI `ResizeBuffers` happen invisibly without losing focus or shifting the old swapchain.
+/// Calling [`Self::finish_after_paint`] waits for DWM to latch the freshly painted frame before
+/// uncloaking and hiding the curtain; dropping early always uncloaks and hides the curtain safely.
+#[derive(Debug)]
+pub struct AtomicWindowTransitionGuard {
+    active: bool,
+}
+
+impl AtomicWindowTransitionGuard {
+    /// Returns `true` when the native freeze curtain and DWM cloak are actively engaged.
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Completes the atomic handoff after `SetWindowPos` + `flush_own_window_paint()` by waiting
+    /// for DWM composition to latch the newly rendered swapchain, uncloaking the main window
+    /// underneath the matching curtain, and then hiding the curtain seamlessly.
+    pub fn finish_after_paint(mut self) {
+        if self.active {
+            self.active = false;
+            ActiveFfi::finish_atomic_window_transition(true);
+        }
+    }
+}
+
+impl Drop for AtomicWindowTransitionGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            ActiveFfi::finish_atomic_window_transition(false);
+        }
+    }
+}
+
+/// Captures a freeze-frame curtain over `(phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h)`
+/// (expanded by the native shadow margin) and DWM-cloaks the main window so an upcoming
+/// origin-moving `SetWindowPos` + DXGI swapchain resize never flashes a torn frame.
+///
+/// Set `flush_before_capture = true` immediately after a closing animation's final present so
+/// DWM composes the `p = 1.0` resting frame before the curtain snapshots the screen.
+pub fn begin_atomic_window_transition(
+    phys_vis_x: i32,
+    phys_vis_y: i32,
+    phys_vis_w: i32,
+    phys_vis_h: i32,
+    flush_before_capture: bool,
+) -> AtomicWindowTransitionGuard {
+    let active = ActiveFfi::begin_atomic_window_transition(
+        phys_vis_x,
+        phys_vis_y,
+        phys_vis_w,
+        phys_vis_h,
+        flush_before_capture,
+    );
+    AtomicWindowTransitionGuard { active }
 }
 
 /// Configures and positions the non-activating interactive hover preview popup window
@@ -494,7 +556,6 @@ mod tests {
 
     type ScreenRect = (i32, i32, i32, i32);
     type ScreenPoint = (i32, i32);
-    type SnapResult = (i32, i32, Option<bool>);
 
     /// Compile-time contract assertion ensuring any OS backend implements the complete
     /// `PlatformFfi` surface with exact signatures.
@@ -526,7 +587,6 @@ mod tests {
         let _: fn() -> bool = T::is_left_mouse_button_down;
         let _: fn() -> bool = T::is_any_mouse_button_down;
         let _: fn(i32, i32) -> bool = T::move_own_window_visual_to;
-        let _: fn(i32, i32) -> Option<SnapResult> = T::snap_capsule_after_drag;
         let _: fn() -> Option<ScreenRect> = T::own_window_monitor_work_area;
         let _: fn() -> Option<ScreenRect> = T::cursor_monitor_work_area;
         let _: fn(i32, i32, i32, i32, Option<bool>) -> bool = T::apply_own_window_visual_bounds;

@@ -1,12 +1,19 @@
 pub mod capsule;
+pub mod dock;
 pub mod hover_preview_popup;
 pub mod pin_sticker;
 pub mod tray_menu;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+/// Armed exclusively while the user is actively dragging one of the 8 border/corner resize
+/// handles so programmatic mode transitions (slim <-> dual, settings, capsule) can never corrupt
+/// persisted custom widths/heights, and user resizes never stall behind stale async `Task` slots.
+static USER_RESIZE_ARMED: AtomicBool = AtomicBool::new(false);
 
 use clipboardx_model::{
     AppConfig, CapsuleExpandTrigger, ClipItemId, ClipKind, HotkeyEventKind, LayoutSpec,
@@ -15,14 +22,15 @@ use clipboardx_model::{
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     HoverPopupPlacement, TrayAction, WindowResizeEdge, apply_own_window_visual_bounds,
-    bring_own_window_to_front, configure_custom_shadow_window, configure_transient_popup_window,
-    cursor_monitor_work_area, cursor_screen_pos, cursor_screen_y, is_any_mouse_button_down,
-    is_cursor_over_hover_preview, is_cursor_over_own_window, is_hotkey_any_key_held,
-    is_hotkey_main_key_held, is_left_mouse_button_down, move_own_window_visual_to,
-    own_window_monitor_work_area, own_window_visual_origin, own_window_visual_rect,
-    position_hover_preview_popup, predict_clamped_visual_origin, remember_own_window_hwnd,
-    reset_hover_preview_popup_hwnd, reset_transient_popup_hwnd, resize_own_window_clamped,
-    set_own_window_topmost, snap_capsule_after_drag, trim_process_working_set,
+    begin_atomic_window_transition, bring_own_window_to_front, configure_custom_shadow_window,
+    configure_transient_popup_window, cursor_monitor_work_area, cursor_screen_pos, cursor_screen_y,
+    flush_own_window_paint, is_any_mouse_button_down, is_cursor_over_hover_preview,
+    is_cursor_over_own_window, is_hotkey_any_key_held, is_hotkey_main_key_held,
+    is_left_mouse_button_down, move_own_window_visual_to, own_window_monitor_work_area,
+    own_window_visual_origin, own_window_visual_rect, position_hover_preview_popup,
+    predict_clamped_visual_origin, remember_own_window_hwnd, reset_hover_preview_popup_hwnd,
+    reset_transient_popup_hwnd, resize_own_window_clamped, set_own_window_topmost,
+    trim_process_working_set,
 };
 #[cfg(target_os = "windows")]
 use clipboardx_platform::{
@@ -30,14 +38,15 @@ use clipboardx_platform::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, CursorStyle, Entity, Image,
-    ImageFormat, MouseButton, Render, ResizeEdge, Task, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, point, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, CursorStyle, Entity,
+    Image, ImageFormat, MouseButton, Render, ResizeEdge, Task, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, px, size,
 };
 
 use crate::history::preview::PreparedPreview;
 use crate::history::{
-    HistoryPanel, HoverPreviewRequest, HoverPreviewTarget, PanelRequest, load_data_uri_image,
+    DrawerTransitionVisual, HistoryPanel, HoverPreviewRequest, HoverPreviewTarget, PanelRequest,
+    load_data_uri_image,
 };
 use crate::icons::{
     BlindDragTracker, arm_hotkey_hold, is_blind_dragging, is_hotkey_held,
@@ -47,6 +56,10 @@ use crate::settings::SettingsView;
 use crate::shell::capsule::{
     CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH, CAPSULE_PULSE_MS, capsule_liquid_glass_style,
     render_idle_mini_capsule,
+};
+use crate::shell::dock::{
+    CapsulePlacement, ScreenRect, compute_capsule_collapse_plan, compute_capsule_snap_after_drag,
+    compute_panel_bounds_from_capsule, update_placement_after_panel_drag,
 };
 use crate::shell::hover_preview_popup::{
     HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
@@ -94,31 +107,25 @@ enum FloatingStage {
     MiniCapsuleIdle,
 }
 
-/// Placement state of the `38x58` floating mini-capsule.
-/// Magnetic edge snapping applies exclusively when dragging the mini-capsule; dragging the
-/// expanded panel leaves it freely positioned in place without snapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CapsulePlacement {
-    /// Magnetically docked against the left or right monitor work-area edge.
-    Docked { right: bool, center_y: Option<i32> },
-    /// Freely floating inside the monitor work area away from snapped edges.
-    Free { vis_x: i32, vis_y: i32 },
-}
-
 /// Deferred native HWND action executed atomically when a closing `ShellMorphAnim` reaches `1.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum MorphCompletion {
     None,
-    /// Shrinks the native HWND to `38x58` at `target_vis_origin` and plays the landing settle bounce.
+    /// Shrinks the native HWND to `(capsule_w, capsule_h)` at `target_vis_origin` and plays the
+    /// landing settle bounce.
     ShrinkToCapsuleIdle {
         target_vis_origin: Option<(i32, i32)>,
+        capsule_w: f32,
+        capsule_h: f32,
     },
-    /// Switches `HistoryPanel` to slim mode (`if apply_slim`) and shrinks the native HWND to `328px`
-    /// at `target_origin` after a zero-reflow `680 -> 328` GPU shell morph.
-    ShrinkToSlimPanel {
+    /// Shrinks the native HWND to `(target_width, target_height)` at `target_origin` after a
+    /// zero-reflow pure-GPU shell morph (covering `Dual -> Slim`, `Settings -> Slim`, and the
+    /// edge case where a user widened slim beyond dual and toggles to dual).
+    ShrinkToPanel {
         target_origin: Option<(i32, i32)>,
+        target_width: f32,
         target_height: f32,
-        apply_slim: bool,
+        apply_slim: Option<bool>,
     },
 }
 
@@ -131,6 +138,15 @@ enum MorphCompletion {
 /// Interpolating exact local `(from_x, from_y) -> (to_x, to_y)` offsets guarantees `0.0px` physical
 /// screen-coordinate discontinuity whether the capsule or panel is docked at a screen edge, partially
 /// clamped near a boundary, or floating freely in the middle of the desktop.
+/// Continuous slim <-> dual drawer interpolation parameters carried by `ShellMorphAnim`.
+#[derive(Debug, Clone, Copy)]
+struct FluidDrawerSpec {
+    from_open: f32,
+    to_open: f32,
+    slim_w: f32,
+    dual_w: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ShellMorphAnim {
     from_x: f32,
@@ -146,6 +162,13 @@ struct ShellMorphAnim {
     inner_w: f32,
     inner_h: f32,
     fade_content: bool,
+    /// When `Some`, drives continuous fluid slim <-> dual drawer layout inside `HistoryPanel`
+    /// instead of hard-clipping a fixed-width dual layout.
+    fluid_drawer: Option<FluidDrawerSpec>,
+    /// When `true`, pins `sample()` strictly at progress `0.0` while an atomic freeze-curtain
+    /// `SetWindowPos` + `WM_PAINT` pre-renders the first frame, preventing any elapsed-time jump
+    /// prior to revealing the newly sized swapchain.
+    hold_at_start: bool,
     glide_window: Option<((i32, i32), (i32, i32))>,
     completion: MorphCompletion,
     started_at: Instant,
@@ -154,6 +177,9 @@ struct ShellMorphAnim {
 
 impl ShellMorphAnim {
     fn raw_progress(&self, now: Instant) -> f32 {
+        if self.hold_at_start {
+            return 0.0;
+        }
         (now.saturating_duration_since(self.started_at).as_secs_f32() * 1000.0 / self.duration_ms)
             .clamp(0.0, 1.0)
     }
@@ -174,6 +200,17 @@ impl ShellMorphAnim {
             p,
             raw >= 1.0,
         )
+    }
+
+    fn sample_drawer_visual(&self, now: Instant) -> Option<DrawerTransitionVisual> {
+        let spec = self.fluid_drawer?;
+        let (_, _, cur_w, _, _, p, _) = self.sample(now);
+        Some(DrawerTransitionVisual {
+            open: lerp_f32(spec.from_open, spec.to_open, p).clamp(0.0, 1.0),
+            current_w: cur_w,
+            slim_w: spec.slim_w,
+            dual_w: spec.dual_w,
+        })
     }
 }
 
@@ -379,159 +416,48 @@ fn clamp_height_to_work_area(
     clamped.min(max_logical_h).round()
 }
 
-/// Computes exact physical panel visual origin `(panel_x, panel_y)` when expanding from the
-/// `38x58` mini-capsule `cap_rect = (l, t, r, b)` within `work_area = (wl, wt, wr, wb)`, ensuring
-/// free mid-screen capsules stay completely enclosed inside the target panel so the initial morph
-/// frame lands at the exact physical capsule pixel coordinates with zero jump.
-fn compute_panel_bounds_from_capsule(
-    cap_rect: (i32, i32, i32, i32),
-    work_area: (i32, i32, i32, i32),
-    placement: CapsulePlacement,
-    saved_free_offset: Option<(i32, i32)>,
-    phys_panel_w: i32,
-    phys_panel_h: i32,
-    phys_panel_margin: i32,
-) -> (i32, i32, Option<(i32, i32)>) {
-    let (wl, wt, wr, wb) = work_area;
-    let (cap_l, cap_t, cap_r, cap_b) = cap_rect;
-    let cap_cx = (cap_l + cap_r) / 2;
-    let cap_cy = (cap_t + cap_b) / 2;
-    let margin = phys_panel_margin.max(0);
-    let min_x = wl + margin;
-    let max_x = (wr - phys_panel_w - margin).max(min_x);
-    let min_y = wt + margin;
-    let max_y = (wb - phys_panel_h - margin).max(min_y);
+/// Computes the target physical visual `(x, y)` origin when expanding a slim panel (`cur_w`)
+/// into a wider dual-pane / settings panel (`target_w`) inside `work_area`.
+///
+/// Preserves the user's existing edge gap whenever the panel is already tucked within
+/// `[0, dock_margin]` of horizontal monitor edges, keeps `y` stationary during horizontal
+/// drawer toggles unless completely off-screen, and only shifts `x` left when expanding
+/// rightward would cross the effective right margin.
+fn compute_drawer_expand_origin(
+    pre_origin: (i32, i32),
+    cur_w: i32,
+    target_w: i32,
+    cur_h: i32,
+    work_area: Option<(i32, i32, i32, i32)>,
+    dock_margin: i32,
+) -> (i32, i32) {
+    let (pre_x, pre_y) = pre_origin;
+    let Some((wl, wt, wr, wb)) = work_area else {
+        return (pre_x, pre_y);
+    };
+    let margin = dock_margin.max(0);
+    let eff_left_margin = (pre_x - wl).clamp(0, margin);
+    let eff_right_margin = (wr - (pre_x + cur_w)).clamp(0, margin);
+    let max_x = (wr - eff_right_margin - target_w).max(wl);
+    let min_x = (wl + eff_left_margin).min(max_x);
+    let target_x = pre_x.clamp(min_x, max_x);
 
-    match placement {
-        CapsulePlacement::Docked { right, center_y } => {
-            let px_x = if right { max_x } else { min_x };
-            let cy = center_y.unwrap_or(cap_cy);
-            let px_y = (cy - phys_panel_h / 2).clamp(min_y, max_y);
-            (px_x, px_y, None)
-        }
-        CapsulePlacement::Free { .. } => {
-            let (raw_x, raw_y) = if let Some((ox, oy)) = saved_free_offset {
-                (cap_l - ox, cap_t - oy)
-            } else {
-                (cap_cx - phys_panel_w / 2, cap_cy - phys_panel_h / 2)
-            };
-            let mut px_x = raw_x.clamp(min_x, max_x);
-            let mut px_y = raw_y.clamp(min_y, max_y);
-
-            let contain_min_x = cap_r - phys_panel_w;
-            let contain_max_x = cap_l;
-            if contain_min_x <= contain_max_x {
-                px_x = px_x.clamp(contain_min_x, contain_max_x);
-            }
-            let contain_min_y = cap_b - phys_panel_h;
-            let contain_max_y = cap_t;
-            if contain_min_y <= contain_max_y {
-                px_y = px_y.clamp(contain_min_y, contain_max_y);
-            }
-
-            px_x = px_x.clamp(wl, (wr - phys_panel_w).max(wl));
-            px_y = px_y.clamp(wt, (wb - phys_panel_h).max(wt));
-            (px_x, px_y, Some((cap_l - px_x, cap_t - px_y)))
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CapsuleCollapsePlan {
-    cap_x: i32,
-    cap_y: i32,
-    to_local_x: f32,
-    to_local_y: f32,
-    glide_window: Option<((i32, i32), (i32, i32))>,
-    updated_placement: CapsulePlacement,
-}
-
-/// Computes the exact collapse trajectory from `panel_rect = (pl, pt, pr, pb)` into the `38x58`
-/// mini-capsule: collapses purely in-place (`glide_window = None`) whenever the target capsule lies
-/// inside the panel bounds, or glides the OS window smoothly (`SWP_NOSIZE`) when folding a distant
-/// mid-screen panel into a docked edge capsule so the transition finishes with `0.0px` teleportation.
-fn compute_capsule_collapse_plan(
-    panel_rect: (i32, i32, i32, i32),
-    work_area: (i32, i32, i32, i32),
-    placement: CapsulePlacement,
-    cap_metrics: (i32, i32, i32, i32),
-    scale: f32,
-) -> CapsuleCollapsePlan {
-    let (phys_cap_w, phys_cap_h, phys_cap_margin, phys_overhang_allowance) = cap_metrics;
-    let (wl, wt, wr, wb) = work_area;
-    let (pl, pt, pr, pb) = panel_rect;
-    let pw = (pr - pl).max(phys_cap_w);
-    let ph = (pb - pt).max(phys_cap_h);
-    let margin = phys_cap_margin.max(0);
-
-    let (cap_x, cap_y, updated_placement) = match placement {
-        CapsulePlacement::Docked { right, center_y } => {
-            let min_x = wl + margin;
-            let max_x = (wr - phys_cap_w - margin).max(min_x);
-            let min_y = wt + margin;
-            let max_y = (wb - phys_cap_h - margin).max(min_y);
-            let cx = if right { max_x } else { min_x };
-            let cy_mid = center_y.unwrap_or(wt + (wb - wt) / 2);
-            let cy = (cy_mid - phys_cap_h / 2).clamp(min_y, max_y);
-            (
-                cx,
-                cy,
-                CapsulePlacement::Docked {
-                    right,
-                    center_y: Some(cy + phys_cap_h / 2),
-                },
-            )
-        }
-        CapsulePlacement::Free { vis_x, vis_y } => {
-            let cx = vis_x.clamp(wl, (wr - phys_cap_w).max(wl));
-            let cy = vis_y.clamp(wt, (wb - phys_cap_h).max(wt));
-            (
-                cx,
-                cy,
-                CapsulePlacement::Free {
-                    vis_x: cx,
-                    vis_y: cy,
-                },
-            )
-        }
+    // Horizontal drawer toggles do not alter window height, so keep `y` pinned unless the window
+    // is practically off-screen vertically (preventing vertical bounce or bottom clipping when the
+    // user parked the panel flush with or slightly overlapping the taskbar).
+    let target_y = if pre_y + cur_h <= wt + 24 || pre_y >= wb - 24 {
+        let max_y = (wb - margin - cur_h).max(wt);
+        let min_y = (wt + margin).min(max_y);
+        pre_y.clamp(min_y, max_y)
+    } else {
+        pre_y
     };
 
-    let allow = phys_overhang_allowance.max(0);
-    let inside_x = cap_x >= pl - allow && cap_x + phys_cap_w <= pr + allow;
-    let inside_y = cap_y >= pt - allow && cap_y + phys_cap_h <= pb + allow;
-    let inv_scale = 1.0 / scale.max(0.5);
-
-    if inside_x && inside_y {
-        let to_local_x = (cap_x - pl) as f32 * inv_scale;
-        let to_local_y = (cap_y - pt) as f32 * inv_scale;
-        CapsuleCollapsePlan {
-            cap_x,
-            cap_y,
-            to_local_x,
-            to_local_y,
-            glide_window: None,
-            updated_placement,
-        }
-    } else {
-        let local_px_x = (cap_x - pl).clamp(0, (pw - phys_cap_w).max(0));
-        let local_px_y = (cap_y - pt).clamp(0, (ph - phys_cap_h).max(0));
-        let end_win_x = cap_x - local_px_x;
-        let end_win_y = cap_y - local_px_y;
-        let to_local_x = local_px_x as f32 * inv_scale;
-        let to_local_y = local_px_y as f32 * inv_scale;
-        CapsuleCollapsePlan {
-            cap_x,
-            cap_y,
-            to_local_x,
-            to_local_y,
-            glide_window: Some(((pl, pt), (end_win_x, end_win_y))),
-            updated_placement,
-        }
-    }
+    (target_x, target_y)
 }
 
 /// Computes the exact target origin `(target_x, target_y)` and local morph offset `(to_x, to_y)`
-/// when collapsing a `680px` dual-pane / settings panel down to a `328px` slim panel.
+/// when collapsing a wider panel (`phys_dual_w`) down to a narrower panel (`phys_slim_w`).
 fn compute_slim_collapse_target(
     cur_origin: (i32, i32),
     settled_expand_origin: Option<(i32, i32)>,
@@ -540,41 +466,87 @@ fn compute_slim_collapse_target(
     panel_metrics: (i32, i32, i32, i32),
     scale: f32,
 ) -> (i32, i32, f32, f32) {
-    let (phys_dual_w, phys_slim_w, phys_h, phys_margin) = panel_metrics;
+    let (phys_dual_w, phys_slim_w, _phys_h, phys_margin) = panel_metrics;
     let (cur_x, cur_y) = cur_origin;
     let unmoved = settled_expand_origin
         .is_some_and(|(sx, sy)| (cur_x - sx).abs() <= 4 && (cur_y - sy).abs() <= 4);
-    let (mut tx, mut ty) = match pre_expand_origin {
-        Some((px_x, px_y)) if unmoved => (px_x, px_y),
+    let mut tx = match pre_expand_origin {
+        Some((px_x, _)) if unmoved => px_x,
         _ => {
             let near_right = work_area
                 .is_some_and(|(_, _, wr, _)| wr - (cur_x + phys_dual_w) <= phys_margin + 8);
             if near_right {
-                (cur_x + (phys_dual_w - phys_slim_w).max(0), cur_y)
+                cur_x + (phys_dual_w - phys_slim_w).max(0)
             } else {
-                (cur_x, cur_y)
+                cur_x
             }
         }
     };
 
-    if let Some((wl, wt, wr, wb)) = work_area {
+    if let Some((wl, _, wr, _)) = work_area {
         let margin = phys_margin.max(0);
-        let min_x = wl + margin;
-        let max_x = (wr - phys_slim_w - margin).max(min_x);
-        let min_y = wt + margin;
-        let max_y = (wb - phys_h - margin).max(min_y);
+        let eff_left_margin = (cur_x - wl).clamp(0, margin);
+        let eff_right_margin = (wr - (cur_x + phys_dual_w)).clamp(0, margin);
+        let max_x = (wr - eff_right_margin - phys_slim_w).max(wl);
+        let min_x = (wl + eff_left_margin).min(max_x);
         tx = tx.clamp(min_x, max_x);
-        ty = ty.clamp(min_y, max_y);
     }
 
     let max_span_x = (phys_dual_w - phys_slim_w).max(0);
     tx = tx.clamp(cur_x, cur_x + max_span_x);
-    ty = ty.clamp(cur_y - 16, cur_y + 16);
+    let ty = cur_y;
 
     let inv_scale = 1.0 / scale.max(0.5);
     let to_local_x = (tx - cur_x) as f32 * inv_scale;
-    let to_local_y = (ty - cur_y) as f32 * inv_scale;
+    let to_local_y = 0.0;
     (tx, ty, to_local_x, to_local_y)
+}
+
+/// Confirms that `AppWorkspaceView::render` has advanced past `baseline_render` (triggering a
+/// synchronous `WM_PAINT` first when `trigger_flush` is `true`) so GPUI's `FramePacer` throttling
+/// in inactive or low-power states can never capture a pre-final frame or reveal an unpainted
+/// resized swapchain beneath the freeze curtain.
+///
+/// Returns `false` if `geom_gen` changed (transition superseded/cancelled) before completion.
+async fn wait_for_render_advance(
+    this: &WeakEntity<AppWorkspaceView>,
+    win_handle: AnyWindowHandle,
+    geom_token: u64,
+    baseline_render: u64,
+    trigger_flush: bool,
+    cx: &mut AsyncApp,
+) -> bool {
+    if trigger_flush {
+        flush_own_window_paint();
+    }
+    for attempt in 0..8 {
+        let mut valid = false;
+        let mut advanced = false;
+        let _ = this.update(cx, |ws, _| {
+            valid = ws.geom_gen == geom_token;
+            advanced = ws.render_count != baseline_render;
+        });
+        if !valid {
+            return false;
+        }
+        if advanced {
+            return true;
+        }
+        let _ = win_handle.update(cx, |_, window, _| {
+            window.refresh();
+        });
+        if attempt > 0 && trigger_flush {
+            flush_own_window_paint();
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(8))
+            .await;
+    }
+    let mut valid = false;
+    let _ = this.update(cx, |ws, _| {
+        valid = ws.geom_gen == geom_token;
+    });
+    valid
 }
 
 /// Bidirectional main-panel <-> settings page transition (`220ms`).
@@ -664,8 +636,10 @@ pub struct AppWorkspaceView {
     window_geom_task: Option<Task<()>>,
     hover_open_task: Option<Task<()>>,
     geom_gen: u64,
+    render_count: u64,
     pending_stage_transition: bool,
     locked_shell_rect: Option<(f32, f32, f32, f32)>,
+    locked_shell_hide_content: bool,
     last_observed_visual_height: f32,
     pending_height_persist: Option<f32>,
     last_observed_visual_width: f32,
@@ -717,10 +691,7 @@ impl AppWorkspaceView {
             capsule_expand_trigger: cfg.capsule_expand_trigger,
             window_pinned: false,
             hover_expanded_panel: false,
-            capsule_placement: CapsulePlacement::Docked {
-                right: true,
-                center_y: None,
-            },
+            capsule_placement: CapsulePlacement::default(),
             free_capsule_panel_offset: None,
             history_snapshot_dirty: false,
             was_slim_before_settings: false,
@@ -739,8 +710,10 @@ impl AppWorkspaceView {
             window_geom_task: None,
             hover_open_task: None,
             geom_gen: 0,
+            render_count: 0,
             pending_stage_transition: false,
             locked_shell_rect: None,
+            locked_shell_hide_content: false,
             last_observed_visual_height: cfg.effective_window_height(),
             pending_height_persist: None,
             last_observed_visual_width: if cfg.is_compact_mode {
@@ -791,6 +764,91 @@ impl AppWorkspaceView {
         self.pending_width_persist.take()
     }
 
+    /// Reads the final resting viewport dimensions after a user border-resize drag completes,
+    /// commits modified width (for the current slim/dual mode) and height to `AppRuntime`, and
+    /// disarms `USER_RESIZE_ARMED`. Safe to invoke right before mode toggles or on mouse release.
+    pub fn commit_user_resize_if_armed(&mut self, window: &Window, cx: &App) {
+        if !USER_RESIZE_ARMED.swap(false, Ordering::AcqRel) {
+            if let Some(h) = self.pending_height_persist.take() {
+                self.runtime.persist_window_height(Some(h));
+            }
+            if let Some((is_slim, w)) = self.pending_width_persist.take() {
+                self.runtime.persist_window_width(is_slim, Some(w));
+            }
+            return;
+        }
+        if self.stage == FloatingStage::MiniCapsuleIdle || self.is_morphing_or_locked() {
+            self.pending_height_persist = None;
+            self.pending_width_persist = None;
+            return;
+        }
+
+        let observed_h =
+            (f32::from(window.viewport_size().height) - WINDOW_SHADOW_MARGIN * 2.0).round();
+        let pending_h = self.pending_height_persist.take();
+        if observed_h >= AppConfig::WINDOW_HEIGHT_MIN {
+            let clamped_h = AppConfig::clamp_window_height(observed_h);
+            let h_changed = (clamped_h - self.base_height()).abs() >= 1.0 || pending_h.is_some();
+            self.last_observed_visual_height = clamped_h;
+            if h_changed {
+                self.runtime.persist_window_height(Some(clamped_h));
+            }
+        } else if let Some(h) = pending_h {
+            self.runtime.persist_window_height(Some(h));
+        }
+
+        let cur_is_slim = self.page == ActivePage::History && self.history.read(cx).is_slim();
+        let observed_w =
+            (f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0).round();
+        let pending_w = self.pending_width_persist.take();
+        let (configured_w, clamped_w) = if cur_is_slim {
+            (self.slim_width(), AppConfig::clamp_slim_width(observed_w))
+        } else {
+            (self.dual_width(), AppConfig::clamp_dual_width(observed_w))
+        };
+        if observed_w >= 80.0 {
+            let w_changed = (clamped_w - configured_w).abs() >= 1.0 || pending_w.is_some();
+            self.last_observed_width_is_slim = cur_is_slim;
+            self.last_observed_visual_width = clamped_w;
+            if w_changed {
+                self.runtime
+                    .persist_window_width(cur_is_slim, Some(clamped_w));
+                self.pre_expand_origin = None;
+                self.expanded_settled_origin = None;
+                self.pre_settings_origin = None;
+                self.settings_settled_origin = None;
+            }
+        } else if let Some((is_slim, w)) = pending_w {
+            self.runtime.persist_window_width(is_slim, Some(w));
+        }
+    }
+
+    /// Reads the live physical visual `(origin, width, height)` directly from Win32 when
+    /// available (zero DPI rounding drift), falling back cleanly to logical `window.viewport_size()`.
+    fn current_physical_visual_metrics(
+        window: &Window,
+        fallback_w: f32,
+        fallback_h: f32,
+        scale: f32,
+    ) -> (Option<(i32, i32)>, i32, i32, f32) {
+        if let Some((l, t, r, b)) = own_window_visual_rect() {
+            let phys_w = (r - l).max(24);
+            let phys_h = (b - t).max(24);
+            let logical_w = phys_w as f32 / scale.max(0.5);
+            return (Some((l, t)), phys_w, phys_h, logical_w);
+        }
+        let actual_w =
+            (f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0).round();
+        let logical_w = if actual_w >= 80.0 {
+            actual_w
+        } else {
+            fallback_w
+        };
+        let phys_w = (logical_w * scale).round() as i32;
+        let phys_h = (fallback_h * scale).round() as i32;
+        (own_window_visual_origin(), phys_w, phys_h, logical_w)
+    }
+
     pub fn is_window_pinned(&self) -> bool {
         self.window_pinned
     }
@@ -811,6 +869,7 @@ impl AppWorkspaceView {
         self.hover_open_task = None;
         self.pending_stage_transition = false;
         self.locked_shell_rect = None;
+        self.locked_shell_hide_content = false;
         self.shell_morph = None;
         self.geom_gen
     }
@@ -840,64 +899,59 @@ impl AppWorkspaceView {
         if was_dragging {
             self.hover_entered_at = None;
             self.hover_left_at = None;
-            let scale = window.scale_factor();
+            let scale = window.scale_factor().max(0.5);
+            let auto_snap = self.runtime.snapshot_config().auto_edge_snap;
+            let snap_phys = if auto_snap {
+                (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32
+            } else {
+                0
+            };
             if self.stage == FloatingStage::MiniCapsuleIdle {
                 let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
-                let auto_snap = self.runtime.snapshot_config().auto_edge_snap;
-                let snap_phys = if auto_snap {
-                    (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32
-                } else {
-                    0
-                };
-                let cap_h_phys = (CAPSULE_IDLE_HEIGHT * scale).round() as i32;
-                if let Some((sx, sy, docked_opt)) = snap_capsule_after_drag(phys_margin, snap_phys)
+                if let (Some(cur_rect), Some(work)) =
+                    (own_window_visual_rect(), own_window_monitor_work_area())
                 {
+                    let outcome = compute_capsule_snap_after_drag(
+                        ScreenRect::from_tuple(cur_rect),
+                        ScreenRect::from_tuple(work),
+                        phys_margin,
+                        snap_phys,
+                        scale,
+                    );
+                    let size_changed = (cur_rect.2 - cur_rect.0) != outcome.phys_w
+                        || (cur_rect.3 - cur_rect.1) != outcome.phys_h;
+                    if size_changed {
+                        sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
+                        let _ = apply_own_window_visual_bounds(
+                            outcome.vis_x,
+                            outcome.vis_y,
+                            outcome.phys_w,
+                            outcome.phys_h,
+                            None,
+                        );
+                    } else {
+                        let _ = move_own_window_visual_to(outcome.vis_x, outcome.vis_y);
+                    }
                     self.free_capsule_panel_offset = None;
-                    self.capsule_placement = match docked_opt {
-                        Some(right) => CapsulePlacement::Docked {
-                            right,
-                            center_y: Some(sy + cap_h_phys / 2),
-                        },
-                        None => CapsulePlacement::Free {
-                            vis_x: sx,
-                            vis_y: sy,
-                        },
-                    };
+                    self.capsule_placement = outcome.placement;
                 }
             } else if let Some((pl, pt, pr, pb)) = own_window_visual_rect() {
                 // Silently persist last manually dragged panel position for `WindowPopupPosition::RememberLast`
                 // without emitting `UiEvent::ConfigUpdated` (preventing post-drag list flicker).
                 self.runtime.persist_window_origin((pl, pt));
                 // FullPanel drag release: keep the panel freely in place without magnetic edge
-                // snapping, while updating the capsule placement so subsequent collapse stays natural.
-                let pw = (pr - pl).max(1);
-                let ph = (pb - pt).max(1);
-                let cap_w = (CAPSULE_IDLE_WIDTH * scale).round() as i32;
-                let cap_h = (CAPSULE_IDLE_HEIGHT * scale).round() as i32;
-                match self.capsule_placement {
-                    CapsulePlacement::Docked {
-                        right: prev_right, ..
-                    } => {
-                        let right = own_window_monitor_work_area()
-                            .map_or(prev_right, |(wl, _, wr, _)| (pl + pr) / 2 >= (wl + wr) / 2);
-                        self.capsule_placement = CapsulePlacement::Docked {
-                            right,
-                            center_y: Some((pt + pb) / 2),
-                        };
-                    }
-                    CapsulePlacement::Free { .. } => {
-                        let (ox, oy) = self
-                            .free_capsule_panel_offset
-                            .unwrap_or(((pw - cap_w) / 2, (ph - cap_h) / 2));
-                        let clamped_ox = ox.clamp(0, (pw - cap_w).max(0));
-                        let clamped_oy = oy.clamp(0, (ph - cap_h).max(0));
-                        self.free_capsule_panel_offset = Some((clamped_ox, clamped_oy));
-                        self.capsule_placement = CapsulePlacement::Free {
-                            vis_x: pl + clamped_ox,
-                            vis_y: pt + clamped_oy,
-                        };
-                    }
-                }
+                // snapping, while updating the 3-edge capsule placement (`Left`/`Right`/`Top`)
+                // so subsequent blur-to-capsule collapses follow the user's drop edge cleanly.
+                let (next_placement, next_offset) = update_placement_after_panel_drag(
+                    ScreenRect::from_tuple((pl, pt, pr, pb)),
+                    own_window_monitor_work_area().map(ScreenRect::from_tuple),
+                    self.capsule_placement,
+                    self.free_capsule_panel_offset,
+                    scale,
+                    snap_phys,
+                );
+                self.capsule_placement = next_placement;
+                self.free_capsule_panel_offset = next_offset;
             }
         }
         was_dragging
@@ -957,6 +1011,10 @@ impl AppWorkspaceView {
         if let Some(morph) = self.shell_morph {
             let (_, _, _, _, _, p, done) = morph.sample(now);
             if !done {
+                if let Some(drawer_vis) = morph.sample_drawer_visual(now) {
+                    self.history
+                        .update(cx, |h, cx| h.set_drawer_transition(Some(drawer_vis), cx));
+                }
                 if let Some(((sx, sy), (ex, ey))) = morph.glide_window {
                     let gx = (sx as f32 + (ex - sx) as f32 * p).round() as i32;
                     let gy = (sy as f32 + (ey - sy) as f32 * p).round() as i32;
@@ -964,9 +1022,17 @@ impl AppWorkspaceView {
                 }
             } else {
                 self.shell_morph = None;
+                if morph.fluid_drawer.is_some() {
+                    self.history
+                        .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+                }
                 match morph.completion {
                     MorphCompletion::None => {}
-                    MorphCompletion::ShrinkToCapsuleIdle { target_vis_origin } => {
+                    MorphCompletion::ShrinkToCapsuleIdle {
+                        target_vis_origin,
+                        capsule_w,
+                        capsule_h,
+                    } => {
                         // Lock shell at the exact final local coordinates until the microtask
                         // pre-commits `MiniCapsuleIdle` immediately prior to `SetWindowPos`,
                         // preventing synchronous `WM_SIZE` from ever rendering an offset frame.
@@ -977,11 +1043,12 @@ impl AppWorkspaceView {
                         self.is_focused = false;
                         self.locked_shell_rect =
                             Some((morph.to_x, morph.to_y, morph.to_w, morph.to_h));
+                        self.locked_shell_hide_content = true;
                         self.capsule_hover_pop_start = None;
                         let scale = window.scale_factor();
                         let win_handle = window.window_handle();
-                        let phys_w = (CAPSULE_IDLE_WIDTH * scale).round() as i32;
-                        let phys_h = (CAPSULE_IDLE_HEIGHT * scale).round() as i32;
+                        let phys_w = (capsule_w * scale).round() as i32;
+                        let phys_h = (capsule_h * scale).round() as i32;
                         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
                             let mut still_valid = false;
                             let _ = win_handle.update(cx, |_, _, cx| {
@@ -995,6 +1062,7 @@ impl AppWorkspaceView {
                                     }
                                     ws.stage = FloatingStage::MiniCapsuleIdle;
                                     ws.locked_shell_rect = None;
+                                    ws.locked_shell_hide_content = false;
                                     ws.capsule_settle_bounce_start = Some(Instant::now());
                                     if let Ok(mut sm) = ws.runtime.trigger_sm.lock() {
                                         sm.mark_hidden();
@@ -1008,13 +1076,11 @@ impl AppWorkspaceView {
                             let placed = target_vis_origin.is_some_and(|(tx, ty)| {
                                 apply_own_window_visual_bounds(tx, ty, phys_w, phys_h, Some(true))
                             });
-                            if !placed {
+                            if placed {
+                                flush_own_window_paint();
+                            } else {
                                 let _ = win_handle.update(cx, |_, window, _| {
-                                    resize_visual_window(
-                                        window,
-                                        CAPSULE_IDLE_WIDTH,
-                                        CAPSULE_IDLE_HEIGHT,
-                                    );
+                                    resize_visual_window(window, capsule_w, capsule_h);
                                 });
                             }
                             let cursor_still_on_capsule =
@@ -1036,22 +1102,58 @@ impl AppWorkspaceView {
                             });
                         }));
                     }
-                    MorphCompletion::ShrinkToSlimPanel {
+                    MorphCompletion::ShrinkToPanel {
                         target_origin,
+                        target_width,
                         target_height,
                         apply_slim,
                     } => {
+                        // Commit the final slim/dual content layout immediately inside the
+                        // existing large window at `(morph.to_x, morph.to_y, target_width, target_height)`
+                        // so the `p = 1.0` frame painted right after this callback is already
+                        // pixel-identical to the post-resize window (zero squashed dual reflow
+                        // and zero content jump when the freeze curtain lifts).
                         self.geom_gen = self.geom_gen.wrapping_add(1);
                         let geom_token = self.geom_gen;
-                        let slim_w = self.slim_width();
+                        if let Some(slim_flag) = apply_slim {
+                            self.history.update(cx, |h, cx| {
+                                h.apply_slim_mode(slim_flag, window, cx);
+                            });
+                        }
+                        self.pending_stage_transition = true;
                         self.locked_shell_rect =
-                            Some((morph.to_x, morph.to_y, slim_w, target_height));
+                            Some((morph.to_x, morph.to_y, target_width, target_height));
+                        self.locked_shell_hide_content = false;
+                        let pre_handoff_render = self.render_count;
                         let scale = window.scale_factor();
                         let win_handle = window.window_handle();
-                        let phys_w = (slim_w * scale).round() as i32;
+                        let phys_w = (target_width * scale).round() as i32;
                         let phys_h = (target_height * scale).round() as i32;
                         let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+                        let needs_curtain = morph.to_x.abs() > 0.5 || morph.to_y.abs() > 0.5;
                         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+                            // Confirm the `locked_shell_rect` settled frame actually rendered and
+                            // presented before snapshotting it onto the freeze curtain.
+                            if !wait_for_render_advance(
+                                &this,
+                                win_handle,
+                                geom_token,
+                                pre_handoff_render,
+                                false,
+                                cx,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            let transition_guard = if needs_curtain {
+                                target_origin.map(|(tx, ty)| {
+                                    begin_atomic_window_transition(tx, ty, phys_w, phys_h, true)
+                                })
+                            } else {
+                                None
+                            };
+                            let mut post_resize_baseline = 0u64;
                             let mut still_valid = false;
                             let _ = win_handle.update(cx, |_, window, cx| {
                                 let _ = this.update(cx, |ws, cx| {
@@ -1059,13 +1161,12 @@ impl AppWorkspaceView {
                                         return;
                                     }
                                     still_valid = true;
-                                    if apply_slim {
-                                        ws.history.update(cx, |h, cx| {
-                                            h.apply_slim_mode(true, window, cx);
-                                        });
-                                    }
                                     ws.locked_shell_rect = None;
+                                    ws.locked_shell_hide_content = false;
+                                    post_resize_baseline = ws.render_count;
+                                    cx.notify();
                                 });
+                                window.refresh();
                             });
                             if !still_valid {
                                 return;
@@ -1077,16 +1178,33 @@ impl AppWorkspaceView {
                                 resize_own_window_clamped(phys_w, phys_h, None, edge_margin_phys)
                                     .is_some()
                             };
-                            if !placed {
+                            if placed {
+                                if !wait_for_render_advance(
+                                    &this,
+                                    win_handle,
+                                    geom_token,
+                                    post_resize_baseline,
+                                    true,
+                                    cx,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            } else {
                                 let _ = win_handle.update(cx, |_, window, _| {
-                                    resize_visual_window(window, slim_w, target_height);
+                                    resize_visual_window(window, target_width, target_height);
                                 });
+                            }
+                            if let Some(guard) = transition_guard {
+                                guard.finish_after_paint();
                             }
                             let _ = win_handle.update(cx, |_, window, cx| {
                                 let _ = this.update(cx, |ws, cx| {
                                     if ws.geom_gen != geom_token {
                                         return;
                                     }
+                                    ws.pending_stage_transition = false;
                                     ws.schedule_animation_frame(window, cx);
                                     cx.notify();
                                 });
@@ -1173,62 +1291,262 @@ impl AppWorkspaceView {
         }));
     }
 
-    /// Performs a zero-reflow pure-GPU `ShellMorphAnim` drawer toggle between `328px` slim and
-    /// `680px` dual-pane modes (`180ms`), interpolating exact local `(from_x, from_y)` coordinates
-    /// so partial boundary clamping never produces a 1-frame jump.
+    /// Performs a zero-reflow pure-GPU `ShellMorphAnim` drawer toggle between slim and dual-pane
+    /// modes (`180ms`), supporting edge-docked atomic freeze-curtain handoffs, mid-animation
+    /// seamless reversals, high-DPI exact physical metrics, and custom width preservation.
     pub fn toggle_compact_animated(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.page != ActivePage::History || self.stage != FloatingStage::FullPanel {
             return;
         }
-        let target_slim = !self.history.read(cx).is_slim();
+        self.commit_user_resize_if_armed(window, cx);
+        let now = Instant::now();
+        let interrupted_morph = self.shell_morph.map(|m| (m, m.sample(now)));
+        let target_slim = match interrupted_morph {
+            Some((
+                ShellMorphAnim {
+                    completion:
+                        MorphCompletion::ShrinkToPanel {
+                            apply_slim: Some(true),
+                            ..
+                        },
+                    ..
+                },
+                _,
+            )) => false,
+            Some((
+                ShellMorphAnim {
+                    completion:
+                        MorphCompletion::ShrinkToPanel {
+                            apply_slim: Some(false),
+                            ..
+                        },
+                    ..
+                },
+                _,
+            )) => true,
+            _ => !self.history.read(cx).is_slim(),
+        };
+
         let cfg = self.runtime.snapshot_config();
         let cur_h = self.current_visual_height(window);
         let scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
         let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-
-        let geom_token = self.cancel_pending_geometry();
-
         let dual_w = self.dual_width();
         let slim_w = self.slim_width();
 
+        // Fast-path seamless reversal when clicking toggle mid-shrink: the OS window is still
+        // at its full pre-shrink size, so reverse smoothly in-place with zero `SetWindowPos`.
+        if let Some((m, (mx, my, mw, mh, mr, _, _))) = interrupted_morph
+            && !m.hold_at_start
+            && matches!(
+                m.completion,
+                MorphCompletion::ShrinkToPanel {
+                    apply_slim: Some(_),
+                    ..
+                }
+            )
+        {
+            let _ = self.cancel_pending_geometry();
+            let target_w = m.from_w.max(mw);
+            let total_span = (target_w - m.to_w).abs().max(1.0);
+            let remaining_ratio = ((target_w - mw).abs() / total_span).clamp(0.38, 1.0);
+            let from_open = m.sample_drawer_visual(now).map_or(0.5, |d| d.open);
+            let spec_slim_w = m.fluid_drawer.map_or(slim_w, |f| f.slim_w);
+            let morph = ShellMorphAnim {
+                from_x: mx,
+                from_y: my,
+                from_w: mw,
+                from_h: mh,
+                from_r: mr,
+                to_x: 0.0,
+                to_y: 0.0,
+                to_w: target_w,
+                to_h: cur_h,
+                to_r: LayoutSpec::WINDOW_RADIUS,
+                inner_w: m.inner_w,
+                inner_h: cur_h,
+                fade_content: false,
+                fluid_drawer: Some(FluidDrawerSpec {
+                    from_open,
+                    to_open: 1.0,
+                    slim_w: spec_slim_w,
+                    dual_w: target_w,
+                }),
+                hold_at_start: false,
+                glide_window: None,
+                completion: MorphCompletion::None,
+                started_at: now,
+                duration_ms: (MotionSpec::DRAWER_EXPAND_MS * remaining_ratio).max(70.0),
+            };
+            let initial_vis = morph.sample_drawer_visual(now);
+            self.history
+                .update(cx, |h, cx| h.set_drawer_transition(initial_vis, cx));
+            self.shell_morph = Some(morph);
+            self.schedule_animation_frame(window, cx);
+            cx.notify();
+            return;
+        }
+
+        let geom_token = self.cancel_pending_geometry();
+        self.history
+            .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+
         if !target_slim {
-            // Slim -> Dual: pre-calculate clamped physical target origin `(sx, sy)` and
-            // pre-commit `shell_morph` at `from_x = (pre_x - sx) / scale` before `SetWindowPos` so
-            // the synchronous `WM_SIZE` repaint lands at `0.0px` physical error.
-            let pre_origin = own_window_visual_origin();
-            self.pre_expand_origin = pre_origin;
-            self.expanded_settled_origin = None;
+            let (pre_origin, phys_start_w, phys_start_h, start_slim_w) =
+                Self::current_physical_visual_metrics(window, slim_w, cur_h, scale);
             let phys_w = (dual_w * scale).round() as i32;
             let phys_h = (cur_h * scale).round() as i32;
+            let work_area = own_window_monitor_work_area();
+
+            // Edge case: user manually dragged slim wider than dual (e.g. slim=600, dual=560).
+            // Shrink smoothly inside the existing window first, then atomically resize HWND.
+            if dual_w < start_slim_w - 0.5 && cfg.smooth_collapse_animation {
+                let (target_origin, to_x, to_y) = if let Some(cur_origin) = pre_origin {
+                    let (tx, ty, lx, ly) = compute_slim_collapse_target(
+                        cur_origin,
+                        None,
+                        None,
+                        work_area,
+                        (phys_start_w, phys_w, phys_start_h, edge_margin_phys),
+                        scale,
+                    );
+                    (Some((tx, ty)), lx, ly)
+                } else {
+                    (None, 0.0, 0.0)
+                };
+                self.pre_expand_origin = pre_origin;
+                self.expanded_settled_origin = target_origin;
+                let morph = ShellMorphAnim {
+                    from_x: 0.0,
+                    from_y: 0.0,
+                    from_w: start_slim_w,
+                    from_h: cur_h,
+                    from_r: LayoutSpec::WINDOW_RADIUS,
+                    to_x,
+                    to_y,
+                    to_w: dual_w,
+                    to_h: cur_h,
+                    to_r: LayoutSpec::WINDOW_RADIUS,
+                    inner_w: start_slim_w,
+                    inner_h: cur_h,
+                    fade_content: false,
+                    fluid_drawer: Some(FluidDrawerSpec {
+                        from_open: 0.0,
+                        to_open: 1.0,
+                        slim_w: start_slim_w,
+                        dual_w,
+                    }),
+                    hold_at_start: false,
+                    glide_window: None,
+                    completion: MorphCompletion::ShrinkToPanel {
+                        target_origin,
+                        target_width: dual_w,
+                        target_height: cur_h,
+                        apply_slim: Some(false),
+                    },
+                    started_at: now,
+                    duration_ms: MotionSpec::DRAWER_EXPAND_MS,
+                };
+                let initial_vis = morph.sample_drawer_visual(now);
+                self.history.update(cx, |h, cx| {
+                    h.apply_slim_mode(false, window, cx);
+                    h.set_drawer_transition(initial_vis, cx);
+                });
+                self.shell_morph = Some(morph);
+                self.schedule_animation_frame(window, cx);
+                cx.notify();
+                return;
+            }
+
+            // Slim -> Dual: compute an edge-respecting target origin `(sx, sy)` and use an atomic
+            // freeze-curtain + DWM cloak handoff whenever the OS window origin must shift (e.g.
+            // when docked near the right monitor edge), then run the 180ms pure-GPU stretch morph
+            // from the exact pre-expand screen coordinates with zero tearing or flash.
+            self.pre_expand_origin = pre_origin;
+            self.expanded_settled_origin = None;
             let animate = cfg.smooth_collapse_animation;
-            let predicted =
-                predict_clamped_visual_origin(phys_w, phys_h, pre_origin, edge_margin_phys);
-            let (from_x, from_y) = match (pre_origin, predicted) {
-                (Some((px_x, px_y)), Some((sx, sy))) => {
-                    ((px_x - sx) as f32 / scale, (px_y - sy) as f32 / scale)
-                }
-                _ => (0.0, 0.0),
+            let predicted = pre_origin
+                .map(|origin| {
+                    compute_drawer_expand_origin(
+                        origin,
+                        phys_start_w,
+                        phys_w,
+                        phys_start_h,
+                        work_area,
+                        edge_margin_phys,
+                    )
+                })
+                .or_else(|| {
+                    predict_clamped_visual_origin(phys_w, phys_h, pre_origin, edge_margin_phys)
+                });
+            let (raw_from_x, origin_shifted) = match (pre_origin, predicted) {
+                (Some((px_x, px_y)), Some((sx, sy))) => (
+                    (px_x - sx) as f32 / scale,
+                    (px_x - sx).abs() > 1 || (px_y - sy).abs() > 1,
+                ),
+                _ => (0.0, false),
             };
+            let max_local_x = (dual_w - start_slim_w).max(0.0);
+            let from_x = raw_from_x.clamp(0.0, max_local_x);
+            let from_y = 0.0;
+            let needs_curtain = origin_shifted || from_x.abs() > 0.5;
 
             self.window_geom_task = Some(cx.spawn(async move |this, cx| {
                 let mut still_valid = false;
+                let _ = this.update(cx, |ws, _| {
+                    still_valid = ws.geom_gen == geom_token;
+                });
+                if !still_valid {
+                    return;
+                }
+
+                let transition_guard = if needs_curtain {
+                    pre_origin.map(|(px_x, px_y)| {
+                        begin_atomic_window_transition(
+                            px_x,
+                            px_y,
+                            phys_start_w,
+                            phys_start_h,
+                            false,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let hold_at_start = transition_guard.as_ref().is_some_and(|g| g.is_active());
+                let mut post_resize_baseline = 0u64;
+
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
                         if ws.geom_gen != geom_token {
                             return;
                         }
-                        still_valid = true;
                         ws.locked_shell_rect = None;
+                        ws.locked_shell_hide_content = false;
                         ws.expanded_settled_origin = predicted;
+                        let clamped_slim_w = start_slim_w.min(dual_w);
                         ws.history.update(cx, |h, cx| {
                             h.apply_slim_mode(false, window, cx);
+                            if animate {
+                                h.set_drawer_transition(
+                                    Some(DrawerTransitionVisual {
+                                        open: 0.0,
+                                        current_w: clamped_slim_w,
+                                        slim_w: clamped_slim_w,
+                                        dual_w,
+                                    }),
+                                    cx,
+                                );
+                            } else {
+                                h.set_drawer_transition(None, cx);
+                            }
                         });
                         if animate {
                             ws.shell_morph = Some(ShellMorphAnim {
                                 from_x,
                                 from_y,
-                                from_w: slim_w,
+                                from_w: clamped_slim_w,
                                 from_h: cur_h,
                                 from_r: LayoutSpec::WINDOW_RADIUS,
                                 to_x: 0.0,
@@ -1239,17 +1557,24 @@ impl AppWorkspaceView {
                                 inner_w: dual_w,
                                 inner_h: cur_h,
                                 fade_content: false,
+                                fluid_drawer: Some(FluidDrawerSpec {
+                                    from_open: 0.0,
+                                    to_open: 1.0,
+                                    slim_w: clamped_slim_w,
+                                    dual_w,
+                                }),
+                                hold_at_start,
                                 glide_window: None,
                                 completion: MorphCompletion::None,
                                 started_at: Instant::now(),
                                 duration_ms: MotionSpec::DRAWER_EXPAND_MS,
                             });
                         }
+                        post_resize_baseline = ws.render_count;
+                        cx.notify();
                     });
+                    window.refresh();
                 });
-                if !still_valid {
-                    return;
-                }
 
                 sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
                 let placed = if let Some((sx, sy)) = predicted {
@@ -1258,16 +1583,37 @@ impl AppWorkspaceView {
                     resize_own_window_clamped(phys_w, phys_h, pre_origin, edge_margin_phys)
                         .is_some()
                 };
-                if !placed {
+                if placed {
+                    if !wait_for_render_advance(
+                        &this,
+                        win_handle,
+                        geom_token,
+                        post_resize_baseline,
+                        true,
+                        cx,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                } else {
                     let _ = win_handle.update(cx, |_, window, _| {
                         resize_visual_window(window, dual_w, cur_h);
                     });
+                }
+
+                if let Some(guard) = transition_guard {
+                    guard.finish_after_paint();
                 }
 
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
                         if ws.geom_gen != geom_token {
                             return;
+                        }
+                        if let Some(morph) = ws.shell_morph.as_mut() {
+                            morph.hold_at_start = false;
+                            morph.started_at = Instant::now();
                         }
                         ws.schedule_animation_frame(window, cx);
                         cx.notify();
@@ -1276,17 +1622,18 @@ impl AppWorkspaceView {
                 });
             }));
         } else {
-            let phys_dual_w = (dual_w * scale).round() as i32;
+            let (cur_origin, phys_dual_w, phys_cur_h, start_dual_w) =
+                Self::current_physical_visual_metrics(window, dual_w, cur_h, scale);
             let phys_slim_w = (slim_w * scale).round() as i32;
             let phys_h = (cur_h * scale).round() as i32;
             let work_area = own_window_monitor_work_area();
-            let (target_origin, to_x, to_y) = if let Some(cur_origin) = own_window_visual_origin() {
+            let (target_origin, to_x, to_y) = if let Some(origin) = cur_origin {
                 let (tx, ty, lx, ly) = compute_slim_collapse_target(
-                    cur_origin,
+                    origin,
                     self.expanded_settled_origin,
                     self.pre_expand_origin,
                     work_area,
-                    (phys_dual_w, phys_slim_w, phys_h, edge_margin_phys),
+                    (phys_dual_w, phys_slim_w, phys_cur_h, edge_margin_phys),
                     scale,
                 );
                 (Some((tx, ty)), lx, ly)
@@ -1297,36 +1644,153 @@ impl AppWorkspaceView {
             self.expanded_settled_origin = None;
 
             if !cfg.smooth_collapse_animation {
-                self.history.update(cx, |h, cx| {
-                    h.apply_slim_mode(true, window, cx);
-                });
-                self.schedule_clamped_resize(slim_w, cur_h, target_origin, false, window, cx);
+                self.pending_stage_transition = true;
+                let needs_curtain = to_x.abs() > 0.5
+                    || to_y.abs() > 0.5
+                    || cur_origin
+                        .zip(target_origin)
+                        .is_some_and(|((cx0, cy0), (tx, ty))| {
+                            (cx0 - tx).abs() > 1 || (cy0 - ty).abs() > 1
+                        });
+                self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+                    let mut still_valid = false;
+                    let _ = this.update(cx, |ws, _| {
+                        still_valid = ws.geom_gen == geom_token;
+                    });
+                    if !still_valid {
+                        return;
+                    }
+                    let transition_guard = if needs_curtain {
+                        cur_origin.map(|(cx0, cy0)| {
+                            begin_atomic_window_transition(cx0, cy0, phys_dual_w, phys_cur_h, false)
+                        })
+                    } else {
+                        None
+                    };
+                    let mut post_resize_baseline = 0u64;
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.geom_gen != geom_token {
+                                return;
+                            }
+                            ws.history.update(cx, |h, cx| {
+                                h.apply_slim_mode(true, window, cx);
+                            });
+                            post_resize_baseline = ws.render_count;
+                            cx.notify();
+                        });
+                        window.refresh();
+                    });
+                    sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
+                    let placed = if let Some((tx, ty)) = target_origin {
+                        apply_own_window_visual_bounds(tx, ty, phys_slim_w, phys_h, None)
+                    } else {
+                        resize_own_window_clamped(
+                            phys_slim_w,
+                            phys_h,
+                            target_origin,
+                            edge_margin_phys,
+                        )
+                        .is_some()
+                    };
+                    if placed {
+                        if !wait_for_render_advance(
+                            &this,
+                            win_handle,
+                            geom_token,
+                            post_resize_baseline,
+                            true,
+                            cx,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    } else {
+                        let _ = win_handle.update(cx, |_, window, _| {
+                            resize_visual_window(window, slim_w, cur_h);
+                        });
+                    }
+                    if let Some(guard) = transition_guard {
+                        guard.finish_after_paint();
+                    }
+                    let _ = win_handle.update(cx, |_, _, cx| {
+                        let _ = this.update(cx, |ws, _| {
+                            if ws.geom_gen == geom_token {
+                                ws.pending_stage_transition = false;
+                            }
+                        });
+                    });
+                }));
                 return;
             }
 
-            self.shell_morph = Some(ShellMorphAnim {
-                from_x: 0.0,
-                from_y: 0.0,
-                from_w: dual_w,
-                from_h: cur_h,
-                from_r: LayoutSpec::WINDOW_RADIUS,
+            // If interrupting an in-flight `Slim -> Dual` expand morph, start collapsing seamlessly
+            // from the currently rendered intermediate rect instead of snapping to full width.
+            let (from_x, from_y, from_w, from_h, from_r, from_open, duration_ms) =
+                match interrupted_morph {
+                    Some((m, (mx, my, mw, mh, mr, _, _)))
+                        if !m.hold_at_start && matches!(m.completion, MorphCompletion::None) =>
+                    {
+                        let total_span = (start_dual_w - slim_w).abs().max(1.0);
+                        let remaining_ratio = ((mw - slim_w).abs() / total_span).clamp(0.38, 1.0);
+                        let cur_open = m.sample_drawer_visual(now).map_or(0.5, |d| d.open);
+                        (
+                            mx,
+                            my,
+                            mw,
+                            mh,
+                            mr,
+                            cur_open,
+                            (MotionSpec::DRAWER_COLLAPSE_MS * remaining_ratio).max(70.0),
+                        )
+                    }
+                    _ => (
+                        0.0,
+                        0.0,
+                        start_dual_w,
+                        cur_h,
+                        LayoutSpec::WINDOW_RADIUS,
+                        1.0,
+                        MotionSpec::DRAWER_COLLAPSE_MS,
+                    ),
+                };
+
+            let morph = ShellMorphAnim {
+                from_x,
+                from_y,
+                from_w,
+                from_h,
+                from_r,
                 to_x,
                 to_y,
                 to_w: slim_w,
                 to_h: cur_h,
                 to_r: LayoutSpec::WINDOW_RADIUS,
-                inner_w: dual_w,
+                inner_w: start_dual_w,
                 inner_h: cur_h,
                 fade_content: false,
+                fluid_drawer: Some(FluidDrawerSpec {
+                    from_open,
+                    to_open: 0.0,
+                    slim_w,
+                    dual_w: start_dual_w,
+                }),
+                hold_at_start: false,
                 glide_window: None,
-                completion: MorphCompletion::ShrinkToSlimPanel {
+                completion: MorphCompletion::ShrinkToPanel {
                     target_origin,
+                    target_width: slim_w,
                     target_height: cur_h,
-                    apply_slim: true,
+                    apply_slim: Some(true),
                 },
-                started_at: Instant::now(),
-                duration_ms: MotionSpec::DRAWER_COLLAPSE_MS,
-            });
+                started_at: now,
+                duration_ms,
+            };
+            let initial_vis = morph.sample_drawer_visual(now);
+            self.history
+                .update(cx, |h, cx| h.set_drawer_transition(initial_vis, cx));
+            self.shell_morph = Some(morph);
             self.schedule_animation_frame(window, cx);
             cx.notify();
         }
@@ -1437,6 +1901,7 @@ impl AppWorkspaceView {
             }
             return;
         }
+        self.commit_user_resize_if_armed(window, cx);
         let slim_now = self.history.read(cx).is_slim();
         self.was_slim_before_settings = slim_now;
         let geom_token = self.cancel_pending_geometry();
@@ -1460,37 +1925,78 @@ impl AppWorkspaceView {
         let dual_w = self.dual_width();
         let slim_w = self.slim_width();
         if slim_now || cur_visual_w < dual_w {
-            let origin = own_window_visual_origin();
-            self.pre_settings_origin = origin;
-            self.settings_settled_origin = None;
             let scale = window.scale_factor().max(0.5);
             let win_handle = window.window_handle();
+            let (origin, phys_start_w, phys_start_h, start_w) =
+                Self::current_physical_visual_metrics(window, slim_w, cur_h, scale);
+            self.pre_settings_origin = origin;
+            self.settings_settled_origin = None;
             let phys_w = (dual_w * scale).round() as i32;
             let phys_h = (cur_h * scale).round() as i32;
             let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-            let predicted = predict_clamped_visual_origin(phys_w, phys_h, origin, phys_margin);
-            let (from_x, from_y) = match (origin, predicted) {
-                (Some((px_x, px_y)), Some((sx, sy))) => {
-                    ((px_x - sx) as f32 / scale, (px_y - sy) as f32 / scale)
-                }
-                _ => (0.0, 0.0),
+            let work_area = own_window_monitor_work_area();
+            let predicted = origin
+                .map(|orig| {
+                    compute_drawer_expand_origin(
+                        orig,
+                        phys_start_w,
+                        phys_w,
+                        phys_start_h,
+                        work_area,
+                        phys_margin,
+                    )
+                })
+                .or_else(|| predict_clamped_visual_origin(phys_w, phys_h, origin, phys_margin));
+            let (raw_from_x, origin_shifted) = match (origin, predicted) {
+                (Some((px_x, px_y)), Some((sx, sy))) => (
+                    (px_x - sx) as f32 / scale,
+                    (px_x - sx).abs() > 1 || (px_y - sy).abs() > 1,
+                ),
+                _ => (0.0, false),
             };
+            let max_local_x = (dual_w - start_w).max(0.0);
+            let from_x = raw_from_x.clamp(0.0, max_local_x);
+            let from_y = 0.0;
+            let needs_curtain = origin_shifted || from_x.abs() > 0.5;
 
             self.window_geom_task = Some(cx.spawn(async move |this, cx| {
                 let mut still_valid = false;
-                let _ = win_handle.update(cx, |_, _, cx| {
-                    let _ = this.update(cx, |ws, _| {
+                let _ = this.update(cx, |ws, _| {
+                    still_valid = ws.geom_gen == geom_token;
+                });
+                if !still_valid {
+                    return;
+                }
+
+                let transition_guard = if needs_curtain {
+                    origin.map(|(px_x, px_y)| {
+                        begin_atomic_window_transition(
+                            px_x,
+                            px_y,
+                            phys_start_w,
+                            phys_start_h,
+                            false,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let hold_at_start = transition_guard.as_ref().is_some_and(|g| g.is_active());
+                let mut post_resize_baseline = 0u64;
+
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |ws, cx| {
                         if ws.geom_gen != geom_token {
                             return;
                         }
-                        still_valid = true;
                         ws.locked_shell_rect = None;
+                        ws.locked_shell_hide_content = false;
                         ws.page = ActivePage::Settings;
                         ws.settings_settled_origin = predicted;
                         ws.shell_morph = Some(ShellMorphAnim {
                             from_x,
                             from_y,
-                            from_w: slim_w,
+                            from_w: start_w.min(dual_w),
                             from_h: cur_h,
                             from_r: LayoutSpec::WINDOW_RADIUS,
                             to_x: 0.0,
@@ -1501,16 +2007,18 @@ impl AppWorkspaceView {
                             inner_w: dual_w,
                             inner_h: cur_h,
                             fade_content: true,
+                            fluid_drawer: None,
+                            hold_at_start,
                             glide_window: None,
                             completion: MorphCompletion::None,
                             started_at: Instant::now(),
                             duration_ms: MotionSpec::DRAWER_EXPAND_MS,
                         });
+                        post_resize_baseline = ws.render_count;
+                        cx.notify();
                     });
+                    window.refresh();
                 });
-                if !still_valid {
-                    return;
-                }
 
                 sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
                 let placed = if let Some((sx, sy)) = predicted {
@@ -1518,16 +2026,37 @@ impl AppWorkspaceView {
                 } else {
                     resize_own_window_clamped(phys_w, phys_h, origin, phys_margin).is_some()
                 };
-                if !placed {
+                if placed {
+                    if !wait_for_render_advance(
+                        &this,
+                        win_handle,
+                        geom_token,
+                        post_resize_baseline,
+                        true,
+                        cx,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                } else {
                     let _ = win_handle.update(cx, |_, window, _| {
                         resize_visual_window(window, dual_w, cur_h);
                     });
+                }
+
+                if let Some(guard) = transition_guard {
+                    guard.finish_after_paint();
                 }
 
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
                         if ws.geom_gen != geom_token {
                             return;
+                        }
+                        if let Some(morph) = ws.shell_morph.as_mut() {
+                            morph.hold_at_start = false;
+                            morph.started_at = Instant::now();
                         }
                         ws.schedule_animation_frame(window, cx);
                         cx.notify();
@@ -1549,6 +2078,7 @@ impl AppWorkspaceView {
         if self.page == ActivePage::History {
             return;
         }
+        self.commit_user_resize_if_armed(window, cx);
         self.page = ActivePage::History;
         self.is_focused = true;
         self.stage = FloatingStage::FullPanel;
@@ -1570,18 +2100,18 @@ impl AppWorkspaceView {
             let dual_w = self.dual_width();
             let slim_w = self.slim_width();
             let scale = window.scale_factor().max(0.5);
-            let phys_dual_w = (dual_w * scale).round() as i32;
+            let (cur_origin, phys_dual_w, phys_cur_h, start_dual_w) =
+                Self::current_physical_visual_metrics(window, dual_w, cur_h, scale);
             let phys_slim_w = (slim_w * scale).round() as i32;
-            let phys_h = (cur_h * scale).round() as i32;
             let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
             let work_area = own_window_monitor_work_area();
-            let (target_origin, to_x, to_y) = if let Some(cur_origin) = own_window_visual_origin() {
+            let (target_origin, to_x, to_y) = if let Some(origin) = cur_origin {
                 let (tx, ty, lx, ly) = compute_slim_collapse_target(
-                    cur_origin,
+                    origin,
                     self.settings_settled_origin,
                     self.pre_settings_origin,
                     work_area,
-                    (phys_dual_w, phys_slim_w, phys_h, phys_margin),
+                    (phys_dual_w, phys_slim_w, phys_cur_h, phys_margin),
                     scale,
                 );
                 (Some((tx, ty)), lx, ly)
@@ -1595,7 +2125,7 @@ impl AppWorkspaceView {
             self.shell_morph = Some(ShellMorphAnim {
                 from_x: 0.0,
                 from_y: 0.0,
-                from_w: dual_w,
+                from_w: start_dual_w,
                 from_h: cur_h,
                 from_r: LayoutSpec::WINDOW_RADIUS,
                 to_x,
@@ -1606,11 +2136,14 @@ impl AppWorkspaceView {
                 inner_w: slim_w,
                 inner_h: cur_h,
                 fade_content: false,
+                fluid_drawer: None,
+                hold_at_start: false,
                 glide_window: None,
-                completion: MorphCompletion::ShrinkToSlimPanel {
+                completion: MorphCompletion::ShrinkToPanel {
                     target_origin,
+                    target_width: slim_w,
                     target_height: cur_h,
-                    apply_slim: false,
+                    apply_slim: None,
                 },
                 started_at: Instant::now(),
                 duration_ms: MotionSpec::DRAWER_COLLAPSE_MS,
@@ -1637,6 +2170,7 @@ impl AppWorkspaceView {
         if self.shell_morph.is_some_and(|m| m.is_closing_to_idle()) {
             return;
         }
+        self.commit_user_resize_if_armed(window, cx);
         self.is_focused = false;
         self.hover_entered_at = None;
         self.hover_left_at = None;
@@ -1645,6 +2179,8 @@ impl AppWorkspaceView {
         self.page_transition = None;
         let prev_morph = self.shell_morph;
         let _ = self.cancel_pending_geometry();
+        self.history
+            .update(cx, |h, cx| h.set_drawer_transition(None, cx));
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
         }
@@ -1652,11 +2188,19 @@ impl AppWorkspaceView {
         let now = Instant::now();
         let scale = window.scale_factor().max(0.5);
         let cur_h = self.current_visual_height(window);
-        let cur_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
+        let fallback_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
             self.dual_width()
         } else {
             self.slim_width()
         };
+        let actual_w =
+            (f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0).round();
+        let cur_w =
+            if (AppConfig::SLIM_WIDTH_MIN..=AppConfig::DUAL_WIDTH_MAX + 4.0).contains(&actual_w) {
+                actual_w
+            } else {
+                fallback_w
+            };
         let (from_x, from_y, from_w, from_h, from_r) = if let Some(m) = prev_morph {
             let (cx_loc, cy_loc, cw, ch, cr, _, _) = m.sample(now);
             (cx_loc, cy_loc, cw, ch, cr)
@@ -1664,36 +2208,41 @@ impl AppWorkspaceView {
             (0.0, 0.0, cur_w, cur_h, LayoutSpec::WINDOW_RADIUS)
         };
 
-        let phys_cap_w = (CAPSULE_IDLE_WIDTH * scale).round() as i32;
-        let phys_cap_h = (CAPSULE_IDLE_HEIGHT * scale).round() as i32;
         let phys_cap_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
         let phys_overhang = (CAPSULE_OVERHANG_ALLOWANCE_LOGICAL * scale).round() as i32;
+        let (default_cap_w, default_cap_h) = self.capsule_placement.capsule_logical_size();
 
-        let (target_vis_origin, to_x, to_y, glide_window) = if let (Some(panel_rect), Some(work)) =
-            (own_window_visual_rect(), own_window_monitor_work_area())
-        {
-            let plan = compute_capsule_collapse_plan(
-                panel_rect,
-                work,
-                self.capsule_placement,
-                (phys_cap_w, phys_cap_h, phys_cap_margin, phys_overhang),
-                scale,
-            );
-            self.capsule_placement = plan.updated_placement;
-            (
-                Some((plan.cap_x, plan.cap_y)),
-                plan.to_local_x,
-                plan.to_local_y,
-                plan.glide_window,
-            )
-        } else {
-            (
-                None,
-                cur_w - CAPSULE_IDLE_WIDTH,
-                (cur_h - CAPSULE_IDLE_HEIGHT) * 0.5,
-                None,
-            )
-        };
+        let (target_vis_origin, to_x, to_y, cap_w, cap_h, glide_window) =
+            if let (Some(panel_rect), Some(work)) =
+                (own_window_visual_rect(), own_window_monitor_work_area())
+            {
+                let plan = compute_capsule_collapse_plan(
+                    ScreenRect::from_tuple(panel_rect),
+                    ScreenRect::from_tuple(work),
+                    self.capsule_placement,
+                    phys_cap_margin,
+                    phys_overhang,
+                    scale,
+                );
+                self.capsule_placement = plan.updated_placement;
+                (
+                    Some((plan.cap_x, plan.cap_y)),
+                    plan.to_local_x,
+                    plan.to_local_y,
+                    plan.cap_logical_w,
+                    plan.cap_logical_h,
+                    plan.glide_window,
+                )
+            } else {
+                (
+                    None,
+                    cur_w - default_cap_w,
+                    (cur_h - default_cap_h) * 0.5,
+                    default_cap_w,
+                    default_cap_h,
+                    None,
+                )
+            };
 
         self.shell_morph = Some(ShellMorphAnim {
             from_x,
@@ -1703,14 +2252,20 @@ impl AppWorkspaceView {
             from_r,
             to_x,
             to_y,
-            to_w: CAPSULE_IDLE_WIDTH,
-            to_h: CAPSULE_IDLE_HEIGHT,
+            to_w: cap_w,
+            to_h: cap_h,
             to_r: CAPSULE_IDLE_RADIUS,
             inner_w: cur_w,
             inner_h: cur_h,
             fade_content: true,
+            fluid_drawer: None,
+            hold_at_start: false,
             glide_window,
-            completion: MorphCompletion::ShrinkToCapsuleIdle { target_vis_origin },
+            completion: MorphCompletion::ShrinkToCapsuleIdle {
+                target_vis_origin,
+                capsule_w: cap_w,
+                capsule_h: cap_h,
+            },
             started_at: now,
             duration_ms: MotionSpec::CAPSULE_COLLAPSE_MS,
         });
@@ -1806,6 +2361,8 @@ impl AppWorkspaceView {
                 inner_w: target_w,
                 inner_h: target_h,
                 fade_content: true,
+                fluid_drawer: None,
+                hold_at_start: false,
                 glide_window: None,
                 completion: MorphCompletion::None,
                 started_at: now,
@@ -1829,8 +2386,8 @@ impl AppWorkspaceView {
             sm.mark_shown();
         }
 
-        let (start_w, start_h, start_r) =
-            (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_RADIUS);
+        let (start_w, start_h) = self.capsule_placement.capsule_logical_size();
+        let start_r = CAPSULE_IDLE_RADIUS;
 
         let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
             self.dual_width()
@@ -1862,8 +2419,8 @@ impl AppWorkspaceView {
             (own_window_visual_rect(), own_window_monitor_work_area())
         {
             let (px_x, px_y, new_free_offset) = compute_panel_bounds_from_capsule(
-                cap_rect,
-                work,
+                ScreenRect::from_tuple(cap_rect),
+                ScreenRect::from_tuple(work),
                 self.capsule_placement,
                 self.free_capsule_panel_offset,
                 phys_w,
@@ -1912,6 +2469,8 @@ impl AppWorkspaceView {
                         inner_w: target_w,
                         inner_h: target_h,
                         fade_content: true,
+                        fluid_drawer: None,
+                        hold_at_start: false,
                         glide_window: None,
                         completion: MorphCompletion::None,
                         started_at: Instant::now(),
@@ -1930,7 +2489,9 @@ impl AppWorkspaceView {
             } else {
                 resize_own_window_clamped(phys_w, phys_h, None, phys_margin).is_some()
             };
-            if !placed {
+            if placed {
+                flush_own_window_paint();
+            } else {
                 let _ = win_handle.update(cx, |_, window, _| {
                     resize_visual_window(window, target_w, target_h);
                 });
@@ -2118,6 +2679,7 @@ impl AppWorkspaceView {
 
 impl Render for AppWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.render_count = self.render_count.wrapping_add(1);
         let now = Instant::now();
         if !self.has_active_animations() {
             let cfg = self.runtime.snapshot_config();
@@ -2132,51 +2694,41 @@ impl Render for AppWorkspaceView {
         let palette = self.rendered_palette.clone();
         let is_capsule_mode = self.stage == FloatingStage::MiniCapsuleIdle;
 
-        // Track user-resized full-panel dimensions so drag-resizing any edge persists cleanly
-        // on mouse release without overwriting during morph transitions, mode flips, or capsule idle.
-        if !is_capsule_mode && !self.is_morphing_or_locked() && self.window_geom_task.is_none() {
+        // Track user-resized full-panel dimensions strictly while `USER_RESIZE_ARMED` is active
+        // (armed by dragging one of the 8 resize handles) so programmatic slim/dual toggles,
+        // capsule transitions, or settings switches can never overwrite persisted custom sizes.
+        if !is_capsule_mode
+            && !self.is_morphing_or_locked()
+            && USER_RESIZE_ARMED.load(Ordering::Acquire)
+        {
             let observed_h =
                 (f32::from(window.viewport_size().height) - WINDOW_SHADOW_MARGIN * 2.0).round();
-            if observed_h >= AppConfig::WINDOW_HEIGHT_MIN
-                && (observed_h - self.last_observed_visual_height).abs() >= 1.0
-            {
+            if observed_h >= AppConfig::WINDOW_HEIGHT_MIN {
                 let clamped_h = AppConfig::clamp_window_height(observed_h);
-                self.last_observed_visual_height = clamped_h;
-                self.pending_height_persist = Some(clamped_h);
+                if (clamped_h - self.base_height()).abs() >= 1.0
+                    && (clamped_h - self.last_observed_visual_height).abs() >= 1.0
+                {
+                    self.last_observed_visual_height = clamped_h;
+                    self.pending_height_persist = Some(clamped_h);
+                }
             }
 
             let cur_is_slim = self.page == ActivePage::History && self.history.read(cx).is_slim();
             let observed_w =
                 (f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0).round();
-            if cur_is_slim != self.last_observed_width_is_slim {
-                self.last_observed_width_is_slim = cur_is_slim;
-                self.last_observed_visual_width = if cur_is_slim {
-                    self.slim_width()
-                } else {
-                    self.dual_width()
-                };
-                self.pending_width_persist = None;
+            let (configured_w, clamped_w) = if cur_is_slim {
+                (self.slim_width(), AppConfig::clamp_slim_width(observed_w))
             } else {
-                let (min_w, max_w, clamped_w) = if cur_is_slim {
-                    (
-                        AppConfig::SLIM_WIDTH_MIN,
-                        AppConfig::SLIM_WIDTH_MAX,
-                        AppConfig::clamp_slim_width(observed_w),
-                    )
-                } else {
-                    (
-                        AppConfig::DUAL_WIDTH_MIN,
-                        AppConfig::DUAL_WIDTH_MAX,
-                        AppConfig::clamp_dual_width(observed_w),
-                    )
-                };
-                if observed_w >= min_w
-                    && observed_w <= max_w + 4.0
-                    && (clamped_w - self.last_observed_visual_width).abs() >= 1.0
-                {
-                    self.last_observed_visual_width = clamped_w;
-                    self.pending_width_persist = Some((cur_is_slim, clamped_w));
-                }
+                (self.dual_width(), AppConfig::clamp_dual_width(observed_w))
+            };
+            if observed_w >= 80.0
+                && (clamped_w - configured_w).abs() >= 1.0
+                && (cur_is_slim != self.last_observed_width_is_slim
+                    || (clamped_w - self.last_observed_visual_width).abs() >= 1.0)
+            {
+                self.last_observed_width_is_slim = cur_is_slim;
+                self.last_observed_visual_width = clamped_w;
+                self.pending_width_persist = Some((cur_is_slim, clamped_w));
             }
         }
 
@@ -2241,6 +2793,7 @@ impl Render for AppWorkspaceView {
             FloatingStage::MiniCapsuleIdle => {
                 let act = Rc::clone(&self.on_action);
                 render_idle_mini_capsule(
+                    self.capsule_placement.is_horizontal(),
                     capsule_scale,
                     1.0,
                     capsule_pulse_strength,
@@ -2257,11 +2810,25 @@ impl Render for AppWorkspaceView {
                     ),
                 };
                 let content_with_morph = if let Some((m, _)) = morph_sample {
+                    if m.fluid_drawer.is_some() {
+                        div()
+                            .size_full()
+                            .opacity(morph_content_opacity)
+                            .child(base_content)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(m.inner_w))
+                            .h(px(m.inner_h))
+                            .flex_shrink_0()
+                            .opacity(morph_content_opacity)
+                            .child(base_content)
+                            .into_any_element()
+                    }
+                } else if self.locked_shell_hide_content {
                     div()
-                        .w(px(m.inner_w))
-                        .h(px(m.inner_h))
-                        .flex_shrink_0()
-                        .opacity(morph_content_opacity)
+                        .size_full()
+                        .opacity(0.0)
                         .child(base_content)
                         .into_any_element()
                 } else {
@@ -2328,11 +2895,13 @@ impl Render for AppWorkspaceView {
                     this.drag.on_mouse_down(ev.position, window.scale_factor());
                 }),
             )
-            .on_mouse_move(cx.listener(|this, ev, window, _| {
+            .on_mouse_move(cx.listener(|this, ev, window, cx| {
                 if this.drag.on_mouse_move(ev, window)
                     && (this.shell_morph.is_some() || this.hover_open_task.is_some())
                 {
                     let _ = this.cancel_pending_geometry();
+                    this.history
+                        .update(cx, |h, cx| h.set_drawer_transition(None, cx));
                 }
             }))
             .on_mouse_up(
@@ -2446,11 +3015,13 @@ impl Render for AppWorkspaceView {
             .size_full()
             .p(px(WINDOW_SHADOW_MARGIN))
             .bg(gpui_kit::transparent_black())
-            .on_mouse_move(cx.listener(|this, ev, window, _| {
+            .on_mouse_move(cx.listener(|this, ev, window, cx| {
                 if this.drag.on_mouse_move(ev, window)
                     && (this.shell_morph.is_some() || this.hover_open_task.is_some())
                 {
                     let _ = this.cancel_pending_geometry();
+                    this.history
+                        .update(cx, |h, cx| h.set_drawer_transition(None, cx));
                 }
             }))
             .on_mouse_up(
@@ -2537,6 +3108,7 @@ fn resize_handle(
     position(div().id(id).absolute().cursor(cursor))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             reset_blind_drag_click_guard();
+            USER_RESIZE_ARMED.store(true, Ordering::Release);
             cx.stop_propagation();
             #[cfg(target_os = "windows")]
             {
@@ -3796,6 +4368,11 @@ impl ShellController {
         self.last_any_mouse_down = any_mouse_down;
 
         if !any_mouse_down {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |ws, cx| {
+                    ws.commit_user_resize_if_armed(window, cx);
+                });
+            });
             let pending_h = view.update(cx, |ws, _| ws.take_pending_height_persist());
             if let Some(h) = pending_h {
                 self.runtime.persist_window_height(Some(h));
@@ -4275,6 +4852,8 @@ mod tests {
             inner_w: LayoutSpec::WINDOW_SLIM_WIDTH,
             inner_h: LayoutSpec::WINDOW_HEIGHT,
             fade_content: true,
+            fluid_drawer: None,
+            hold_at_start: false,
             glide_window: None,
             completion: MorphCompletion::None,
             started_at: start,
@@ -4313,9 +4892,9 @@ mod tests {
 
     #[test]
     fn free_mid_screen_capsule_expand_and_collapse_preserve_exact_pixel_continuity() {
-        let work = (0, 0, 1920, 1040);
+        let work = ScreenRect::from_tuple((0, 0, 1920, 1040));
         // Free capsule parked near top-right (62px from right edge, outside snap threshold)
-        let cap_rect = (1820, 60, 1858, 118);
+        let cap_rect = ScreenRect::from_tuple((1820, 60, 1858, 118));
         let placement = CapsulePlacement::Free {
             vis_x: 1820,
             vis_y: 60,
@@ -4326,15 +4905,16 @@ mod tests {
         assert_eq!((px_x, px_y), (1228, 12));
         assert_eq!(offset, Some((592, 48)));
         // Initial expand frame renders at px_x + 592 == 1820, px_y + 48 == 60 (0px jump)
-        assert_eq!(px_x + 592, cap_rect.0);
-        assert_eq!(px_y + 48, cap_rect.1);
+        assert_eq!(px_x + 592, cap_rect.left);
+        assert_eq!(px_y + 48, cap_rect.top);
 
         // Collapsing back from (1228, 12, 1908, 432) converges purely in-place with no window glide
         let plan = compute_capsule_collapse_plan(
-            (1228, 12, 1908, 432),
+            ScreenRect::from_tuple((1228, 12, 1908, 432)),
             work,
             placement,
-            (38, 58, 10, 16),
+            10,
+            16,
             1.0,
         );
         assert_eq!((plan.cap_x, plan.cap_y), (1820, 60));
@@ -4344,14 +4924,10 @@ mod tests {
 
     #[test]
     fn distant_panel_glides_smoothly_into_docked_capsule_with_zero_end_jump() {
-        let work = (0, 0, 1920, 1040);
-        let centered_panel = (796, 310, 1124, 730);
-        let placement = CapsulePlacement::Docked {
-            right: true,
-            center_y: None,
-        };
-        let plan =
-            compute_capsule_collapse_plan(centered_panel, work, placement, (38, 58, 10, 16), 1.0);
+        let work = ScreenRect::from_tuple((0, 0, 1920, 1040));
+        let centered_panel = ScreenRect::from_tuple((796, 310, 1124, 730));
+        let placement = CapsulePlacement::default();
+        let plan = compute_capsule_collapse_plan(centered_panel, work, placement, 10, 16, 1.0);
         assert_eq!(plan.cap_x, 1920 - 38 - 10);
         assert!(plan.glide_window.is_some());
         if let Some(((sx, sy), (ex, ey))) = plan.glide_window {
@@ -4495,5 +5071,143 @@ mod tests {
         );
         assert_eq!((tx, ty), (1400, 120));
         assert_eq!((lx, ly), (172.0, 0.0));
+    }
+
+    #[test]
+    fn edge_docked_drawer_expand_and_collapse_preserve_exact_edges_without_bounce() {
+        let work = Some((0, 0, 1920, 1040));
+
+        // 1. Flush against the right monitor edge (0px gap): expands left keeping right edge at 1920
+        // without bouncing inward by 12px or overflowing `from_x + cur_w > target_w`.
+        let flush_right_pre = (1592, 200);
+        let flush_right_exp =
+            compute_drawer_expand_origin(flush_right_pre, 328, 680, 420, work, 12);
+        assert_eq!(flush_right_exp, (1240, 200));
+        assert_eq!(flush_right_exp.0 + 680, 1920);
+        assert_eq!(flush_right_pre.0 - flush_right_exp.0 + 328, 680);
+
+        // Collapsing back from flush-right returns to exact (1592, 200) with zero edge drift.
+        let (rx, ry, rlx, rly) = compute_slim_collapse_target(
+            flush_right_exp,
+            Some(flush_right_exp),
+            Some(flush_right_pre),
+            work,
+            (680, 328, 420, 12),
+            1.0,
+        );
+        assert_eq!((rx, ry), flush_right_pre);
+        assert_eq!((rlx, rly), (352.0, 0.0));
+
+        // 2. Flush against the left and top edges (0px gap): expands purely rightward with 0px origin shift.
+        let flush_tl_pre = (0, 0);
+        let flush_tl_exp = compute_drawer_expand_origin(flush_tl_pre, 328, 680, 420, work, 12);
+        assert_eq!(flush_tl_exp, (0, 0));
+
+        // 3. Flush against the bottom edge (0px gap): vertical origin stays pinned at 620.
+        let flush_bottom_pre = (400, 620);
+        let flush_bottom_exp =
+            compute_drawer_expand_origin(flush_bottom_pre, 328, 680, 420, work, 12);
+        assert_eq!(flush_bottom_exp, (400, 620));
+
+        // 4. Custom remembered widths (slim=400, dual=820) tucked 4px from right edge:
+        // preserves exact right edge at 1916 across both expand and collapse.
+        let custom_pre = (1516, 180);
+        let custom_exp = compute_drawer_expand_origin(custom_pre, 400, 820, 420, work, 12);
+        assert_eq!(custom_exp, (1096, 180));
+        assert_eq!(custom_exp.0 + 820, 1916);
+        let (cx, cy, clx, cly) = compute_slim_collapse_target(
+            custom_exp,
+            Some(custom_exp),
+            Some(custom_pre),
+            work,
+            (820, 400, 420, 12),
+            1.0,
+        );
+        assert_eq!((cx, cy), custom_pre);
+        assert_eq!((clx, cly), (420.0, 0.0));
+
+        // 5. Panel slightly overlapping taskbar bottom edge stays vertically stationary (no vertical
+        // jump or bottom clipping during horizontal drawer toggles).
+        let overlap_bottom_pre = (1592, 650);
+        let overlap_bottom_exp =
+            compute_drawer_expand_origin(overlap_bottom_pre, 328, 680, 420, work, 12);
+        assert_eq!(overlap_bottom_exp, (1240, 650));
+        let (obx, oby, oblx, obly) = compute_slim_collapse_target(
+            overlap_bottom_exp,
+            Some(overlap_bottom_exp),
+            Some(overlap_bottom_pre),
+            work,
+            (680, 328, 420, 12),
+            1.0,
+        );
+        assert_eq!((obx, oby), overlap_bottom_pre);
+        assert_eq!((oblx, obly), (352.0, 0.0));
+
+        // 6. Negative-coordinate left monitor at 150% DPI: flush-right edge at x = 0 stays exact.
+        let neg_work = Some((-2880, 0, 0, 1560));
+        let neg_pre = (-492, 300); // 328 * 1.5 = 492px, right edge flush at 0
+        let neg_exp = compute_drawer_expand_origin(neg_pre, 492, 1020, 630, neg_work, 18);
+        assert_eq!(neg_exp, (-1020, 300));
+        assert_eq!(neg_exp.0 + 1020, 0);
+        let (nx, ny, nlx, nly) = compute_slim_collapse_target(
+            neg_exp,
+            Some(neg_exp),
+            Some(neg_pre),
+            neg_work,
+            (1020, 492, 630, 18),
+            1.5,
+        );
+        assert_eq!((nx, ny), neg_pre);
+        assert!((nlx - 352.0).abs() < 0.01);
+        assert_eq!(nly, 0.0);
+    }
+
+    #[test]
+    fn shell_morph_hold_at_start_pins_first_frame_until_released() {
+        let start = Instant::now();
+        let mut morph = ShellMorphAnim {
+            from_x: 352.0,
+            from_y: 0.0,
+            from_w: 328.0,
+            from_h: 420.0,
+            from_r: LayoutSpec::WINDOW_RADIUS,
+            to_x: 0.0,
+            to_y: 0.0,
+            to_w: 680.0,
+            to_h: 420.0,
+            to_r: LayoutSpec::WINDOW_RADIUS,
+            inner_w: 680.0,
+            inner_h: 420.0,
+            fade_content: false,
+            fluid_drawer: None,
+            hold_at_start: true,
+            glide_window: None,
+            completion: MorphCompletion::None,
+            started_at: start,
+            duration_ms: MotionSpec::DRAWER_EXPAND_MS,
+        };
+
+        // Even 500ms later, `hold_at_start = true` pins progress strictly at 0.0 for zero-tear pre-paint.
+        let held = morph.sample(start + Duration::from_millis(500));
+        assert_eq!(
+            held,
+            (
+                352.0,
+                0.0,
+                328.0,
+                420.0,
+                LayoutSpec::WINDOW_RADIUS,
+                0.0,
+                false
+            )
+        );
+
+        // Once released, animation runs smoothly from start to target.
+        morph.hold_at_start = false;
+        let finished = morph.sample(start + Duration::from_millis(500));
+        assert_eq!(
+            finished,
+            (0.0, 0.0, 680.0, 420.0, LayoutSpec::WINDOW_RADIUS, 1.0, true)
+        );
     }
 }

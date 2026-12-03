@@ -34,7 +34,7 @@ use crate::icons::{
 use crate::shell::hover_preview_popup::HoverPreviewContent;
 use crate::state::AppRuntime;
 use crate::theme::{
-    ThemePalette, extract_color_swatch_hsla, mono_font_family, sync_component_theme,
+    ThemePalette, extract_color_swatch_hsla, lerp_f32, mono_font_family, sync_component_theme,
     ui_font_family, ui_weight_bold,
 };
 use crate::vault::{
@@ -173,6 +173,61 @@ pub(crate) fn next_hover_state(
     }
 }
 
+/// Continuous visual interpolation state while morphing between slim (`open = 0.0`)
+/// and dual-pane (`open = 1.0`) layouts inside the floating shell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawerTransitionVisual {
+    /// Eased openness factor in `[0.0, 1.0]`: `0.0` matches slim pixel-for-pixel,
+    /// `1.0` matches dual-pane pixel-for-pixel.
+    pub open: f32,
+    /// Current outer shell logical width for this animation frame.
+    pub current_w: f32,
+    /// Slim baseline logical width (`open = 0.0`).
+    pub slim_w: f32,
+    /// Dual-pane target logical width (`open = 1.0`).
+    pub dual_w: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DrawerLayoutMetrics {
+    body_px: f32,
+    body_gap: f32,
+    left_w: f32,
+    right_viewport_w: f32,
+    target_right_w: f32,
+    right_opacity: f32,
+    right_slide_x: f32,
+    extra_chrome_opacity: f32,
+    show_right_drawer: bool,
+}
+
+fn compute_drawer_layout(dt: DrawerTransitionVisual, left_list_width: f32) -> DrawerLayoutMetrics {
+    let open = dt.open.clamp(0.0, 1.0);
+    let body_px = lerp_f32(8.0, 10.0, open);
+    let body_gap = lerp_f32(0.0, 10.0, open);
+    let slim_inner_w = (dt.slim_w - 16.0).max(120.0);
+    let avail_w = (dt.current_w - body_px * 2.0).max(120.0);
+    let left_w = lerp_f32(slim_inner_w, left_list_width, open).min(avail_w);
+    let right_viewport_w = (avail_w - left_w - body_gap).max(0.0);
+    let target_right_w = (dt.dual_w - 20.0 - left_list_width - 10.0).max(160.0);
+    let right_opacity = ((open - 0.10) / 0.72).clamp(0.0, 1.0);
+    let right_slide_x = (1.0 - open) * 14.0;
+    let extra_chrome_opacity = ((open - 0.35) / 0.55).clamp(0.0, 1.0);
+    let show_right_drawer = open > 0.005 && right_viewport_w > 1.0;
+
+    DrawerLayoutMetrics {
+        body_px,
+        body_gap,
+        left_w,
+        right_viewport_w,
+        target_right_w,
+        right_opacity,
+        right_slide_x,
+        extra_chrome_opacity,
+        show_right_drawer,
+    }
+}
+
 /// Primary clipboard & account-vault panel rendering both the 680x420 dual-pane layout
 /// and the 328x420 slim single-column mode with 180ms VSync-driven smooth collapse animation,
 /// unified single hover-sticky highlight, hover-to-switch tabs, instant image preview, and context menus.
@@ -196,6 +251,7 @@ pub struct HistoryPanel {
 
     palette: ThemePalette,
     is_slim: bool,
+    drawer_transition: Option<DrawerTransitionVisual>,
     window_pinned: bool,
 
     active_tab: FilterTab,
@@ -322,6 +378,7 @@ impl HistoryPanel {
                 .with_uniform_item_height(px(cfg.scaled_list_row_stride())),
             palette,
             is_slim,
+            drawer_transition: None,
             window_pinned: false,
             active_tab: FilterTab::All,
             hover_tab_task: None,
@@ -352,6 +409,18 @@ impl HistoryPanel {
 
     pub fn is_slim(&self) -> bool {
         self.is_slim
+    }
+
+    /// Updates the continuous slim <-> dual drawer transition visual state driven by the shell.
+    pub fn set_drawer_transition(
+        &mut self,
+        transition: Option<DrawerTransitionVisual>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.drawer_transition != transition {
+            self.drawer_transition = transition;
+            cx.notify();
+        }
     }
 
     pub fn set_window_pinned(&mut self, pinned: bool, cx: &mut Context<'_, Self>) {
@@ -1559,7 +1628,20 @@ impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
-        let slim_visual = self.is_slim;
+        let drawer_open = self
+            .drawer_transition
+            .map_or(if self.is_slim { 0.0 } else { 1.0 }, |dt| {
+                dt.open.clamp(0.0, 1.0)
+            });
+        let left_list_width = cfg.scaled_left_list_width();
+        let drawer_layout = self
+            .drawer_transition
+            .map(|dt| compute_drawer_layout(dt, left_list_width));
+        let slim_visual = if self.drawer_transition.is_some() {
+            drawer_open < 0.5
+        } else {
+            self.is_slim
+        };
         let is_accounts = self.active_tab == FilterTab::Accounts;
 
         if !slim_visual
@@ -1616,15 +1698,14 @@ impl Render for HistoryPanel {
             }
         }
 
-        let tabs = if slim_visual {
-            FilterTab::ALL_SLIM
-        } else {
-            FilterTab::ALL_FULL
-        };
-
-        let show_right = !self.is_slim;
-        let show_slim_locked_vault = slim_visual && is_accounts && !vault_unlocked;
-        let body_gap = if show_right { 10.0 } else { 0.0 };
+        let show_right = drawer_layout.map_or(!self.is_slim, |l| l.show_right_drawer);
+        let show_slim_locked_vault = !show_right && slim_visual && is_accounts && !vault_unlocked;
+        let body_px = drawer_layout.map_or(if slim_visual { 8.0 } else { 10.0 }, |l| l.body_px);
+        let body_gap = drawer_layout.map_or(if show_right { 10.0 } else { 0.0 }, |l| l.body_gap);
+        let extra_chrome_opacity = drawer_layout.map_or(if slim_visual { 0.0 } else { 1.0 }, |l| {
+            l.extra_chrome_opacity
+        });
+        let show_extra_chrome = extra_chrome_opacity > 0.01;
 
         let count_text = if is_accounts {
             t!("vault.count_entries", count = self.total_count).to_string()
@@ -1646,7 +1727,6 @@ impl Render for HistoryPanel {
         let groups_for_list = self.groups.clone();
         let search_query_for_list = self.search_query.clone();
         let ui_scale = cfg.ui_scale_factor();
-        let left_list_width = cfg.scaled_left_list_width();
         let list_palette = palette.clone();
         let list_weak = cx.weak_entity();
         let window_pinned = self.window_pinned;
@@ -1722,11 +1802,11 @@ impl Render for HistoryPanel {
                     .w_full()
                     .pt(px(10.0))
                     .pb(px(6.0))
-                    .pl(px(if slim_visual { 10.0 } else { 14.0 }))
-                    .pr(px(if slim_visual { 10.0 } else { 12.0 }))
+                    .pl(px(lerp_f32(10.0, 14.0, drawer_open)))
+                    .pr(px(lerp_f32(10.0, 12.0, drawer_open)))
                     .flex()
                     .items_center()
-                    .gap(px(if slim_visual { 6.0 } else { 8.0 }))
+                    .gap(px(lerp_f32(6.0, 8.0, drawer_open)))
                     .child(
                         div()
                             .flex_1()
@@ -1740,7 +1820,7 @@ impl Render for HistoryPanel {
                             .gap(px(7.0))
                             .child(app_icon(
                                 AppIcon::Search,
-                                spx(ui_scale, if slim_visual { 12.0 } else { 13.0 }),
+                                spx(ui_scale, lerp_f32(12.0, 13.0, drawer_open)),
                                 palette.text_muted,
                             ))
                             .child(
@@ -1765,7 +1845,7 @@ impl Render for HistoryPanel {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(if slim_visual { 2.0 } else { 4.0 }))
+                            .gap(px(lerp_f32(2.0, 4.0, drawer_open)))
                             .flex_shrink_0()
                             .when(is_accounts, |el| {
                                 el.child(clean_topbar_icon_btn(
@@ -1774,7 +1854,7 @@ impl Render for HistoryPanel {
                                     palette.accent_blue,
                                     Some(palette.accent_blue_soft),
                                     &palette,
-                                    slim_visual,
+                                    drawer_open,
                                     cx.listener(|this, _, window, cx| {
                                         if this.is_slim {
                                             this.toggle_compact(window, cx);
@@ -1800,14 +1880,14 @@ impl Render for HistoryPanel {
                                 "btn-pin-window",
                                 window_pinned,
                                 &palette,
-                                slim_visual,
+                                drawer_open,
                                 cx.listener(|this, _, _, _| {
                                     (this.on_request)(PanelRequest::ToggleWindowPin);
                                 }),
                             ))
                             .child(clean_topbar_icon_btn(
                                 "btn-compact",
-                                if self.is_slim {
+                                if slim_visual {
                                     AppIcon::ExpandSidebar
                                 } else {
                                     AppIcon::CollapseSidebar
@@ -1815,7 +1895,7 @@ impl Render for HistoryPanel {
                                 palette.text_secondary,
                                 None,
                                 &palette,
-                                slim_visual,
+                                drawer_open,
                                 cx.listener(|this, _, window, cx| {
                                     this.toggle_compact(window, cx);
                                 }),
@@ -1825,7 +1905,7 @@ impl Render for HistoryPanel {
                                     "btn-settings",
                                     has_update_badge,
                                     &palette,
-                                    slim_visual,
+                                    drawer_open,
                                     cx.listener(|this, _, _, _| {
                                         if this.runtime.update_status().has_actionable_update() {
                                             (this.on_request)(PanelRequest::OpenSettingsAbout);
@@ -1841,20 +1921,21 @@ impl Render for HistoryPanel {
                                 palette.text_secondary,
                                 None,
                                 &palette,
-                                slim_visual,
+                                drawer_open,
                                 cx.listener(|this, _, _, _| {
                                     (this.on_request)(PanelRequest::HideWindow);
                                 }),
                             )),
                     ),
             )
-            // 2. 6-Tab Filter Strip
+            // 2. Filter Strip (slim tabs stay rock-steady; dual-only tabs & group count fade cleanly)
             .child(
                 div()
                     .w_full()
+                    .overflow_hidden()
                     .pt(px(2.0))
-                    .pb(px(if slim_visual { 6.0 } else { 8.0 }))
-                    .px(px(if slim_visual { 10.0 } else { 14.0 }))
+                    .pb(px(lerp_f32(6.0, 8.0, drawer_open)))
+                    .px(px(lerp_f32(10.0, 14.0, drawer_open)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1862,80 +1943,98 @@ impl Render for HistoryPanel {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(if slim_visual { 2.0 } else { 4.0 }))
-                            .children(tabs.iter().copied().map(|tab| {
+                            .flex_shrink_0()
+                            .gap(px(lerp_f32(2.0, 4.0, drawer_open)))
+                            .children(FilterTab::ALL_FULL.iter().copied().filter_map(|tab| {
+                                let is_extra_tab = !FilterTab::ALL_SLIM.contains(&tab);
+                                if is_extra_tab && !show_extra_chrome {
+                                    return None;
+                                }
                                 let active = self.active_tab == tab;
                                 let label = t!(tab.i18n_key()).to_string();
+                                let tab_opacity = if is_extra_tab {
+                                    extra_chrome_opacity
+                                } else {
+                                    1.0
+                                };
 
-                                div()
-                                    .id(SharedString::from(format!("tab-{}", tab.i18n_key())))
-                                    .cursor_pointer()
-                                    .px(px(if slim_visual { 8.0 } else { 9.0 }))
-                                    .py(px(3.0))
-                                    .rounded(px(7.0))
-                                    .bg(if active {
-                                        palette.bg_selected
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(spx(ui_scale, 11.0)))
-                                    .line_height(px(spx(ui_scale, 14.0)))
-                                    .font_weight(if active {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if active {
-                                        palette.accent_blue
-                                    } else {
-                                        palette.text_muted
-                                    })
-                                    .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
-                                        if !*entered {
-                                            this.hover_tab_task = None;
-                                            return;
-                                        }
-                                        if !is_blind_dragging()
-                                            && this.active_tab != tab
-                                            && !this.is_editing_inline()
-                                        {
-                                            this.hover_tab_task =
-                                                Some(cx.spawn(async move |weak, cx| {
-                                                    cx.background_executor()
-                                                        .timer(Duration::from_millis(
-                                                            TAB_HOVER_DWELL_MS,
-                                                        ))
-                                                        .await;
-                                                    let _ = weak.update(cx, |panel, cx| {
-                                                        if !is_blind_dragging()
-                                                            && !panel.is_editing_inline()
-                                                        {
-                                                            panel.switch_filter_tab(tab, cx);
-                                                        }
-                                                    });
-                                                }));
-                                        }
-                                    }))
-                                    .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                        reset_blind_drag_click_guard();
-                                    })
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if !is_blind_dragging() && !was_blind_drag_consumed() {
-                                                this.hover_tab_task = None;
-                                                this.switch_filter_tab(tab, cx);
-                                            }
-                                        }),
-                                    )
-                                    .child(label)
+                                Some(
+                                    div()
+                                        .id(SharedString::from(format!("tab-{}", tab.i18n_key())))
+                                        .cursor_pointer()
+                                        .px(px(lerp_f32(8.0, 9.0, drawer_open)))
+                                        .py(px(3.0))
+                                        .rounded(px(7.0))
+                                        .opacity(tab_opacity)
+                                        .bg(if active {
+                                            palette.bg_selected
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(spx(ui_scale, 11.0)))
+                                        .line_height(px(spx(ui_scale, 14.0)))
+                                        .font_weight(if active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active {
+                                            palette.accent_blue
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .on_hover(cx.listener(
+                                            move |this, entered: &bool, _, cx| {
+                                                if !*entered {
+                                                    this.hover_tab_task = None;
+                                                    return;
+                                                }
+                                                if !is_blind_dragging()
+                                                    && this.active_tab != tab
+                                                    && !this.is_editing_inline()
+                                                {
+                                                    this.hover_tab_task =
+                                                        Some(cx.spawn(async move |weak, cx| {
+                                                            cx.background_executor()
+                                                                .timer(Duration::from_millis(
+                                                                    TAB_HOVER_DWELL_MS,
+                                                                ))
+                                                                .await;
+                                                            let _ = weak.update(cx, |panel, cx| {
+                                                                if !is_blind_dragging()
+                                                                    && !panel.is_editing_inline()
+                                                                {
+                                                                    panel
+                                                                        .switch_filter_tab(tab, cx);
+                                                                }
+                                                            });
+                                                        }));
+                                                }
+                                            },
+                                        ))
+                                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                            reset_blind_drag_click_guard();
+                                        })
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !is_blind_dragging()
+                                                    && !was_blind_drag_consumed()
+                                                {
+                                                    this.hover_tab_task = None;
+                                                    this.switch_filter_tab(tab, cx);
+                                                }
+                                            }),
+                                        )
+                                        .child(label),
+                                )
                             })),
                     )
                     .child(div().id("filter-drag-spacer").flex_1().h_full())
-                    .when(!slim_visual, |el| {
+                    .when(show_extra_chrome, |el| {
                         let active_group_name = self.active_group.and_then(|gid| {
                             self.groups
                                 .iter()
@@ -1951,6 +2050,7 @@ impl Render for HistoryPanel {
                         el.child(
                             div()
                                 .flex_shrink_0()
+                                .opacity(extra_chrome_opacity)
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
@@ -2187,13 +2287,20 @@ impl Render for HistoryPanel {
                     .min_h_0()
                     .w_full()
                     .pb(px(6.0))
-                    .px(px(if slim_visual { 8.0 } else { 10.0 }))
+                    .px(px(body_px))
                     .flex()
                     .gap(px(body_gap))
                     .child(
                         div()
-                            .when(show_right, |el| el.w(px(left_list_width)).flex_shrink_0())
-                            .when(!show_right, |el| el.flex_1().min_w_0())
+                            .when_some(drawer_layout, |el, layout| {
+                                el.w(px(layout.left_w)).flex_shrink_0()
+                            })
+                            .when(drawer_layout.is_none() && show_right, |el| {
+                                el.w(px(left_list_width)).flex_shrink_0()
+                            })
+                            .when(drawer_layout.is_none() && !show_right, |el| {
+                                el.flex_1().min_w_0()
+                            })
                             .h_full()
                             .overflow_hidden()
                             .child(if show_slim_locked_vault {
@@ -2388,14 +2495,36 @@ impl Render for HistoryPanel {
                             }),
                     )
                     .when(show_right, |el| {
-                        el.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .overflow_hidden()
-                                .when_some(right_pane, |d, pane| d.child(pane)),
-                        )
+                        if let Some(layout) = drawer_layout {
+                            el.child(
+                                div()
+                                    .w(px(layout.right_viewport_w))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .when_some(right_pane, |d, pane| {
+                                        d.child(
+                                            div()
+                                                .relative()
+                                                .left(px(layout.right_slide_x))
+                                                .w(px(layout.target_right_w))
+                                                .h_full()
+                                                .flex_shrink_0()
+                                                .opacity(layout.right_opacity)
+                                                .child(pane),
+                                        )
+                                    }),
+                            )
+                        } else {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .when_some(right_pane, |d, pane| d.child(pane)),
+                            )
+                        }
                     }),
             )
             // 4. Compact Status Footer
@@ -2405,7 +2534,7 @@ impl Render for HistoryPanel {
                     .w_full()
                     .pt(px(2.0))
                     .pb(px(8.0))
-                    .px(px(if slim_visual { 12.0 } else { 14.0 }))
+                    .px(px(lerp_f32(12.0, 14.0, drawer_open)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4191,11 +4320,11 @@ fn pin_window_topbar_btn(
     id: &'static str,
     pinned: bool,
     palette: &ThemePalette,
-    slim: bool,
+    drawer_open: f32,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let box_sz = if slim { 24.0 } else { 26.0 };
-    let ic_sz = if slim { 12.0 } else { 13.0 };
+    let box_sz = lerp_f32(24.0, 26.0, drawer_open);
+    let ic_sz = lerp_f32(12.0, 13.0, drawer_open);
     let fg = if pinned {
         palette.accent_blue
     } else {
@@ -4233,11 +4362,11 @@ fn settings_topbar_icon_btn(
     id: &'static str,
     show_update_dot: bool,
     palette: &ThemePalette,
-    slim: bool,
+    drawer_open: f32,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let box_sz = if slim { 24.0 } else { 26.0 };
-    let ic_sz = if slim { 12.0 } else { 13.0 };
+    let box_sz = lerp_f32(24.0, 26.0, drawer_open);
+    let ic_sz = lerp_f32(12.0, 13.0, drawer_open);
     div()
         .id(id)
         .relative()
@@ -4278,11 +4407,11 @@ fn clean_topbar_icon_btn(
     fg: gpui_kit::Hsla,
     bg_opt: Option<gpui_kit::Hsla>,
     palette: &ThemePalette,
-    slim: bool,
+    drawer_open: f32,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let box_sz = if slim { 24.0 } else { 26.0 };
-    let ic_sz = if slim { 12.0 } else { 13.0 };
+    let box_sz = lerp_f32(24.0, 26.0, drawer_open);
+    let ic_sz = lerp_f32(12.0, 13.0, drawer_open);
     div()
         .id(id)
         .cursor_pointer()
@@ -4741,5 +4870,80 @@ mod tests {
         assert!(should_activate_pressed_clip(Some(a), a));
         assert!(!should_activate_pressed_clip(Some(a), b));
         assert!(!should_activate_pressed_clip(None, a));
+    }
+
+    #[test]
+    fn fluid_drawer_layout_matches_exact_slim_and_dual_endpoints_without_overflow() {
+        let left_list_w = 246.0;
+        let slim_w = 328.0;
+        let dual_w = 680.0;
+
+        // `open = 0.0` must match static slim panel pixel-for-pixel.
+        let at_slim = compute_drawer_layout(
+            DrawerTransitionVisual {
+                open: 0.0,
+                current_w: slim_w,
+                slim_w,
+                dual_w,
+            },
+            left_list_w,
+        );
+        assert!(!at_slim.show_right_drawer);
+        assert_eq!(at_slim.body_px, 8.0);
+        assert_eq!(at_slim.body_gap, 0.0);
+        assert_eq!(at_slim.left_w, slim_w - 16.0);
+        assert_eq!(at_slim.right_viewport_w, 0.0);
+        assert_eq!(at_slim.extra_chrome_opacity, 0.0);
+
+        // Midpoint reveals the preview drawer cleanly inside `current_w` without overflow.
+        let mid_w = 504.0;
+        let at_mid = compute_drawer_layout(
+            DrawerTransitionVisual {
+                open: 0.5,
+                current_w: mid_w,
+                slim_w,
+                dual_w,
+            },
+            left_list_w,
+        );
+        assert!(at_mid.show_right_drawer);
+        assert!(at_mid.right_opacity > 0.0 && at_mid.right_opacity < 1.0);
+        let used = at_mid.body_px * 2.0 + at_mid.left_w + at_mid.body_gap + at_mid.right_viewport_w;
+        assert!((used - mid_w).abs() < 0.01);
+
+        // `open = 1.0` must match static dual panel pixel-for-pixel.
+        let at_dual = compute_drawer_layout(
+            DrawerTransitionVisual {
+                open: 1.0,
+                current_w: dual_w,
+                slim_w,
+                dual_w,
+            },
+            left_list_w,
+        );
+        assert!(at_dual.show_right_drawer);
+        assert_eq!(at_dual.body_px, 10.0);
+        assert_eq!(at_dual.body_gap, 10.0);
+        assert_eq!(at_dual.left_w, left_list_w);
+        assert_eq!(at_dual.right_viewport_w, at_dual.target_right_w);
+        assert_eq!(at_dual.right_opacity, 1.0);
+        assert_eq!(at_dual.right_slide_x, 0.0);
+        assert_eq!(at_dual.extra_chrome_opacity, 1.0);
+
+        // Edge case: user manually widened slim past dual (600 > 560) must never overflow.
+        let wide_slim = compute_drawer_layout(
+            DrawerTransitionVisual {
+                open: 0.5,
+                current_w: 580.0,
+                slim_w: 600.0,
+                dual_w: 560.0,
+            },
+            left_list_w,
+        );
+        let wide_used = wide_slim.body_px * 2.0
+            + wide_slim.left_w
+            + wide_slim.body_gap
+            + wide_slim.right_viewport_w;
+        assert!(wide_used <= 580.01);
     }
 }

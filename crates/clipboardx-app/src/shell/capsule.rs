@@ -11,9 +11,13 @@ use crate::icons::{
 };
 use crate::theme::ThemePalette;
 
-/// Logical dimensions for the vertical pill mini-capsule (`38x58`, `r = 999`).
+/// Logical dimensions for the vertical pill mini-capsule (`38x58`, `r = 999`) docked left/right.
 pub const CAPSULE_IDLE_WIDTH: f32 = 38.0;
 pub const CAPSULE_IDLE_HEIGHT: f32 = 58.0;
+
+/// Logical dimensions for the horizontal pill mini-capsule (`58x38`, `r = 999`) docked at top.
+pub const CAPSULE_TOP_WIDTH: f32 = 58.0;
+pub const CAPSULE_TOP_HEIGHT: f32 = 38.0;
 
 /// Duration of the capture-confirmation pulse feedback after a new clip arrives.
 pub const CAPSULE_PULSE_MS: f32 = 650.0;
@@ -362,9 +366,11 @@ pub fn capsule_liquid_glass_style(
     }
 }
 
-/// Renders the `38x58` liquid optical glass mini-capsule with top specular sheen arc,
-/// layered ClipboardX brand mark, hover spring scaling, blind-drag guard, and pulse dot.
+/// Renders the liquid optical glass mini-capsule (`38x58` vertical or `58x38` top-docked
+/// horizontal) with top specular sheen arc, layered ClipboardX brand mark, hover spring scaling,
+/// blind-drag guard, and pulse dot.
 pub fn render_idle_mini_capsule(
+    is_horizontal: bool,
     icon_scale: f32,
     icon_opacity: f32,
     pulse_strength: f32,
@@ -373,6 +379,11 @@ pub fn render_idle_mini_capsule(
 ) -> AnyElement {
     let icon_sz = (24.0 * icon_scale).clamp(18.0, 28.0);
     let pulse = pulse_strength.clamp(0.0, 1.0);
+    let (sheen_left, sheen_w, sheen_h) = if is_horizontal {
+        (7.0, 44.0, 13.0)
+    } else {
+        (5.5, 27.0, 17.0)
+    };
     let sheen_top_alpha = if palette.is_dark { 0.18 } else { 0.65 };
     let sheen_bg = linear_gradient(
         180.0,
@@ -411,9 +422,9 @@ pub fn render_idle_mini_capsule(
             div()
                 .absolute()
                 .top(px(2.0))
-                .left(px(5.5))
-                .w(px(27.0))
-                .h(px(17.0))
+                .left(px(sheen_left))
+                .w(px(sheen_w))
+                .h(px(sheen_h))
                 .rounded(px(999.0))
                 .bg(sheen_bg),
         )
@@ -426,28 +437,40 @@ pub fn render_idle_mini_capsule(
                 .child(brand_capsule_mark(icon_sz, palette.is_dark)),
         )
         .when(pulse > 0.02, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .bottom(px(6.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .size(px(4.5))
-                            .rounded(px(999.0))
-                            .bg(pulse_dot_color)
-                            .shadow(vec![BoxShadow {
-                                color: pulse_glow_color,
-                                offset: point(px(0.0), px(0.0)),
-                                blur_radius: px(4.0),
-                                spread_radius: px(0.0),
-                                inset: false,
-                            }]),
-                    ),
-            )
+            let dot = div()
+                .size(px(4.5))
+                .rounded(px(999.0))
+                .bg(pulse_dot_color)
+                .shadow(vec![BoxShadow {
+                    color: pulse_glow_color,
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(4.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }]);
+            if is_horizontal {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(6.5))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(dot),
+                )
+            } else {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(6.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(dot),
+                )
+            }
         })
         .into_any_element()
 }

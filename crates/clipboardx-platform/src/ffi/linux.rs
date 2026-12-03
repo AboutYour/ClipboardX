@@ -134,14 +134,6 @@ impl PlatformFfi for LinuxFfi {
         false
     }
 
-    fn snap_capsule_after_drag(
-        phys_margin: i32,
-        snap_threshold_phys: i32,
-    ) -> Option<(i32, i32, Option<bool>)> {
-        let _ = (phys_margin, snap_threshold_phys);
-        None
-    }
-
     fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
         None
     }
@@ -159,6 +151,29 @@ impl PlatformFfi for LinuxFfi {
     ) -> bool {
         let _ = (phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h, topmost);
         false
+    }
+
+    fn flush_own_window_paint() {}
+
+    fn begin_atomic_window_transition(
+        phys_vis_x: i32,
+        phys_vis_y: i32,
+        phys_vis_w: i32,
+        phys_vis_h: i32,
+        flush_before_capture: bool,
+    ) -> bool {
+        let _ = (
+            phys_vis_x,
+            phys_vis_y,
+            phys_vis_w,
+            phys_vis_h,
+            flush_before_capture,
+        );
+        false
+    }
+
+    fn finish_atomic_window_transition(wait_vsync: bool) {
+        let _ = wait_vsync;
     }
 
     fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
