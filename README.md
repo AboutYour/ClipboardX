@@ -43,10 +43,12 @@
 ## Core Features
 
 - **Native Rust + GPUI Low Memory Footprint**: Pure native GPU-accelerated rendering with measured Private Working Set around **2.2 MB** in standby capsule mode and **< 20 MB** peak across active multi-window interactions.
-- **Floating Panel ↔ Liquid Frosted Capsule**: Automatically glides into a `38×58` edge-docked glass capsule on blur, pulses softly on every new copy, pops back on hover, and supports edge-snapping drag; press `Ctrl + \` for `180ms` dual (`680×420`) ↔ compact (`328×420`) morphing across Light and Night borderless themes.
-- **Smart Hybrid Hotkey & Direct Paste**: `Alt + V` (`Cmd + Shift + V` on macOS) taps to toggle and holds to peek; click or press `Enter` to paste straight into your previous window, or hit `Ctrl + 1~9` for instant top-9 paste.
-- **Sub-Millisecond Search & Smart Previews**: Combines FTS5 full-text, Chinese Pinyin, fuzzy, regex (`/pattern/`), and prefix filters (`type:image`, `app:chrome`); renders dedicated previews for code, JSON, JWT, colors (WCAG / OKLCH), cleaned URLs, and offline native OCR.
-- **Dual-DB Encryption & Account Vault**: Isolated `history.db` and `vault.db` secured with SQLCipher, OS keyring envelope keys, and `XChaCha20-Poly1305` blobs; supports `User → Tab → Pass → Enter` sequential auto-fill with automatic clipboard restoration, password-manager blacklisting, and 100% offline zero-telemetry operation.
+- **Floating Panel ↔ Liquid Frosted Capsule & Custom Popup Position**: Automatically glides into a `38×58` edge-docked glass capsule on blur, pulses softly on every new copy, pops back on hover, and supports edge-snapping drag; choose between **Auto Edge**, **Follow Cursor**, or **Remember Last Position** when summoning, and press `Ctrl + \` for `180ms` dual (`680×420`) ↔ compact (`328×420`) morphing.
+- **Desktop Stickers (Pin to Screen)**: Pin any screenshot, text/code snippet, file list, or color swatch onto your desktop in independent borderless always-on-top floating windows (`Ctrl + T`, right-click menu, or preview button); supports drag-anywhere, wheel zoom (`50%–250%`), `Ctrl + Wheel` opacity (`30%–100%`), one-click copy/OCR, and configurable double-click close & default opacity.
+- **Global Proportional UI Scale & Custom Palette**: Customize global UI scaling (`90%–150%` in 5% steps) so window geometry, fonts, row heights, and spacing scale together cleanly on HiDPI displays; pick any custom `#HEX` **Panel Surface** and **Accent Color** (plus curated low-saturation presets) with automatic WCAG contrast protection and 4-level borderless tonal derivation.
+- **Smart Hybrid Hotkey & Direct Paste**: `Alt + V` (`Cmd + Shift + V` on macOS, plus optional Windows `Win + V` override) taps to toggle and holds to peek with OS auto-repeat suppression; click or press `Enter` to paste straight into your previous window, or hit `Ctrl + 1~9` for instant top-9 paste.
+- **Sub-Millisecond Search & Smart Previews**: Combines FTS5 full-text, Chinese Pinyin, fuzzy, regex (`/pattern/`), and prefix filters (`type:image`, `app:chrome`); renders dedicated previews for code, JSON, JWT, colors (WCAG / OKLCH), cleaned URLs, and offline native/plugin OCR (supports WinRT, macOS Vision, RapidOCR ONNX / PP-OCRv4 & custom offline packages).
+- **Dual-DB Encryption, Account Vault & Ditto Migration**: Isolated `history.db` and `vault.db` secured with SQLCipher, OS keyring envelope keys, and `XChaCha20-Poly1305` blobs; supports `User → Tab → Pass → Enter` sequential auto-fill with automatic clipboard restoration, password-manager blacklisting, **Never Prune / Unlimited** retention, one-click read-only **Ditto (`Ditto.db`)** migration, `.cbx` encrypted backup, native Linux Wayland support, and 100% offline zero-telemetry operation.
 
 ---
 
@@ -60,7 +62,8 @@
 | `Enter` / Left-Click | Direct paste into previous window (**Auto-Fill** in Vault) |
 | `Shift + Enter` | Paste plain text (or password only in Vault) |
 | `Ctrl + 1` – `Ctrl + 9` | Direct-paste item #1 – #9 immediately |
-| `Esc` | Clear search query, press again to collapse to capsule/tray |
+| `Ctrl + T` (`Cmd + T` on macOS) | Pin selected item to screen as an always-on-top desktop sticker |
+| `Esc` | Clear search query, press again to collapse to capsule/tray (or close active sticker) |
 
 ---
 

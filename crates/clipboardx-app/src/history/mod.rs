@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 use clipboardx_core::inspector::parse_data_image_uri;
 use clipboardx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, FilterTab, Group, GroupId,
-    LayoutSpec, PlatformBridge, SmartSubtype, UiFontScale, VaultEntry, VaultEntryId,
-    VaultUnlockPolicy,
+    LayoutSpec, PlatformBridge, SmartSubtype, VaultEntry, VaultEntryId, VaultUnlockPolicy,
 };
 use clipboardx_platform::{AutofillAction, open_external_url, reveal_file_in_os};
 use gpui_kit::assets::IconName;
@@ -33,8 +32,8 @@ use crate::icons::{
 use crate::shell::hover_preview_popup::HoverPreviewContent;
 use crate::state::AppRuntime;
 use crate::theme::{
-    ThemePalette, extract_color_swatch_hsla, mono_font_family, resolve_theme_id,
-    sync_component_theme, ui_font_family, ui_weight_bold,
+    ThemePalette, extract_color_swatch_hsla, mono_font_family, sync_component_theme,
+    ui_font_family, ui_weight_bold,
 };
 use crate::vault::{
     RowContextMenuCb, RowHoverCb, RowIndexCb, VaultCallbacks, VaultPaneProps, VaultRowActions,
@@ -43,10 +42,30 @@ use crate::vault::{
 
 const WARM_THUMB_BATCH: usize = 2;
 const TAB_HOVER_DWELL_MS: u64 = 55;
-const DUAL_LEFT_LIST_WIDTH: f32 = LayoutSpec::LEFT_LIST_WIDTH;
 const SLIM_LIST_TOP_LOGICAL_Y: f32 = 70.0;
 const INITIAL_FETCH_LIMIT: usize = 120;
 const MAX_FETCH_LIMIT: usize = 2400;
+
+#[inline]
+fn spx(ui_scale: f32, base: f32) -> f32 {
+    ((base * ui_scale) * 2.0).round() / 2.0
+}
+
+/// Extracts the lower-case main trigger key token from a shortcut string (e.g. `"Alt+V"` -> `"v"`).
+pub(crate) fn extract_hotkey_main_key_lower(spec: &str) -> Option<String> {
+    let mut main_tok: Option<String> = None;
+    for part in spec.split('+') {
+        let trimmed = part.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed.as_str() {
+            "alt" | "option" | "ctrl" | "control" | "shift" | "win" | "super" | "cmd" | "meta" => {}
+            _ => main_tok = Some(trimmed),
+        }
+    }
+    main_tok
+}
 
 /// Target item kind for the slim-mode external hover preview popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +93,7 @@ pub enum PanelRequest {
     OpenSettingsAbout,
     ToggleCompact,
     ToggleWindowPin,
+    PinToScreen(ClipItemId),
     HoverPreview(Option<HoverPreviewRequest>),
 }
 
@@ -153,6 +173,10 @@ pub struct HistoryPanel {
     copied_feedback: Option<(String, Instant)>,
     copied_clear_task: Option<Task<()>>,
     vault_delete_confirm_task: Option<Task<()>>,
+    /// Main key of the global hotkey currently held down during launch (e.g. `"v"` for `Alt+V`).
+    /// While armed, search focus is deferred and repeat keystrokes for this key are swallowed so
+    /// releasing `Alt` slightly before `V` never floods `vvvvvv` into the search box.
+    hotkey_release_guard: Option<String>,
 }
 
 impl Focusable for HistoryPanel {
@@ -170,8 +194,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let cfg = runtime.snapshot_config();
-        let theme_id = resolve_theme_id(&cfg, window.appearance());
-        let palette = ThemePalette::from_theme_id(theme_id);
+        let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&palette, Some(window), cx);
 
         let is_slim = cfg.is_compact_mode;
@@ -247,7 +270,7 @@ impl HistoryPanel {
             vault_ui,
             _subscriptions: vec![search_sub, alias_sub, group_sub],
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
-                .with_uniform_item_height(px(cfg.ui_font_scale.list_row_stride())),
+                .with_uniform_item_height(px(cfg.scaled_list_row_stride())),
             palette,
             is_slim,
             window_pinned: false,
@@ -272,6 +295,7 @@ impl HistoryPanel {
             copied_feedback: None,
             copied_clear_task: None,
             vault_delete_confirm_task: None,
+            hotkey_release_guard: None,
         };
         panel.refresh_items(cx);
         panel
@@ -302,6 +326,28 @@ impl HistoryPanel {
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
         let focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+    }
+
+    /// Defers search-input focus while the toggle hotkey's main trigger key is physically held,
+    /// swallowing any OS auto-repeat events (e.g. `vvvvvv`) until the key is released.
+    pub fn arm_hotkey_repeat_guard(
+        &mut self,
+        hotkey_spec: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.hotkey_release_guard = extract_hotkey_main_key_lower(hotkey_spec);
+        window.focus(&self.focus_handle, cx);
+    }
+
+    pub fn has_hotkey_repeat_guard(&self) -> bool {
+        self.hotkey_release_guard.is_some()
+    }
+
+    pub fn release_hotkey_repeat_guard(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.hotkey_release_guard.take().is_some() && !self.is_subform_focused(window, cx) {
+            self.focus_search(window, cx);
+        }
     }
 
     /// Reloads history items, groups, unlocked vault entries, and image thumbnails,
@@ -390,7 +436,7 @@ impl HistoryPanel {
         self.selected_item = None;
         self.prepared_preview = None;
         self.list_state
-            .reset_with_uniform_height(self.rows.len(), px(cfg.ui_font_scale.list_row_stride()));
+            .reset_with_uniform_height(self.rows.len(), px(cfg.scaled_list_row_stride()));
         if !reset_scroll
             && !self.rows.is_empty()
             && (prev_scroll.item_ix > 0 || f32::from(prev_scroll.offset_in_item) > 0.5)
@@ -573,20 +619,15 @@ impl HistoryPanel {
 
     /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
     pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
-        let stride = self
-            .runtime
-            .snapshot_config()
-            .ui_font_scale
-            .list_row_stride();
+        let cfg = self.runtime.snapshot_config();
+        let stride = cfg.scaled_list_row_stride();
         let top = self.list_state.logical_scroll_top();
         let delta_rows = (ix as isize - top.item_ix as isize) as f32;
         let rel_y = delta_rows * stride - f32::from(top.offset_in_item);
         let half = stride * 0.5;
-        let center = SLIM_LIST_TOP_LOGICAL_Y + rel_y + half;
-        center.clamp(
-            SLIM_LIST_TOP_LOGICAL_Y + half,
-            LayoutSpec::WINDOW_HEIGHT - 33.0,
-        )
+        let top_y = (SLIM_LIST_TOP_LOGICAL_Y * cfg.ui_scale_factor()).round();
+        let center = top_y + rel_y + half;
+        center.clamp(top_y + half, cfg.scaled_window_height() - 33.0)
     }
 
     pub(crate) fn hover_preview_request_for_index(
@@ -1184,6 +1225,14 @@ impl HistoryPanel {
         let mods = ev.keystroke.modifiers;
         let secondary = mods.secondary(cx);
 
+        if let Some(guarded) = self.hotkey_release_guard.as_deref() {
+            if key.eq_ignore_ascii_case(guarded) {
+                cx.stop_propagation();
+                return;
+            }
+            self.release_hotkey_repeat_guard(window, cx);
+        }
+
         if key == "escape" {
             if self.group_popover_open {
                 self.group_popover_open = false;
@@ -1336,6 +1385,14 @@ impl HistoryPanel {
                 self.toggle_pin_selected(cx);
                 cx.stop_propagation();
             }
+            "t" if secondary => {
+                if let Some(idx) = self.active_index
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+                {
+                    (self.on_request)(PanelRequest::PinToScreen(summary.id));
+                }
+                cx.stop_propagation();
+            }
             "e" if secondary => {
                 self.begin_content_edit(window, cx);
                 cx.stop_propagation();
@@ -1481,10 +1538,8 @@ impl Render for HistoryPanel {
                     self.active_index = self.rows.len().checked_sub(1);
                 }
             }
-            self.list_state.reset_with_uniform_height(
-                self.rows.len(),
-                px(cfg.ui_font_scale.list_row_stride()),
-            );
+            self.list_state
+                .reset_with_uniform_height(self.rows.len(), px(cfg.scaled_list_row_stride()));
             if self.is_slim {
                 (self.on_request)(PanelRequest::HoverPreview(None));
             }
@@ -1519,7 +1574,8 @@ impl Render for HistoryPanel {
         let runtime_for_list = Rc::clone(&self.runtime);
         let groups_for_list = self.groups.clone();
         let search_query_for_list = self.search_query.clone();
-        let font_scale = cfg.ui_font_scale;
+        let ui_scale = cfg.ui_scale_factor();
+        let left_list_width = cfg.scaled_left_list_width();
         let list_palette = palette.clone();
         let list_weak = cx.weak_entity();
         let window_pinned = self.window_pinned;
@@ -1604,7 +1660,7 @@ impl Render for HistoryPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h(px(26.0))
+                            .h(px(spx(ui_scale, 26.0)))
                             .rounded(px(8.0))
                             .bg(palette.bg_input)
                             .px(px(10.0))
@@ -1613,15 +1669,15 @@ impl Render for HistoryPanel {
                             .gap(px(7.0))
                             .child(app_icon(
                                 AppIcon::Search,
-                                if slim_visual { 12.0 } else { 13.0 },
+                                spx(ui_scale, if slim_visual { 12.0 } else { 13.0 }),
                                 palette.text_muted,
                             ))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.0))
+                                    .text_size(px(spx(ui_scale, 11.5)))
+                                    .line_height(px(spx(ui_scale, 15.0)))
                                     .child(input_shield(
                                         "history-search-shield",
                                         Input::new(&self.search_input)
@@ -1629,7 +1685,7 @@ impl Render for HistoryPanel {
                                             .bordered(false)
                                             .focus_bordered(false)
                                             .cleanable(true)
-                                            .text_size(px(11.5))
+                                            .text_size(px(spx(ui_scale, 11.5)))
                                             .into_any_element(),
                                     )),
                             ),
@@ -1754,8 +1810,8 @@ impl Render for HistoryPanel {
                                     .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.0))
-                                    .line_height(px(14.0))
+                                    .text_size(px(spx(ui_scale, 11.0)))
+                                    .line_height(px(spx(ui_scale, 14.0)))
                                     .font_weight(if active {
                                         FontWeight::MEDIUM
                                     } else {
@@ -2065,9 +2121,7 @@ impl Render for HistoryPanel {
                     .gap(px(body_gap))
                     .child(
                         div()
-                            .when(show_right, |el| {
-                                el.w(px(DUAL_LEFT_LIST_WIDTH)).flex_shrink_0()
-                            })
+                            .when(show_right, |el| el.w(px(left_list_width)).flex_shrink_0())
                             .when(!show_right, |el| el.flex_1().min_w_0())
                             .h_full()
                             .overflow_hidden()
@@ -2196,7 +2250,7 @@ impl Render for HistoryPanel {
                                                     is_active,
                                                     is_pointer_hovered,
                                                     slim_visual,
-                                                    font_scale,
+                                                    ui_scale,
                                                 },
                                                 &list_palette,
                                                 actions,
@@ -2209,7 +2263,7 @@ impl Render for HistoryPanel {
                                                 v_entry,
                                                 is_active,
                                                 is_pointer_hovered,
-                                                font_scale,
+                                                ui_scale,
                                                 &list_palette,
                                                 VaultRowActions {
                                                     on_activate,
@@ -2498,17 +2552,18 @@ impl HistoryPanel {
         let menu_state = self.context_menu.as_ref()?;
         let row = self.rows.get(menu_state.row_index)?.clone();
 
+        let cfg = self.runtime.snapshot_config();
         let win_w = if slim_visual {
-            LayoutSpec::WINDOW_SLIM_WIDTH
+            cfg.scaled_slim_width()
         } else {
-            LayoutSpec::WINDOW_DUAL_WIDTH
+            cfg.scaled_dual_width()
         };
-        let win_h = LayoutSpec::WINDOW_HEIGHT;
-        let menu_w = 156.0_f32;
+        let win_h = cfg.scaled_window_height();
+        let menu_w = 168.0_f32;
         let item_count = match &row {
             RowEntry::Clip(s) => {
-                // Base 7 items: paste, paste_plain, copy_only, favorite, alias, group, delete.
-                let mut count = 7usize;
+                // Base 8 items: paste, paste_plain, copy_only, pin_to_screen, favorite, alias, group, delete.
+                let mut count = 8usize;
                 if !s.ocr_text.trim().is_empty() {
                     count += 1;
                 }
@@ -2585,6 +2640,18 @@ impl HistoryPanel {
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
                             let _ = this.runtime.execute_paste(id, false, true);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(ctx_menu_item(
+                        "ctx-pin-screen",
+                        IconName::Pin,
+                        &t!("context_menu.pin_to_screen"),
+                        palette.accent_blue,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            (this.on_request)(PanelRequest::PinToScreen(id));
                             cx.notify();
                         }),
                     ))
@@ -3130,6 +3197,15 @@ impl HistoryPanel {
                 let _ = runtime_pin.service.toggle_pin(id);
                 runtime_pin.notify_ui(crate::state::UiEvent::HistoryUpdated);
             }),
+            on_pin_to_screen: Rc::new({
+                let on_req_pin_screen = Rc::clone(&self.on_request);
+                move |id| {
+                    if was_blind_drag_consumed() {
+                        return;
+                    }
+                    (on_req_pin_screen)(PanelRequest::PinToScreen(id));
+                }
+            }),
             on_edit_alias: Rc::new(move |window, cx| {
                 if was_blind_drag_consumed() {
                     return;
@@ -3184,7 +3260,7 @@ impl HistoryPanel {
                 native_ocr_tag: &active_ocr_tag,
                 ocr_running,
                 search_query: &self.search_query,
-                font_scale: self.runtime.snapshot_config().ui_font_scale,
+                ui_scale: self.runtime.snapshot_config().ui_scale_factor(),
             },
             palette,
             &callbacks,
@@ -3893,7 +3969,7 @@ struct ClipRowProps<'a> {
     is_active: bool,
     is_pointer_hovered: bool,
     slim_visual: bool,
-    font_scale: UiFontScale,
+    ui_scale: f32,
 }
 
 /// Renders a single clipboard history row inside the virtualized list.
@@ -3911,8 +3987,10 @@ fn render_clip_row(
         is_active,
         is_pointer_hovered,
         slim_visual,
-        font_scale,
+        ui_scale,
     } = props;
+    let row_stride =
+        (LayoutSpec::LIST_ROW_HEIGHT * ui_scale).round() + (4.0 * ui_scale).round().max(3.0);
     let row_bg = if is_active {
         palette.bg_selected
     } else if is_pointer_hovered {
@@ -4027,8 +4105,8 @@ fn render_clip_row(
         .when(is_mono_title, |el| {
             el.font_family(crate::theme::mono_font_family())
         })
-        .text_size(px(font_scale.px(12.0)))
-        .line_height(px(font_scale.px(15.5)))
+        .text_size(px(spx(ui_scale, 12.0)))
+        .line_height(px(spx(ui_scale, 15.5)))
         .font_weight(if is_active {
             FontWeight::MEDIUM
         } else {
@@ -4045,8 +4123,8 @@ fn render_clip_row(
         });
 
     let subtitle_div = div()
-        .text_size(px(font_scale.px(10.0)))
-        .line_height(px(font_scale.px(13.0)))
+        .text_size(px(spx(ui_scale, 10.0)))
+        .line_height(px(spx(ui_scale, 13.0)))
         .text_color(palette.text_muted)
         .truncate()
         .child(if subtitle_highlights.is_empty() {
@@ -4060,7 +4138,7 @@ fn render_clip_row(
     div()
         .id(SharedString::from(format!("clip-row-{}", id.0)))
         .w_full()
-        .h(px(font_scale.list_row_stride()))
+        .h(px(row_stride))
         .pb(px(2.0))
         .on_hover(move |hovered, _, cx| {
             if !is_blind_dragging() {

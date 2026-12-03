@@ -5,8 +5,8 @@ use std::time::Duration;
 use clipboardx_core::detect_default_ditto_db_path;
 use clipboardx_model::{
     AppConfig, CapsuleExpandTrigger, ClipboardPayload, HotkeyTriggerMode, LayoutSpec, Locale,
-    PasteActionMode, PlatformBridge, RgbHex, SettingsTab, ThemeId, ThemeMode, UiFontScale,
-    UpdateChannel, VaultUnlockPolicy, WindowBlurBehavior,
+    PasteActionMode, PlatformBridge, RgbHex, SettingsTab, ThemeId, ThemeMode, UpdateChannel,
+    VaultUnlockPolicy, WindowBlurBehavior, WindowPopupPosition,
 };
 use clipboardx_ocr::InstalledOcrPlugin;
 use clipboardx_platform::{
@@ -25,7 +25,7 @@ use rust_i18n::t;
 use crate::icons::{AppIcon, app_icon, brand_app_icon, input_shield, was_blind_drag_consumed};
 use crate::state::{AppRuntime, HotkeySlot, OcrDownloadStatus, StorageBreakdown, UpdateStatus};
 use crate::theme::{
-    ThemePalette, hex_to_hsla, mono_font_family, resolve_theme_id, sync_component_theme,
+    ThemePalette, hex_to_hsla, mono_font_family, parse_hex_str_hsla, sync_component_theme,
     ui_font_family, ui_weight_bold,
 };
 
@@ -37,9 +37,30 @@ const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
 const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000, 0];
 const MAX_MB_OPTIONS: &[u64] = &[10, 20, 50, 100];
 const VAULT_TIMEOUT_OPTIONS: &[u32] = &[5, 15, 30, 60];
+const UI_SCALE_PRESETS: &[u16] = &[100, 115, 125, 140];
+const PIN_OPACITY_PRESETS: &[u8] = &[100, 90, 80];
+const CUSTOM_SURFACE_PRESETS: &[&str] = &["#F3F1EC", "#E8F0E8", "#EAEEF3", "#121826", "#1E2025"];
+const CUSTOM_ACCENT_PRESETS: &[&str] = &[
+    "#475569", "#5B7FA6", "#4D8B74", "#B07D56", "#7C6FA6", "#B86B77",
+];
+
+#[inline]
+fn spx(ui_scale: f32, base: f32) -> f32 {
+    ((base * ui_scale) * 2.0).round() / 2.0
+}
 
 type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type SegmentClickHandler = Rc<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App)>;
+
+struct CustomColorRowSpec<'a> {
+    key: &'static str,
+    title: &'a str,
+    subtitle: &'a str,
+    presets: &'static [&'static str],
+    active_hex: Option<&'a str>,
+    input: &'a Entity<InputState>,
+    is_surface: bool,
+}
 
 /// Borderless 680x420 settings center (dark & light tonal hierarchy):
 /// 164px calm left navigation rail + spacious `bg/surface` content pane with soft `bg/window` groups.
@@ -71,6 +92,9 @@ pub struct SettingsView {
     cached_ocr_plugins: Vec<InstalledOcrPlugin>,
     cached_session_diag: DesktopSessionDiagnostics,
     cached_writable_dir: bool,
+    surface_hex_input: Entity<InputState>,
+    accent_hex_input: Entity<InputState>,
+    custom_color_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -88,8 +112,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let cfg = runtime.snapshot_config();
-        let theme_id = resolve_theme_id(&cfg, window.appearance());
-        let palette = ThemePalette::from_theme_id(theme_id);
+        let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&palette, Some(window), cx);
 
         let focus_handle = cx.focus_handle();
@@ -111,6 +134,22 @@ impl SettingsView {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder("输入新主密码（至少 4 位）...")
+        });
+        let init_surface = cfg.custom_surface_hex.clone().unwrap_or_default();
+        let init_accent = cfg.custom_accent_hex.clone().unwrap_or_default();
+        let surface_hex_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("#F3F1EC");
+            if !init_surface.is_empty() {
+                st.set_value(init_surface, window, cx);
+            }
+            st
+        });
+        let accent_hex_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("#475569");
+            if !init_accent.is_empty() {
+                st.set_value(init_accent, window, cx);
+            }
+            st
         });
 
         let sub = cx.subscribe_in(&blacklist_input, window, |this, state, ev, win, cx| {
@@ -142,6 +181,18 @@ impl SettingsView {
                 }
             },
         );
+        let sub_surface_hex =
+            cx.subscribe_in(&surface_hex_input, window, |this, _state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.apply_surface_hex_input(win, cx);
+                }
+            });
+        let sub_accent_hex =
+            cx.subscribe_in(&accent_hex_input, window, |this, _state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.apply_accent_hex_input(win, cx);
+                }
+            });
 
         let cached_session_diag = runtime.session_diagnostics();
         let cached_writable_dir = runtime.can_self_update();
@@ -174,8 +225,55 @@ impl SettingsView {
             cached_ocr_plugins: Vec::new(),
             cached_session_diag,
             cached_writable_dir,
-            _subscriptions: vec![sub, sub_vault_pw],
+            surface_hex_input,
+            accent_hex_input,
+            custom_color_error: None,
+            _subscriptions: vec![sub, sub_vault_pw, sub_surface_hex, sub_accent_hex],
         }
+    }
+
+    fn apply_surface_hex_input(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let raw = self.surface_hex_input.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            self.custom_color_error = None;
+            self.runtime.update_config(|c| c.custom_surface_hex = None);
+            cx.notify();
+            return;
+        }
+        if let Some(hex) = RgbHex::parse_hex(&raw) {
+            let normalized = hex.to_hex_string();
+            self.custom_color_error = None;
+            self.surface_hex_input
+                .update(cx, |s, cx| s.set_value(normalized.clone(), window, cx));
+            self.runtime
+                .update_config(|c| c.custom_surface_hex = Some(normalized));
+        } else {
+            self.custom_color_error =
+                Some(t!("settings.appearance.custom_hex_invalid").to_string());
+        }
+        cx.notify();
+    }
+
+    fn apply_accent_hex_input(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let raw = self.accent_hex_input.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            self.custom_color_error = None;
+            self.runtime.update_config(|c| c.custom_accent_hex = None);
+            cx.notify();
+            return;
+        }
+        if let Some(hex) = RgbHex::parse_hex(&raw) {
+            let normalized = hex.to_hex_string();
+            self.custom_color_error = None;
+            self.accent_hex_input
+                .update(cx, |s, cx| s.set_value(normalized.clone(), window, cx));
+            self.runtime
+                .update_config(|c| c.custom_accent_hex = Some(normalized));
+        } else {
+            self.custom_color_error =
+                Some(t!("settings.appearance.custom_hex_invalid").to_string());
+        }
+        cx.notify();
     }
 
     pub fn focus_self(&self, window: &mut Window, cx: &mut App) {
@@ -758,6 +856,8 @@ impl Render for SettingsView {
 
         let rt_zh = Rc::clone(&self.runtime);
         let rt_en = Rc::clone(&self.runtime);
+        let ui_scale = cfg.ui_scale_factor();
+        let nav_width = cfg.scaled_settings_nav_width();
 
         div()
             .id("settings-root")
@@ -770,10 +870,10 @@ impl Render for SettingsView {
             .flex()
             .gap(px(8.0))
             .overflow_hidden()
-            // Left 164px navigation rail
+            // Left navigation rail (scales proportionally with global UI scale)
             .child(
                 div()
-                    .w(px(LayoutSpec::SETTINGS_NAV_WIDTH))
+                    .w(px(nav_width))
                     .h_full()
                     .flex_shrink_0()
                     .pt(px(10.0))
@@ -790,11 +890,11 @@ impl Render for SettingsView {
                             .flex()
                             .items_center()
                             .gap(px(7.0))
-                            .child(brand_app_icon(22.0))
+                            .child(brand_app_icon(spx(ui_scale, 22.0)))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .line_height(px(16.0))
+                                    .text_size(px(spx(ui_scale, 13.0)))
+                                    .line_height(px(spx(ui_scale, 16.0)))
                                     .font_weight(ui_weight_bold())
                                     .text_color(palette.text_primary)
                                     .child("ClipboardX"),
@@ -811,7 +911,7 @@ impl Render for SettingsView {
                             )))
                             .cursor_pointer()
                             .w_full()
-                            .h(px(30.0))
+                            .h(px(spx(ui_scale, 30.0)))
                             .rounded(px(8.0))
                             .bg(if active {
                                 palette.bg_selected
@@ -824,8 +924,8 @@ impl Render for SettingsView {
                             .items_center()
                             .justify_between()
                             .gap(px(6.0))
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
+                            .text_size(px(spx(ui_scale, 12.0)))
+                            .line_height(px(spx(ui_scale, 16.0)))
                             .font_weight(if active {
                                 FontWeight::MEDIUM
                             } else {
@@ -1109,6 +1209,85 @@ impl SettingsView {
                 palette,
             ))
             .child(section_header(
+                &t!("settings.general.popup_position"),
+                Some(
+                    div()
+                        .text_size(px(9.5))
+                        .line_height(px(13.0))
+                        .text_color(palette.text_muted)
+                        .child(t!("settings.general.popup_position_hint").to_string())
+                        .into_any_element(),
+                ),
+                palette,
+            ))
+            .child(div().w_full().flex().items_stretch().gap(px(7.0)).children(
+                WindowPopupPosition::ALL.iter().copied().map(|pos| {
+                    let active = cfg.popup_position == pos;
+                    let rt_pos = Rc::clone(&self.runtime);
+                    div()
+                        .id(SharedString::from(format!("popup-pos-{}", pos.i18n_key())))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w_0()
+                        .rounded(px(9.0))
+                        .bg(if active {
+                            palette.bg_selected
+                        } else {
+                            palette.bg_window
+                        })
+                        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if !was_blind_drag_consumed() {
+                                rt_pos.update_config(|c| c.popup_position = pos);
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .line_height(px(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if active {
+                                            palette.accent_blue
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .child(t!(pos.i18n_key()).to_string()),
+                                )
+                                .child(div().size(px(6.5)).flex_shrink_0().rounded(px(99.0)).bg(
+                                    if active {
+                                        palette.accent_blue
+                                    } else {
+                                        palette.bg_elevated
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .line_height(px(13.0))
+                                .text_color(if active {
+                                    palette.text_secondary
+                                } else {
+                                    palette.text_muted
+                                })
+                                .child(t!(pos.desc_i18n_key()).to_string()),
+                        )
+                }),
+            ))
+            .child(section_header(
                 &t!("settings.general.blur_behavior"),
                 None,
                 palette,
@@ -1179,6 +1358,145 @@ impl SettingsView {
                         palette,
                     ))
                 },
+            )
+            .child(section_header(
+                &t!("settings.general.pin_sticker_title"),
+                Some(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(palette.bg_elevated)
+                        .font_family(mono_font_family())
+                        .text_size(px(9.5))
+                        .line_height(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .child(if cfg!(target_os = "macos") {
+                            "Cmd + T"
+                        } else {
+                            "Ctrl + T"
+                        })
+                        .into_any_element(),
+                ),
+                palette,
+            ))
+            .child(
+                soft_group(10.0, 14.0, 10.0, palette)
+                    .child(clean_toggle_row(
+                        "toggle-pin-dblclick",
+                        &t!("settings.general.pin_dblclick_close"),
+                        &t!("settings.general.pin_dblclick_close_sub"),
+                        cfg.pin_double_click_close,
+                        palette,
+                        cx.listener({
+                            let rt = Rc::clone(&self.runtime);
+                            move |_, _, _, cx| {
+                                rt.update_config(|c| {
+                                    c.pin_double_click_close = !c.pin_double_click_close;
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .child(clean_toggle_row(
+                        "toggle-pin-hide-panel",
+                        &t!("settings.general.pin_hide_panel"),
+                        &t!("settings.general.pin_hide_panel_sub"),
+                        cfg.pin_hide_panel_after_pin,
+                        palette,
+                        cx.listener({
+                            let rt = Rc::clone(&self.runtime);
+                            move |_, _, _, cx| {
+                                rt.update_config(|c| {
+                                    c.pin_hide_panel_after_pin = !c.pin_hide_panel_after_pin;
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .line_height(px(15.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_primary)
+                                            .child(
+                                                t!("settings.general.pin_default_opacity")
+                                                    .to_string(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .line_height(px(13.0))
+                                            .text_color(palette.text_muted)
+                                            .child(
+                                                t!("settings.general.pin_default_opacity_sub")
+                                                    .to_string(),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children(PIN_OPACITY_PRESETS.iter().copied().map(|pct| {
+                                        let sel = cfg.pin_default_opacity_percent == pct;
+                                        let rt = Rc::clone(&self.runtime);
+                                        div()
+                                            .id(SharedString::from(format!("pin-opacity-{pct}")))
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(if sel {
+                                                palette.accent_blue_soft
+                                            } else {
+                                                palette.bg_elevated
+                                            })
+                                            .hover(|s| if sel { s } else { s.bg(palette.bg_hover) })
+                                            .font_family(mono_font_family())
+                                            .text_size(px(10.0))
+                                            .line_height(px(13.0))
+                                            .font_weight(if sel {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if sel {
+                                                palette.accent_blue
+                                            } else {
+                                                palette.text_secondary
+                                            })
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                if !was_blind_drag_consumed() {
+                                                    rt.update_config(|c| {
+                                                        c.pin_default_opacity_percent = pct;
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(format!("{pct}%"))
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 soft_group(10.0, 14.0, 10.0, palette)
@@ -1395,29 +1713,212 @@ impl SettingsView {
                     ),
             )
             .child(section_header(
-                &t!("settings.appearance.font_scale"),
+                &t!("settings.appearance.ui_scale"),
+                Some(
+                    div()
+                        .font_family(mono_font_family())
+                        .text_size(px(10.0))
+                        .line_height(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_blue)
+                        .child(format!(
+                            "{:.0} × {:.0} px",
+                            cfg.scaled_dual_width(),
+                            cfg.scaled_window_height()
+                        ))
+                        .into_any_element(),
+                ),
+                palette,
+            ))
+            .child(
+                soft_group(10.0, 12.0, 8.0, palette).child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(div().flex().items_center().gap(px(5.0)).children(
+                            UI_SCALE_PRESETS.iter().copied().map(|pct| {
+                                let active = cfg.normalized_ui_scale_percent() == pct;
+                                let rt_scale = Rc::clone(&self.runtime);
+                                div()
+                                    .id(SharedString::from(format!("ui-scale-preset-{pct}")))
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(if active {
+                                        palette.accent_blue_soft
+                                    } else {
+                                        palette.bg_elevated
+                                    })
+                                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                                    .font_family(mono_font_family())
+                                    .text_size(px(10.5))
+                                    .line_height(px(14.0))
+                                    .font_weight(if active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        palette.accent_blue
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            rt_scale.update_config(|c| c.ui_scale_percent = pct);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(format!("{pct}%"))
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("ui-scale-dec")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.bg_elevated)
+                                        .hover(|s| s.bg(palette.bg_hover))
+                                        .font_family(mono_font_family())
+                                        .text_size(px(11.0))
+                                        .line_height(px(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_secondary)
+                                        .on_click(cx.listener({
+                                            let rt_dec = Rc::clone(&self.runtime);
+                                            move |_, _, _, cx| {
+                                                if !was_blind_drag_consumed() {
+                                                    rt_dec.update_config(|c| {
+                                                        c.ui_scale_percent =
+                                                            AppConfig::step_ui_scale(
+                                                                c.normalized_ui_scale_percent(),
+                                                                -(AppConfig::UI_SCALE_STEP as i16),
+                                                            );
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }))
+                                        .child("−"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.bg_code)
+                                        .font_family(mono_font_family())
+                                        .text_size(px(10.5))
+                                        .line_height(px(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(format!("{}%", cfg.normalized_ui_scale_percent())),
+                                )
+                                .child(
+                                    div()
+                                        .id("ui-scale-inc")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.bg_elevated)
+                                        .hover(|s| s.bg(palette.bg_hover))
+                                        .font_family(mono_font_family())
+                                        .text_size(px(11.0))
+                                        .line_height(px(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_secondary)
+                                        .on_click(cx.listener({
+                                            let rt_inc = Rc::clone(&self.runtime);
+                                            move |_, _, _, cx| {
+                                                if !was_blind_drag_consumed() {
+                                                    rt_inc.update_config(|c| {
+                                                        c.ui_scale_percent =
+                                                            AppConfig::step_ui_scale(
+                                                                c.normalized_ui_scale_percent(),
+                                                                AppConfig::UI_SCALE_STEP as i16,
+                                                            );
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }))
+                                        .child("+"),
+                                ),
+                        ),
+                ),
+            )
+            .child(section_header(
+                &t!("settings.appearance.custom_colors_title"),
                 None,
                 palette,
             ))
-            .child(clean_segment_bar(
-                palette.bg_code,
-                UiFontScale::ALL
-                    .iter()
-                    .copied()
-                    .map(|preset| {
-                        let rt_font = Rc::clone(&self.runtime);
-                        (
-                            t!(preset.i18n_key()).to_string(),
-                            cfg.ui_font_scale == preset,
-                            Rc::new(cx.listener(move |_, _, _, cx| {
-                                rt_font.update_config(|c| c.ui_font_scale = preset);
-                                cx.notify();
-                            })) as SegmentClickHandler,
-                        )
-                    })
-                    .collect(),
-                palette,
-            ))
+            .child(
+                soft_group(11.0, 12.0, 11.0, palette)
+                    .child(self.render_custom_color_row(
+                        CustomColorRowSpec {
+                            key: "surface",
+                            title: &t!("settings.appearance.custom_surface"),
+                            subtitle: &t!("settings.appearance.custom_surface_sub"),
+                            presets: CUSTOM_SURFACE_PRESETS,
+                            active_hex: cfg.custom_surface_hex.as_deref(),
+                            input: &self.surface_hex_input,
+                            is_surface: true,
+                        },
+                        palette,
+                        cx,
+                    ))
+                    .child(self.render_custom_color_row(
+                        CustomColorRowSpec {
+                            key: "accent",
+                            title: &t!("settings.appearance.custom_accent"),
+                            subtitle: &t!("settings.appearance.custom_accent_sub"),
+                            presets: CUSTOM_ACCENT_PRESETS,
+                            active_hex: cfg.custom_accent_hex.as_deref(),
+                            input: &self.accent_hex_input,
+                            is_surface: false,
+                        },
+                        palette,
+                        cx,
+                    )),
+            )
+            .child(if let Some(err) = &self.custom_color_error {
+                div()
+                    .w_full()
+                    .rounded(px(7.0))
+                    .bg(palette.accent_amber_soft)
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_red)
+                    .child(err.clone())
+            } else {
+                div()
+                    .w_full()
+                    .rounded(px(7.0))
+                    .bg(palette.accent_green_soft)
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(9.5))
+                    .line_height(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_green)
+                    .child(t!("settings.appearance.custom_wcag_hint").to_string())
+            })
             .child(soft_group(10.0, 14.0, 8.0, palette).child(clean_toggle_row(
                 "toggle-vibrancy",
                 "系统原生毛玻璃",
@@ -1429,6 +1930,264 @@ impl SettingsView {
                     cx.notify();
                 }),
             )))
+            .into_any_element()
+    }
+
+    fn render_custom_color_row(
+        &self,
+        spec: CustomColorRowSpec<'_>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let is_surface = spec.is_surface;
+        let preview_dot_color =
+            spec.active_hex
+                .and_then(parse_hex_str_hsla)
+                .unwrap_or(if is_surface {
+                    palette.bg_window
+                } else {
+                    palette.accent_blue
+                });
+        let is_default = spec.active_hex.is_none();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .child(spec.title.to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .line_height(px(13.0))
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(spec.subtitle.to_owned()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .w(px(92.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.bg_input)
+                                    .px(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .size(px(10.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(99.0))
+                                            .bg(preview_dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(mono_font_family())
+                                            .text_size(px(10.0))
+                                            .line_height(px(13.0))
+                                            .child(input_shield(
+                                                SharedString::from(format!(
+                                                    "custom-hex-shield-{}",
+                                                    spec.key
+                                                )),
+                                                Input::new(spec.input)
+                                                    .appearance(false)
+                                                    .bordered(false)
+                                                    .focus_bordered(false)
+                                                    .text_size(px(10.0))
+                                                    .into_any_element(),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "custom-hex-apply-{}",
+                                        spec.key
+                                    )))
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.accent_blue_soft)
+                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .text_size(px(10.0))
+                                    .line_height(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.accent_blue)
+                                    .on_click(cx.listener(move |this, _, win, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            if is_surface {
+                                                this.apply_surface_hex_input(win, cx);
+                                            } else {
+                                                this.apply_accent_hex_input(win, cx);
+                                            }
+                                        }
+                                    }))
+                                    .child(t!("settings.appearance.custom_apply").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "custom-hex-reset-{}",
+                                        spec.key
+                                    )))
+                                    .cursor_pointer()
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.bg_elevated)
+                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .text_size(px(10.0))
+                                    .line_height(px(13.0))
+                                    .text_color(palette.text_secondary)
+                                    .on_click(cx.listener(move |this, _, win, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            this.custom_color_error = None;
+                                            if is_surface {
+                                                this.surface_hex_input
+                                                    .update(cx, |s, cx| s.set_value("", win, cx));
+                                                this.runtime
+                                                    .update_config(|c| c.custom_surface_hex = None);
+                                            } else {
+                                                this.accent_hex_input
+                                                    .update(cx, |s, cx| s.set_value("", win, cx));
+                                                this.runtime
+                                                    .update_config(|c| c.custom_accent_hex = None);
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(t!("settings.appearance.custom_reset").to_string()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.5))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "custom-swatch-def-{}",
+                                spec.key
+                            )))
+                            .cursor_pointer()
+                            .size(px(22.0))
+                            .rounded(px(99.0))
+                            .bg(if is_default {
+                                palette.accent_blue_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(8.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_default {
+                                palette.accent_blue
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(cx.listener(move |this, _, win, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.custom_color_error = None;
+                                    if is_surface {
+                                        this.surface_hex_input
+                                            .update(cx, |s, cx| s.set_value("", win, cx));
+                                        this.runtime.update_config(|c| c.custom_surface_hex = None);
+                                    } else {
+                                        this.accent_hex_input
+                                            .update(cx, |s, cx| s.set_value("", win, cx));
+                                        this.runtime.update_config(|c| c.custom_accent_hex = None);
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(t!("settings.appearance.custom_default_short").to_string()),
+                    )
+                    .children(spec.presets.iter().copied().map(|hex_str| {
+                        let selected = spec
+                            .active_hex
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(hex_str));
+                        let dot_color = parse_hex_str_hsla(hex_str).unwrap_or(palette.accent_blue);
+                        div()
+                            .id(SharedString::from(format!(
+                                "custom-swatch-{}-{}",
+                                spec.key, hex_str
+                            )))
+                            .cursor_pointer()
+                            .size(px(22.0))
+                            .rounded(px(99.0))
+                            .bg(if selected {
+                                palette.accent_blue_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, win, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.custom_color_error = None;
+                                    let hex_owned = hex_str.to_owned();
+                                    if is_surface {
+                                        this.surface_hex_input.update(cx, |s, cx| {
+                                            s.set_value(hex_owned.clone(), win, cx)
+                                        });
+                                        this.runtime.update_config(|c| {
+                                            c.custom_surface_hex = Some(hex_owned);
+                                        });
+                                    } else {
+                                        this.accent_hex_input.update(cx, |s, cx| {
+                                            s.set_value(hex_owned.clone(), win, cx)
+                                        });
+                                        this.runtime.update_config(|c| {
+                                            c.custom_accent_hex = Some(hex_owned);
+                                        });
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(div().size(px(14.0)).rounded(px(99.0)).bg(dot_color))
+                    })),
+            )
             .into_any_element()
     }
 

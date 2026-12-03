@@ -58,6 +58,31 @@ pub enum ThemeMode {
 pub struct RgbHex(pub u32);
 
 impl RgbHex {
+    /// Parses `#RRGGBB`, `RRGGBB`, or shorthand `#RGB` / `RGB` strings into a 24-bit `RgbHex`.
+    pub fn parse_hex(raw: &str) -> Option<Self> {
+        let cleaned = raw.trim().trim_start_matches('#');
+        match cleaned.len() {
+            6 => u32::from_str_radix(cleaned, 16).ok().map(Self),
+            3 => {
+                let mut expanded = String::with_capacity(6);
+                for ch in cleaned.chars() {
+                    if !ch.is_ascii_hexdigit() {
+                        return None;
+                    }
+                    expanded.push(ch);
+                    expanded.push(ch);
+                }
+                u32::from_str_radix(&expanded, 16).ok().map(Self)
+            }
+            _ => None,
+        }
+    }
+
+    /// Formats the color as an uppercase `#RRGGBB` string.
+    pub fn to_hex_string(self) -> String {
+        format!("#{:06X}", self.0 & 0x00FF_FFFF)
+    }
+
     pub const fn r_u8(self) -> u8 {
         ((self.0 >> 16) & 0xFF) as u8
     }
@@ -68,6 +93,50 @@ impl RgbHex {
 
     pub const fn b_u8(self) -> u8 {
         (self.0 & 0xFF) as u8
+    }
+
+    pub const fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+    }
+
+    /// Computes standard WCAG 2.1 sRGB relative luminance in `[0.0, 1.0]`.
+    pub fn relative_luminance(self) -> f64 {
+        let lin = |u: u8| {
+            let v = f64::from(u) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(self.r_u8()) + 0.7152 * lin(self.g_u8()) + 0.0722 * lin(self.b_u8())
+    }
+
+    /// Computes WCAG contrast ratio against `other` in `[1.0, 21.0]`.
+    pub fn contrast_ratio(self, other: Self) -> f64 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    /// Returns `true` when this color is visually dark and pairs best with light foreground text.
+    pub fn is_dark(self) -> bool {
+        self.relative_luminance() < 0.28
+    }
+
+    /// Blends `self` toward `other` by `t` in `[0.0, 1.0]` in sRGB space.
+    pub fn mix(self, other: Self, t: f32) -> Self {
+        let p = t.clamp(0.0, 1.0);
+        let blend = |a: u8, b: u8| -> u8 {
+            ((f32::from(a) + (f32::from(b) - f32::from(a)) * p)
+                .round()
+                .clamp(0.0, 255.0)) as u8
+        };
+        Self::from_rgb(
+            blend(self.r_u8(), other.r_u8()),
+            blend(self.g_u8(), other.g_u8()),
+            blend(self.b_u8(), other.b_u8()),
+        )
     }
 
     pub const fn as_rgba_f32(self, alpha: f32) -> [f32; 4] {
@@ -105,6 +174,94 @@ pub struct ThemeTokens {
     pub accent_on_primary: RgbHex,
     pub shadow_primary_alpha: u8,
     pub shadow_tight_alpha: u8,
+}
+
+impl ThemeTokens {
+    /// Derives a cohesive borderless 4-level tonal palette when the user supplies a custom
+    /// panel surface color and/or custom accent color (`#RRGGBB`). Returns `(tokens, is_dark)`.
+    pub fn with_custom_colors(
+        mut self,
+        base_is_dark: bool,
+        custom_surface_hex: Option<&str>,
+        custom_accent_hex: Option<&str>,
+    ) -> (Self, bool) {
+        let surface_opt = custom_surface_hex.and_then(RgbHex::parse_hex);
+        let accent_opt = custom_accent_hex.and_then(RgbHex::parse_hex);
+        let is_dark = surface_opt.map_or(base_is_dark, RgbHex::is_dark);
+
+        if let Some(surface) = surface_opt {
+            if is_dark {
+                self.bg_window = surface;
+                self.bg_surface = surface.mix(RgbHex(0xFFFFFF), 0.055);
+                self.bg_input = surface.mix(RgbHex(0xFFFFFF), 0.04);
+                self.bg_elevated = surface.mix(RgbHex(0xFFFFFF), 0.105);
+                self.bg_hover = surface.mix(RgbHex(0xFFFFFF), 0.155);
+                self.bg_code = surface.mix(RgbHex(0x000000), 0.24);
+                self.text_primary = RgbHex(0xF1F5F9);
+                self.text_secondary = RgbHex(0x94A3B8);
+                self.text_muted = RgbHex(0x64748B);
+                self.accent_green = RgbHex(0x22C55E);
+                self.accent_green_soft = surface.mix(self.accent_green, 0.20);
+                self.accent_amber = RgbHex(0xF59E0B);
+                self.accent_amber_soft = surface.mix(self.accent_amber, 0.20);
+                self.accent_purple = RgbHex(0xA78BFA);
+                self.accent_purple_soft = surface.mix(self.accent_purple, 0.22);
+                self.accent_red = RgbHex(0xEF4444);
+                self.shadow_primary_alpha = 102;
+                self.shadow_tight_alpha = 41;
+            } else {
+                // Keep subtle 4-level tonal contrast even when the user picks pure `#FFFFFF`.
+                let (win, card) = if surface.relative_luminance() > 0.94 {
+                    (surface.mix(RgbHex(0x0F172A), 0.02), RgbHex(0xFFFFFF))
+                } else {
+                    (surface, surface.mix(RgbHex(0xFFFFFF), 0.56))
+                };
+                self.bg_window = win;
+                self.bg_surface = card;
+                self.bg_input = win.mix(RgbHex(0x0F172A), 0.045);
+                self.bg_elevated = win.mix(RgbHex(0x0F172A), 0.07);
+                self.bg_hover = win.mix(RgbHex(0x0F172A), 0.10);
+                self.bg_code = win.mix(RgbHex(0x0F172A), 0.055);
+                self.text_primary = RgbHex(0x0F172A);
+                self.text_secondary = RgbHex(0x475569);
+                self.text_muted = RgbHex(0x64748B);
+                self.accent_green = RgbHex(0x16A34A);
+                self.accent_green_soft = win.mix(self.accent_green, 0.15);
+                self.accent_amber = RgbHex(0xD97706);
+                self.accent_amber_soft = win.mix(self.accent_amber, 0.16);
+                self.accent_purple = RgbHex(0x7C3AED);
+                self.accent_purple_soft = win.mix(self.accent_purple, 0.14);
+                self.accent_red = RgbHex(0xDC2626);
+                self.shadow_primary_alpha = 61;
+                self.shadow_tight_alpha = 26;
+            }
+        }
+
+        if surface_opt.is_some() || accent_opt.is_some() {
+            let accent = accent_opt.unwrap_or(self.accent_blue);
+            self.accent_blue = accent;
+            self.accent_blue_soft = if is_dark {
+                self.bg_window.mix(accent, 0.22)
+            } else {
+                self.bg_window.mix(accent, 0.14)
+            };
+            self.bg_selected = if is_dark {
+                self.bg_surface.mix(accent, 0.20)
+            } else {
+                self.bg_surface.mix(accent, 0.12)
+            };
+            let white = RgbHex(0xFFFFFF);
+            let dark_ink = RgbHex(0x0F172A);
+            self.accent_on_primary =
+                if accent.contrast_ratio(white) >= accent.contrast_ratio(dark_ink) {
+                    white
+                } else {
+                    dark_ink
+                };
+        }
+
+        (self, is_dark)
+    }
 }
 
 /// Color tokens for the default dark theme (`One Dark`).
@@ -277,5 +434,31 @@ mod tests {
                 "primary CTA contrast too low for {id:?}: {ratio:.2}"
             );
         }
+    }
+
+    #[test]
+    fn custom_surface_and_accent_derive_accessible_tonal_hierarchy() {
+        assert_eq!(RgbHex::parse_hex("#f3f1ec"), Some(RgbHex(0xF3F1EC)));
+        assert_eq!(RgbHex::parse_hex("abc"), Some(RgbHex(0xAABBCC)));
+        assert!(RgbHex::parse_hex("not-hex").is_none());
+
+        // Warm eye-care light surface + muted slate accent.
+        let (light_tokens, light_dark) =
+            MINIMAL_LIGHT_TOKENS.with_custom_colors(false, Some("#F3F1EC"), Some("#475569"));
+        assert!(!light_dark);
+        assert_eq!(light_tokens.bg_window, RgbHex(0xF3F1EC));
+        assert_ne!(light_tokens.bg_window, light_tokens.bg_surface);
+        assert_ne!(light_tokens.bg_surface, light_tokens.bg_code);
+        assert_eq!(light_tokens.accent_blue, RgbHex(0x475569));
+        assert_eq!(light_tokens.accent_on_primary, RgbHex(0xFFFFFF));
+
+        // Dark charcoal surface + bright amber accent automatically picks dark ink on primary CTA.
+        let (dark_tokens, is_dark) =
+            ONE_DARK_TOKENS.with_custom_colors(true, Some("#1C1E24"), Some("#FACC15"));
+        assert!(is_dark);
+        assert_eq!(dark_tokens.bg_window, RgbHex(0x1C1E24));
+        assert_ne!(dark_tokens.bg_window, dark_tokens.bg_surface);
+        assert_ne!(dark_tokens.bg_window, dark_tokens.bg_code);
+        assert_eq!(dark_tokens.accent_on_primary, RgbHex(0x0F172A));
     }
 }

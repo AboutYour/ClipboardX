@@ -4,6 +4,30 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.4.0] - 2026-12-03
+
+### ✨ 新功能与视觉升级
+- **桌面贴纸（贴到屏幕 / Pin to Screen）**：支持通过预览底栏「贴到屏幕」、右键菜单或 `Ctrl+T` / `Cmd+T` 将任意图片、文本、代码、文件路径与色卡贴成独立无边框置顶贴纸悬浮在桌面上；支持多张并存、左键盲拖、滚轮缩放（`50%–250%`）、`Ctrl/Cmd+滚轮` 调不透明度（`30%–100%`）、`Ctrl/Cmd+0` 还原、图片悬停底部磨砂胶囊（含一键 OCR 与复制）及双击/`Esc` 关闭，并在常规页开放默认不透明度与关闭行为设置。
+- **唤起弹出位置三选一（多屏防越界）**：在「常规与快捷键」新增 **自动贴边 / 跟随鼠标 / 记住上次位置** 三选一卡片，自动感知鼠标所在显示器工作区并防越界裁剪，拖动主面板后自动记住上次坐标。
+- **全局等比界面缩放（`90%–150%`）与自定义主题配色**：在「外观与双主题」新增 `5%` 步进全局等比窗口与控件缩放；新增自定义面板底色与主题强调色（支持精选护眼低饱和圆点与 `#HEX` 输入），内置 WCAG 自动对比度保护与 4 级零描边色阶派生。
+- **全新高光蓝宝石品牌图标 & 无底框玻璃嵌入悬浮胶囊**：全平台统一升级为高光蓝宝石四叶交叉 X 剪贴板矢量图标（Windows 多尺寸 `.ico` / macOS HIG `.icns` / Linux SVG / 系统托盘 / 应用内 UI），桌面悬浮胶囊同步升级为无底框玻璃封铸嵌入式深浅双色图标。
+
+### 🐛 问题修复与打磨
+- **根治长按 `Alt + V` 面板闪烁与 `vvvvvvvv` 漏入搜索框**：重构全局热键状态机抑制 OS `WM_HOTKEY` 自动连发，并在主面板新增热键物理释放守卫，确保主键完全松开后再移交搜索框焦点。
+- **精简 Windows 任务管理器进程显示名与设置页排版打磨**：将 Windows 可执行文件描述精简为纯净的 `ClipboardX`；优化「常规与快捷键」三选一卡片与按钮对齐，并同步更新中英双语 README。
+
+---
+
+### ✨ What's New & Visual Polish (English)
+- **Pin to Screen (Floating Desktop Stickers)**: Pin any image, text, code snippet, file list, or color swatch as an independent borderless always-on-top desktop sticker via the preview bar, context menu, or `Ctrl+T` / `Cmd+T`. Supports cascading multi-stickers, blind drag, wheel zoom (`50%–250%`), `Ctrl/Cmd+wheel` opacity (`30%–100%`), `Ctrl/Cmd+0` reset, hover frosted toolbar (with one-click OCR & copy), and configurable defaults in General settings.
+- **3-Mode Popup Positioning (Multi-Monitor Aware)**: Added **Auto Edge / Follow Cursor / Remember Last** under General & Shortcuts, clamping gracefully inside the active cursor monitor's work area and persisting manual window drags.
+- **Global Proportional UI Zoom (`90%–150%`) & Custom Theme Colors**: Added `5%`-step proportional UI/window scaling alongside custom panel background & accent colors (curated eye-care low-saturation presets + `#HEX` input) with automatic WCAG contrast protection and 4-level borderless tonal derivation.
+- **Refreshed Sapphire-X Brand Icon & Frameless Glass-Embedded Capsule**: Unified the new high-gloss sapphire-X clipboard icon across Windows multi-size `.ico`, macOS Apple HIG `.icns`, Linux SVG, system tray, and in-app UI, with a frameless glass-embedded icon for the floating desktop capsule.
+
+### 🐛 Bug Fixes & Refinements (English)
+- **Fixed Long-Press `Alt + V` Flicker & `vvvvvvvv` Leaking into Search**: Suppressed OS `WM_HOTKEY` auto-repeat during hold sessions and added a physical key-release focus guard so held shortcut keys never leak into the search box.
+- **Cleaner Windows Task Manager Process Name & UI Polish**: Simplified the Windows executable `FileDescription` to `ClipboardX`, refined General & Shortcuts card alignment, and updated bilingual README documentation.
+
 ## [v0.3.6] - 2026-12-03
 
 ### 🐛 问题修复

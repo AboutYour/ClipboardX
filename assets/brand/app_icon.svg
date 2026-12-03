@@ -22,11 +22,11 @@
       <stop offset="0%" stop-color="#60A5FA"/>
       <stop offset="100%" stop-color="#2563EB"/>
     </linearGradient>
-    <linearGradient id="xMain" x1="46" y1="51" x2="78" y2="83" gradientUnits="userSpaceOnUse">
+    <linearGradient id="xMain" x1="38" y1="44" x2="84" y2="90" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#1D4ED8"/>
       <stop offset="100%" stop-color="#3B82F6"/>
     </linearGradient>
-    <linearGradient id="xAccent" x1="78" y1="51" x2="46" y2="83" gradientUnits="userSpaceOnUse">
+    <linearGradient id="xAccent" x1="84" y1="44" x2="38" y2="90" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#38BDF8"/>
       <stop offset="100%" stop-color="#2563EB"/>
     </linearGradient>
@@ -36,8 +36,8 @@
   <rect x="40" y="34" width="58" height="72" rx="14" transform="rotate(6 69 70)" fill="url(#backCard)"/>
   <rect x="31" y="29" width="60" height="74" rx="14" fill="url(#frontCard)"/>
   <rect x="46" y="21" width="30" height="14" rx="7" fill="url(#clipBar)"/>
-  <rect x="55" y="26" width="12" height="4" rx="2" fill="#E0F2FE" fill-opacity="0.9"/>
-  <path d="M48 53.5L74 79.5" stroke="url(#xMain)" stroke-width="8.5" stroke-linecap="round"/>
-  <path d="M74 53.5L48 79.5" stroke="url(#xAccent)" stroke-width="8.5" stroke-linecap="round"/>
-  <circle cx="61" cy="66.5" r="3.6" fill="#FFFFFF" fill-opacity="0.22"/>
+  <rect x="55" y="26" width="12" height="4" rx="2" fill="#E0F2FE" fill-opacity="0.92"/>
+  <path d="M58.47 43.53L84.47 69.53A14.8 14.8 0 0 1 63.53 90.47L37.53 64.47A14.8 14.8 0 0 1 58.47 43.53Z" fill="url(#xMain)"/>
+  <path d="M84.47 64.47L58.47 90.47A14.8 14.8 0 0 1 37.53 69.53L63.53 43.53A14.8 14.8 0 0 1 84.47 64.47Z" fill="url(#xAccent)"/>
+  <circle cx="61" cy="67" r="4.8" fill="#FFFFFF" fill-opacity="0.24"/>
 </svg>

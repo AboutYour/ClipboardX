@@ -1,5 +1,6 @@
 pub mod capsule;
 pub mod hover_preview_popup;
+pub mod pin_sticker;
 pub mod tray_menu;
 
 use std::cell::{Cell, RefCell};
@@ -8,15 +9,16 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use clipboardx_model::{
-    CapsuleExpandTrigger, HotkeyEventKind, LayoutSpec, PlatformBridge, SettingsTab, ThemeId,
-    WindowBlurBehavior,
+    CapsuleExpandTrigger, ClipItemId, ClipKind, HotkeyEventKind, LayoutSpec, PlatformBridge,
+    SettingsTab, SmartSubtype, WindowBlurBehavior, WindowPopupPosition,
 };
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     HoverPopupPlacement, TrayAction, WindowResizeEdge, apply_own_window_visual_bounds,
     bring_own_window_to_front, configure_custom_shadow_window, configure_transient_popup_window,
-    cursor_screen_y, is_any_mouse_button_down, is_cursor_over_hover_preview,
-    is_cursor_over_own_window, is_left_mouse_button_down, move_own_window_visual_to,
+    cursor_monitor_work_area, cursor_screen_pos, cursor_screen_y, is_any_mouse_button_down,
+    is_cursor_over_hover_preview, is_cursor_over_own_window, is_hotkey_any_key_held,
+    is_hotkey_main_key_held, is_left_mouse_button_down, move_own_window_visual_to,
     own_window_monitor_work_area, own_window_visual_origin, own_window_visual_rect,
     position_hover_preview_popup, predict_clamped_visual_origin, remember_own_window_hwnd,
     reset_hover_preview_popup_hwnd, reset_transient_popup_hwnd, resize_own_window_clamped,
@@ -29,11 +31,14 @@ use clipboardx_platform::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, CursorStyle, Entity, Image,
-    MouseButton, Render, ResizeEdge, Task, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div, point, px, size,
+    ImageFormat, MouseButton, Render, ResizeEdge, Task, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div, point, px, size,
 };
 
-use crate::history::{HistoryPanel, HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
+use crate::history::preview::PreparedPreview;
+use crate::history::{
+    HistoryPanel, HoverPreviewRequest, HoverPreviewTarget, PanelRequest, load_data_uri_image,
+};
 use crate::icons::{BlindDragTracker, is_blind_dragging};
 use crate::settings::SettingsView;
 use crate::shell::capsule::{
@@ -44,10 +49,14 @@ use crate::shell::hover_preview_popup::{
     HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
     HoverPreviewPopupView, HoverPreviewSpec, compute_spec_geometry,
 };
+use crate::shell::pin_sticker::{
+    PinStickerPayload, PinStickerView, compute_pin_base_size, next_cascade_offset,
+    pin_window_total_size,
+};
 use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuView};
 use crate::state::{AppRuntime, UiEvent};
 use crate::theme::{
-    MotionSpec, ThemePalette, ease_out_expo_cubic, lerp_f32, resolve_theme_id, spring_overshoot,
+    MotionSpec, ThemePalette, ThemeSignature, ease_out_expo_cubic, lerp_f32, spring_overshoot,
     sync_component_theme,
 };
 
@@ -162,6 +171,84 @@ impl ShellMorphAnim {
             p,
             raw >= 1.0,
         )
+    }
+}
+
+/// Input parameters for resolving main panel invocation coordinates across monitor layouts.
+pub(crate) struct PopupPositionInput {
+    pub mode: WindowPopupPosition,
+    pub phys_w: i32,
+    pub phys_h: i32,
+    pub margin: i32,
+    pub cursor_pos: Option<(i32, i32)>,
+    pub cursor_work_area: Option<(i32, i32, i32, i32)>,
+    pub remembered_origin: Option<(i32, i32)>,
+    pub fallback_work_area: Option<(i32, i32, i32, i32)>,
+}
+
+/// Computes target physical visual `(x, y)` origin for invoking the main panel according to
+/// the user's `WindowPopupPosition` setting (`AutoEdge` / `FollowCursor` / `RememberLast`),
+/// always clamped strictly inside the active monitor work area.
+pub(crate) fn compute_popup_visual_origin(input: PopupPositionInput) -> Option<(i32, i32)> {
+    let PopupPositionInput {
+        mode,
+        phys_w,
+        phys_h,
+        margin,
+        cursor_pos,
+        cursor_work_area,
+        remembered_origin,
+        fallback_work_area,
+    } = input;
+    let work = cursor_work_area.or(fallback_work_area)?;
+    let (wl, wt, wr, wb) = work;
+    let min_x = wl + margin;
+    let max_x = (wr - phys_w - margin).max(min_x);
+    let min_y = wt + margin;
+    let max_y = (wb - phys_h - margin).max(min_y);
+
+    match mode {
+        WindowPopupPosition::AutoEdge => {
+            let x = max_x;
+            let y = (wt + (wb - wt - phys_h) / 2).clamp(min_y, max_y);
+            Some((x, y))
+        }
+        WindowPopupPosition::FollowCursor => {
+            if let Some((cx, cy)) = cursor_pos {
+                let offset = (margin.max(8) + 6).min(24);
+                let x = (cx + offset).clamp(min_x, max_x);
+                let y = (cy + offset).clamp(min_y, max_y);
+                Some((x, y))
+            } else {
+                let x = (wl + (wr - wl - phys_w) / 2).clamp(min_x, max_x);
+                let y = (wt + (wb - wt - phys_h) / 2).clamp(min_y, max_y);
+                Some((x, y))
+            }
+        }
+        WindowPopupPosition::RememberLast => {
+            if let Some((rx, ry)) = remembered_origin {
+                // Clamp gently against the fallback/current work area if known, preserving multi-monitor positions
+                // when `rx, ry` already sit on another screen.
+                if let Some((fwl, fwt, fwr, fwb)) = fallback_work_area
+                    && rx >= fwl - phys_w / 2
+                    && rx <= fwr
+                    && ry >= fwt - phys_h / 2
+                    && ry <= fwb
+                {
+                    let fmin_x = fwl + margin;
+                    let fmax_x = (fwr - phys_w - margin).max(fmin_x);
+                    let fmin_y = fwt + margin;
+                    let fmax_y = (fwb - phys_h - margin).max(fmin_y);
+                    Some((rx.clamp(fmin_x, fmax_x), ry.clamp(fmin_y, fmax_y)))
+                } else {
+                    Some((rx, ry))
+                }
+            } else {
+                let x = (wl + (wr - wl - phys_w) / 2).clamp(min_x, max_x);
+                let y = (wt + (wb - wt - phys_h) / 2).clamp(min_y, max_y);
+                Some((x, y))
+            }
+        }
     }
 }
 
@@ -457,7 +544,8 @@ pub struct AppWorkspaceView {
     capsule_settle_bounce_start: Option<Instant>,
     capsule_pulse_start: Option<Instant>,
 
-    active_theme_id: ThemeId,
+    active_theme_sig: ThemeSignature,
+    active_ui_scale_percent: u16,
     rendered_palette: ThemePalette,
     theme_transition: Option<ThemeTransition>,
 
@@ -472,8 +560,8 @@ impl AppWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let cfg = runtime.snapshot_config();
-        let active_theme_id = resolve_theme_id(&cfg, window.appearance());
-        let rendered_palette = ThemePalette::from_theme_id(active_theme_id);
+        let active_theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
+        let rendered_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&rendered_palette, Some(window), cx);
 
         let history_rt = Rc::clone(&runtime);
@@ -522,7 +610,8 @@ impl AppWorkspaceView {
             capsule_hover_pop_start: None,
             capsule_settle_bounce_start: None,
             capsule_pulse_start: None,
-            active_theme_id,
+            active_theme_sig,
+            active_ui_scale_percent: cfg.normalized_ui_scale_percent(),
             rendered_palette,
             theme_transition: None,
             page_transition: None,
@@ -531,6 +620,18 @@ impl AppWorkspaceView {
 
     pub fn is_on_settings(&self) -> bool {
         self.page == ActivePage::Settings
+    }
+
+    fn dual_width(&self) -> f32 {
+        self.runtime.snapshot_config().scaled_dual_width()
+    }
+
+    fn slim_width(&self) -> f32 {
+        self.runtime.snapshot_config().scaled_slim_width()
+    }
+
+    fn base_height(&self) -> f32 {
+        self.runtime.snapshot_config().scaled_window_height()
     }
 
     pub fn is_window_pinned(&self) -> bool {
@@ -591,6 +692,10 @@ impl AppWorkspaceView {
                     };
                 }
             } else if let Some((pl, pt, pr, pb)) = own_window_visual_rect() {
+                // Persist last manually dragged panel position for `WindowPopupPosition::RememberLast`.
+                self.runtime.update_config(|c| {
+                    c.remembered_window_origin = Some((pl, pt));
+                });
                 // FullPanel drag release: keep the panel freely in place without magnetic edge
                 // snapping, while updating the capsule placement so subsequent collapse stays natural.
                 let pw = (pr - pl).max(1);
@@ -747,15 +852,12 @@ impl AppWorkspaceView {
                         target_height,
                         apply_slim,
                     } => {
-                        self.locked_shell_rect = Some((
-                            morph.to_x,
-                            morph.to_y,
-                            LayoutSpec::WINDOW_SLIM_WIDTH,
-                            target_height,
-                        ));
+                        let slim_w = self.slim_width();
+                        self.locked_shell_rect =
+                            Some((morph.to_x, morph.to_y, slim_w, target_height));
                         let scale = window.scale_factor();
                         let win_handle = window.window_handle();
-                        let phys_w = (LayoutSpec::WINDOW_SLIM_WIDTH * scale).round() as i32;
+                        let phys_w = (slim_w * scale).round() as i32;
                         let phys_h = (target_height * scale).round() as i32;
                         let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
                         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
@@ -778,11 +880,7 @@ impl AppWorkspaceView {
                             };
                             if !placed {
                                 let _ = win_handle.update(cx, |_, window, _| {
-                                    resize_visual_window(
-                                        window,
-                                        LayoutSpec::WINDOW_SLIM_WIDTH,
-                                        target_height,
-                                    );
+                                    resize_visual_window(window, slim_w, target_height);
                                 });
                             }
                             let _ = win_handle.update(cx, |_, window, cx| {
@@ -880,14 +978,17 @@ impl AppWorkspaceView {
         self.shell_morph = None;
         self.locked_shell_rect = None;
 
+        let dual_w = self.dual_width();
+        let slim_w = self.slim_width();
+
         if !target_slim {
-            // Slim (328) -> Dual (680): pre-calculate clamped physical target origin `(sx, sy)` and
+            // Slim -> Dual: pre-calculate clamped physical target origin `(sx, sy)` and
             // pre-commit `shell_morph` at `from_x = (pre_x - sx) / scale` before `SetWindowPos` so
             // the synchronous `WM_SIZE` repaint lands at `0.0px` physical error.
             let pre_origin = own_window_visual_origin();
             self.pre_expand_origin = pre_origin;
             self.expanded_settled_origin = None;
-            let phys_w = (LayoutSpec::WINDOW_DUAL_WIDTH * scale).round() as i32;
+            let phys_w = (dual_w * scale).round() as i32;
             let phys_h = (cur_h * scale).round() as i32;
             let animate = cfg.smooth_collapse_animation;
             let predicted =
@@ -911,15 +1012,15 @@ impl AppWorkspaceView {
                             ws.shell_morph = Some(ShellMorphAnim {
                                 from_x,
                                 from_y,
-                                from_w: LayoutSpec::WINDOW_SLIM_WIDTH,
+                                from_w: slim_w,
                                 from_h: cur_h,
                                 from_r: LayoutSpec::WINDOW_RADIUS,
                                 to_x: 0.0,
                                 to_y: 0.0,
-                                to_w: LayoutSpec::WINDOW_DUAL_WIDTH,
+                                to_w: dual_w,
                                 to_h: cur_h,
                                 to_r: LayoutSpec::WINDOW_RADIUS,
-                                inner_w: LayoutSpec::WINDOW_DUAL_WIDTH,
+                                inner_w: dual_w,
                                 inner_h: cur_h,
                                 fade_content: false,
                                 glide_window: None,
@@ -940,7 +1041,7 @@ impl AppWorkspaceView {
                 };
                 if !placed {
                     let _ = win_handle.update(cx, |_, window, _| {
-                        resize_visual_window(window, LayoutSpec::WINDOW_DUAL_WIDTH, cur_h);
+                        resize_visual_window(window, dual_w, cur_h);
                     });
                 }
 
@@ -953,10 +1054,8 @@ impl AppWorkspaceView {
                 });
             }));
         } else {
-            // Dual (680) -> Slim (328): keep HistoryPanel static at 680px while the outer GPU shell
-            // morphs `(0, 0, 680) -> (to_x, to_y, 328)` over 180ms, then shrink HWND atomically.
-            let phys_dual_w = (LayoutSpec::WINDOW_DUAL_WIDTH * scale).round() as i32;
-            let phys_slim_w = (LayoutSpec::WINDOW_SLIM_WIDTH * scale).round() as i32;
+            let phys_dual_w = (dual_w * scale).round() as i32;
+            let phys_slim_w = (slim_w * scale).round() as i32;
             let phys_h = (cur_h * scale).round() as i32;
             let work_area = own_window_monitor_work_area();
             let (target_origin, to_x, to_y) = if let Some(cur_origin) = own_window_visual_origin() {
@@ -979,29 +1078,22 @@ impl AppWorkspaceView {
                 self.history.update(cx, |h, cx| {
                     h.apply_slim_mode(true, window, cx);
                 });
-                self.schedule_clamped_resize(
-                    LayoutSpec::WINDOW_SLIM_WIDTH,
-                    cur_h,
-                    target_origin,
-                    false,
-                    window,
-                    cx,
-                );
+                self.schedule_clamped_resize(slim_w, cur_h, target_origin, false, window, cx);
                 return;
             }
 
             self.shell_morph = Some(ShellMorphAnim {
                 from_x: 0.0,
                 from_y: 0.0,
-                from_w: LayoutSpec::WINDOW_DUAL_WIDTH,
+                from_w: dual_w,
                 from_h: cur_h,
                 from_r: LayoutSpec::WINDOW_RADIUS,
                 to_x,
                 to_y,
-                to_w: LayoutSpec::WINDOW_SLIM_WIDTH,
+                to_w: slim_w,
                 to_h: cur_h,
                 to_r: LayoutSpec::WINDOW_RADIUS,
-                inner_w: LayoutSpec::WINDOW_DUAL_WIDTH,
+                inner_w: dual_w,
                 inner_h: cur_h,
                 fade_content: false,
                 glide_window: None,
@@ -1035,13 +1127,13 @@ impl AppWorkspaceView {
     /// Triggers a `280ms` VSync-driven global `ThemePalette::lerp` cross-fade.
     fn sync_theme_transition(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let cfg = self.runtime.snapshot_config();
-        let next_id = resolve_theme_id(&cfg, window.appearance());
-        if next_id == self.active_theme_id {
+        let next_sig = ThemeSignature::from_config(&cfg, window.appearance());
+        if next_sig == self.active_theme_sig {
             return;
         }
-        self.active_theme_id = next_id;
+        self.active_theme_sig = next_sig;
         let from = self.rendered_palette.clone();
-        let to = ThemePalette::from_theme_id(next_id);
+        let to = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&to, Some(window), cx);
 
         self.theme_transition = Some(ThemeTransition {
@@ -1056,7 +1148,7 @@ impl AppWorkspaceView {
 
     fn current_visual_height(&self, window: &Window) -> f32 {
         let raw_h = f32::from(window.viewport_size().height) - WINDOW_SHADOW_MARGIN * 2.0;
-        raw_h.max(LayoutSpec::WINDOW_HEIGHT)
+        raw_h.max(self.base_height())
     }
 
     fn ensure_settings_view(
@@ -1141,13 +1233,15 @@ impl AppWorkspaceView {
             s.focus_self(window, cx);
         });
 
-        if slim_now || cur_visual_w < LayoutSpec::WINDOW_DUAL_WIDTH {
+        let dual_w = self.dual_width();
+        let slim_w = self.slim_width();
+        if slim_now || cur_visual_w < dual_w {
             let origin = own_window_visual_origin();
             self.pre_settings_origin = origin;
             self.settings_settled_origin = None;
             let scale = window.scale_factor().max(0.5);
             let win_handle = window.window_handle();
-            let phys_w = (LayoutSpec::WINDOW_DUAL_WIDTH * scale).round() as i32;
+            let phys_w = (dual_w * scale).round() as i32;
             let phys_h = (cur_h * scale).round() as i32;
             let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
             let predicted = predict_clamped_visual_origin(phys_w, phys_h, origin, phys_margin);
@@ -1167,15 +1261,15 @@ impl AppWorkspaceView {
                         ws.shell_morph = Some(ShellMorphAnim {
                             from_x,
                             from_y,
-                            from_w: LayoutSpec::WINDOW_SLIM_WIDTH,
+                            from_w: slim_w,
                             from_h: cur_h,
                             from_r: LayoutSpec::WINDOW_RADIUS,
                             to_x: 0.0,
                             to_y: 0.0,
-                            to_w: LayoutSpec::WINDOW_DUAL_WIDTH,
+                            to_w: dual_w,
                             to_h: cur_h,
                             to_r: LayoutSpec::WINDOW_RADIUS,
-                            inner_w: LayoutSpec::WINDOW_DUAL_WIDTH,
+                            inner_w: dual_w,
                             inner_h: cur_h,
                             fade_content: true,
                             glide_window: None,
@@ -1194,7 +1288,7 @@ impl AppWorkspaceView {
                 };
                 if !placed {
                     let _ = win_handle.update(cx, |_, window, _| {
-                        resize_visual_window(window, LayoutSpec::WINDOW_DUAL_WIDTH, cur_h);
+                        resize_visual_window(window, dual_w, cur_h);
                     });
                 }
 
@@ -1238,9 +1332,11 @@ impl AppWorkspaceView {
         });
 
         if self.was_slim_before_settings || slim_restore {
+            let dual_w = self.dual_width();
+            let slim_w = self.slim_width();
             let scale = window.scale_factor().max(0.5);
-            let phys_dual_w = (LayoutSpec::WINDOW_DUAL_WIDTH * scale).round() as i32;
-            let phys_slim_w = (LayoutSpec::WINDOW_SLIM_WIDTH * scale).round() as i32;
+            let phys_dual_w = (dual_w * scale).round() as i32;
+            let phys_slim_w = (slim_w * scale).round() as i32;
             let phys_h = (cur_h * scale).round() as i32;
             let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
             let work_area = own_window_monitor_work_area();
@@ -1264,15 +1360,15 @@ impl AppWorkspaceView {
             self.shell_morph = Some(ShellMorphAnim {
                 from_x: 0.0,
                 from_y: 0.0,
-                from_w: LayoutSpec::WINDOW_DUAL_WIDTH,
+                from_w: dual_w,
                 from_h: cur_h,
                 from_r: LayoutSpec::WINDOW_RADIUS,
                 to_x,
                 to_y,
-                to_w: LayoutSpec::WINDOW_SLIM_WIDTH,
+                to_w: slim_w,
                 to_h: cur_h,
                 to_r: LayoutSpec::WINDOW_RADIUS,
-                inner_w: LayoutSpec::WINDOW_SLIM_WIDTH,
+                inner_w: slim_w,
                 inner_h: cur_h,
                 fade_content: false,
                 glide_window: None,
@@ -1319,9 +1415,9 @@ impl AppWorkspaceView {
         let scale = window.scale_factor().max(0.5);
         let cur_h = self.current_visual_height(window);
         let cur_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
-            LayoutSpec::WINDOW_DUAL_WIDTH
+            self.dual_width()
         } else {
-            LayoutSpec::WINDOW_SLIM_WIDTH
+            self.slim_width()
         };
         let (from_x, from_y, from_w, from_h, from_r) = if let Some(m) = self.shell_morph {
             let (cx_loc, cy_loc, cw, ch, cr, _, _) = m.sample(now);
@@ -1432,11 +1528,11 @@ impl AppWorkspaceView {
             let (cx_loc, cy_loc, cw, ch, cr, _, _) = m.sample(now);
             let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim()
             {
-                LayoutSpec::WINDOW_DUAL_WIDTH
+                self.dual_width()
             } else {
-                LayoutSpec::WINDOW_SLIM_WIDTH
+                self.slim_width()
             };
-            let target_h = LayoutSpec::WINDOW_HEIGHT;
+            let target_h = self.base_height();
             if from_hover {
                 self.hover_expanded_panel = true;
             }
@@ -1478,18 +1574,32 @@ impl AppWorkspaceView {
             (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_RADIUS);
 
         let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
-            LayoutSpec::WINDOW_DUAL_WIDTH
+            self.dual_width()
         } else {
-            LayoutSpec::WINDOW_SLIM_WIDTH
+            self.slim_width()
         };
-        let target_h = LayoutSpec::WINDOW_HEIGHT;
+        let target_h = self.base_height();
         let scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
         let phys_w = (target_w * scale).round() as i32;
         let phys_h = (target_h * scale).round() as i32;
         let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
 
-        let (target_panel_origin, from_x, from_y) = if let (Some(cap_rect), Some(work)) =
+        let cfg = self.runtime.snapshot_config();
+        let (target_panel_origin, from_x, from_y) = if !from_hover
+            && cfg.popup_position != WindowPopupPosition::AutoEdge
+            && let Some((px_x, px_y)) = compute_popup_visual_origin(PopupPositionInput {
+                mode: cfg.popup_position,
+                phys_w,
+                phys_h,
+                margin: phys_margin,
+                cursor_pos: cursor_screen_pos(),
+                cursor_work_area: cursor_monitor_work_area(),
+                remembered_origin: cfg.remembered_window_origin,
+                fallback_work_area: own_window_monitor_work_area(),
+            }) {
+            (Some((px_x, px_y)), 0.0, 0.0)
+        } else if let (Some(cap_rect), Some(work)) =
             (own_window_visual_rect(), own_window_monitor_work_area())
         {
             let (px_x, px_y, new_free_offset) = compute_panel_bounds_from_capsule(
@@ -1671,8 +1781,23 @@ impl AppWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if config_changed {
-            self.capsule_expand_trigger = self.runtime.snapshot_config().capsule_expand_trigger;
+            let cfg = self.runtime.snapshot_config();
+            self.capsule_expand_trigger = cfg.capsule_expand_trigger;
             self.sync_theme_transition(window, cx);
+            let next_scale_pct = cfg.normalized_ui_scale_percent();
+            if next_scale_pct != self.active_ui_scale_percent {
+                self.active_ui_scale_percent = next_scale_pct;
+                if self.stage == FloatingStage::FullPanel {
+                    let target_w =
+                        if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
+                            self.dual_width()
+                        } else {
+                            self.slim_width()
+                        };
+                    let target_h = self.base_height();
+                    self.schedule_clamped_resize(target_w, target_h, None, false, window, cx);
+                }
+            }
             self.history.update(cx, |view, cx| {
                 view.refresh_locale_placeholders(window, cx);
                 view.refresh_items(cx);
@@ -1722,8 +1847,8 @@ impl Render for AppWorkspaceView {
         let now = Instant::now();
         if !self.has_active_animations() {
             let cfg = self.runtime.snapshot_config();
-            let resolved = resolve_theme_id(&cfg, window.appearance());
-            if resolved != self.active_theme_id && self.theme_transition.is_none() {
+            let resolved = ThemeSignature::from_config(&cfg, window.appearance());
+            if resolved != self.active_theme_sig && self.theme_transition.is_none() {
                 self.sync_theme_transition(window, cx);
             }
         }
@@ -2112,6 +2237,10 @@ pub struct ShellController {
     action_tx: mpsc::Sender<ShellAction>,
     tray_menu_rx: mpsc::Receiver<TrayAction>,
     tray_menu_tx: mpsc::Sender<TrayAction>,
+    pin_stickers: Vec<(u64, AnyWindowHandle, Entity<PinStickerView>)>,
+    pin_sticker_seq: u64,
+    pin_close_rx: mpsc::Receiver<u64>,
+    pin_close_tx: mpsc::Sender<u64>,
     wake_drain: Rc<dyn Fn()>,
     last_window_focused: bool,
     awaiting_initial_focus: bool,
@@ -2130,6 +2259,7 @@ impl ShellController {
     pub fn start(runtime: Rc<AppRuntime>, start_minimized: bool, cx: &mut App) {
         let (action_tx, action_rx) = mpsc::channel();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
+        let (pin_close_tx, pin_close_rx) = mpsc::channel();
         let controller = Rc::new(RefCell::new(Self {
             runtime,
             active_window: None,
@@ -2146,6 +2276,10 @@ impl ShellController {
             action_tx,
             tray_menu_rx,
             tray_menu_tx,
+            pin_stickers: Vec::new(),
+            pin_sticker_seq: 0,
+            pin_close_rx,
+            pin_close_tx,
             wake_drain: Rc::new(|| {}),
             last_window_focused: false,
             awaiting_initial_focus: false,
@@ -2660,6 +2794,121 @@ impl ShellController {
         }
     }
 
+    fn open_pin_sticker(&mut self, item_id: ClipItemId, cx: &mut App) {
+        self.close_hover_preview(cx);
+        let Ok(item) = self.runtime.service.get_item(item_id) else {
+            return;
+        };
+        let prepared = PreparedPreview::from_item(&item);
+
+        let (image, image_dims) = if item.summary.kind == ClipKind::Image {
+            let dims = (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32);
+            let full_img = item
+                .blob_ref
+                .as_deref()
+                .and_then(|hash| self.runtime.service.store().blobs().get_bytes(hash).ok())
+                .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+            if let Some(img) = full_img {
+                (Some(img), dims)
+            } else if let Some(thumb) = self.runtime.get_or_load_image_thumb(item_id) {
+                (Some(thumb.image), (thumb.orig_w, thumb.orig_h))
+            } else {
+                (None, dims)
+            }
+        } else if item.summary.subtype == SmartSubtype::Base64 {
+            (load_data_uri_image(item.full_text.trim()), (0, 0))
+        } else {
+            (None, (0, 0))
+        };
+
+        let (base_w, base_h) = compute_pin_base_size(&item, &prepared, image_dims);
+        let (total_w, total_h) = pin_window_total_size(base_w, base_h);
+
+        let sticker_id = self.pin_sticker_seq;
+        self.pin_sticker_seq = self.pin_sticker_seq.wrapping_add(1);
+        let (dx, dy) = next_cascade_offset(sticker_id);
+
+        let base_bounds = WindowBounds::centered(size(total_w, total_h), cx);
+        let cascaded_bounds = match base_bounds {
+            WindowBounds::Windowed(b) => WindowBounds::Windowed(Bounds::new(
+                point(b.origin.x + px(dx), b.origin.y + px(dy)),
+                b.size,
+            )),
+            other => other,
+        };
+
+        let options = WindowOptions {
+            window_bounds: Some(cascaded_bounds),
+            titlebar: None,
+            focus: true,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+
+        let payload = PinStickerPayload {
+            sticker_id,
+            item: Rc::new(item),
+            prepared: Rc::new(prepared),
+            image,
+            base_w,
+            base_h,
+        };
+
+        let runtime = Rc::clone(&self.runtime);
+        let close_tx = self.pin_close_tx.clone();
+        let wake = Rc::clone(&self.wake_drain);
+        let mut built_view: Option<Entity<PinStickerView>> = None;
+
+        let opened = cx.open_window(options, |window, cx| {
+            let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
+                let _ = close_tx.send(sid);
+                wake();
+            });
+            let view = cx.new(|cx| PinStickerView::new(runtime, payload, on_close, window, cx));
+            built_view = Some(view.clone());
+            cx.new(|cx| {
+                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+            })
+        });
+
+        match (opened, built_view) {
+            (Ok(handle), Some(view)) => {
+                self.pin_stickers.push((sticker_id, handle.into(), view));
+                if self.runtime.snapshot_config().pin_hide_panel_after_pin {
+                    self.handle_after_paste(cx);
+                }
+            }
+            (Err(err), _) => {
+                tracing::warn!(error = %err, "failed to open pinned desktop sticker window");
+            }
+            (Ok(_), None) => {}
+        }
+    }
+
+    fn sync_pin_stickers_theme(&mut self, cx: &mut App) {
+        self.pin_stickers.retain(|(_, handle, view)| {
+            let view = view.clone();
+            handle
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.sync_theme(window, cx));
+                })
+                .is_ok()
+        });
+    }
+
+    fn close_all_pin_stickers(&mut self, cx: &mut App) {
+        for (_, handle, _) in self.pin_stickers.drain(..) {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
     fn ensure_window(&mut self, settings_target: Option<Option<SettingsTab>>, cx: &mut App) {
         let open_settings_immediately = settings_target.is_some();
         let target_tab = settings_target.flatten();
@@ -2724,16 +2973,14 @@ impl ShellController {
         self.runtime.remember_foreground_window();
 
         let visual_w = if open_settings_immediately || !cfg.is_compact_mode {
-            LayoutSpec::WINDOW_DUAL_WIDTH
+            cfg.scaled_dual_width()
         } else {
-            LayoutSpec::WINDOW_SLIM_WIDTH
+            cfg.scaled_slim_width()
         };
+        let visual_h = cfg.scaled_window_height();
         let pad = WINDOW_SHADOW_MARGIN * 2.0;
 
-        let bounds = WindowBounds::centered(
-            size(px(visual_w + pad), px(LayoutSpec::WINDOW_HEIGHT + pad)),
-            cx,
-        );
+        let bounds = WindowBounds::centered(size(px(visual_w + pad), px(visual_h + pad)), cx);
         let options = WindowOptions {
             window_bounds: Some(bounds),
             titlebar: None,
@@ -2789,10 +3036,27 @@ impl ShellController {
             (Ok(handle), Some(view)) => {
                 let any_handle: AnyWindowHandle = handle.into();
                 remember_own_window_hwnd();
+                let mut scale = 1.0_f32;
                 let _ = any_handle.update(cx, |_, window, _| {
+                    scale = window.scale_factor().max(0.5);
                     sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
                 });
+                let phys_w = (visual_w * scale).round() as i32;
+                let phys_h = (visual_h * scale).round() as i32;
+                let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
                 let keep_topmost = cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                if let Some((px_x, px_y)) = compute_popup_visual_origin(PopupPositionInput {
+                    mode: cfg.popup_position,
+                    phys_w,
+                    phys_h,
+                    margin: phys_margin,
+                    cursor_pos: cursor_screen_pos(),
+                    cursor_work_area: cursor_monitor_work_area(),
+                    remembered_origin: cfg.remembered_window_origin,
+                    fallback_work_area: own_window_monitor_work_area(),
+                }) {
+                    apply_own_window_visual_bounds(px_x, px_y, phys_w, phys_h, Some(keep_topmost));
+                }
                 bring_own_window_to_front(keep_topmost);
                 #[cfg(target_os = "windows")]
                 let focused_now = is_own_process_foreground();
@@ -2955,6 +3219,7 @@ impl ShellController {
                 self.show_settings_inline(cx);
             }
             TrayAction::Quit => {
+                self.close_all_pin_stickers(cx);
                 self.destroy_hover_preview(cx);
                 self.close_tray_menu(cx);
                 cx.quit();
@@ -3164,6 +3429,10 @@ impl ShellController {
     }
 
     fn drain_pending_actions(&mut self, cx: &mut App) {
+        while let Ok(closed_sid) = self.pin_close_rx.try_recv() {
+            self.pin_stickers.retain(|(sid, _, _)| *sid != closed_sid);
+        }
+
         while let Ok(act) = self.tray_menu_rx.try_recv() {
             self.handle_tray_action(act, cx);
         }
@@ -3234,6 +3503,9 @@ impl ShellController {
                 ShellAction::Panel(PanelRequest::HoverPreview(req)) => {
                     self.request_hover_preview(req, cx);
                 }
+                ShellAction::Panel(PanelRequest::PinToScreen(item_id)) => {
+                    self.open_pin_sticker(item_id, cx);
+                }
                 ShellAction::CapsuleExpandFull => {
                     self.close_hover_preview(cx);
                     self.show_panel(cx);
@@ -3255,7 +3527,21 @@ impl ShellController {
         if let Some(ev) = hk_event {
             match ev {
                 HotkeyEventKind::TogglePanelPressed => match toggle_outcome {
-                    TriggerOutcome::Show => self.show_panel(cx),
+                    TriggerOutcome::Show => {
+                        self.show_panel(cx);
+                        if is_hotkey_main_key_held(&cfg.toggle_hotkey)
+                            && let Some((handle, view)) = self.active_window.as_ref().cloned()
+                        {
+                            let hk = cfg.toggle_hotkey.clone();
+                            let _ = handle.update(cx, |_, window, cx| {
+                                view.update(cx, |ws, cx| {
+                                    ws.history.update(cx, |h, cx| {
+                                        h.arm_hotkey_repeat_guard(&hk, window, cx);
+                                    });
+                                });
+                            });
+                        }
+                    }
                     TriggerOutcome::Hide => {
                         if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
                             self.hide_panel(cx);
@@ -3292,10 +3578,7 @@ impl ShellController {
             .map(|sm| sm.needs_modifier_polling())
             .unwrap_or(false);
         if needs_poll {
-            let held = self
-                .runtime
-                .platform
-                .is_hotkey_modifier_held(&cfg.toggle_hotkey);
+            let held = is_hotkey_any_key_held(&cfg.toggle_hotkey);
             let outcome = self
                 .runtime
                 .trigger_sm
@@ -3322,6 +3605,23 @@ impl ShellController {
             }
         }
 
+        // Release the hotkey search-input focus guard as soon as the physical trigger key lifts,
+        // restoring seamless type-to-search without any leaked auto-repeat characters.
+        if !is_hotkey_main_key_held(&cfg.toggle_hotkey)
+            && let Some((handle, view)) = self.active_window.as_ref().cloned()
+        {
+            let armed = view.read(cx).history.read(cx).has_hotkey_repeat_guard();
+            if armed {
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |ws, cx| {
+                        ws.history.update(cx, |h, cx| {
+                            h.release_hotkey_repeat_guard(window, cx);
+                        });
+                    });
+                });
+            }
+        }
+
         if let Some(action) = self.runtime.poll_tray_action() {
             self.handle_tray_action(action, cx);
         }
@@ -3341,6 +3641,7 @@ impl ShellController {
                     .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
                 let topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
                 set_own_window_topmost(topmost);
+                self.sync_pin_stickers_theme(cx);
             }
             if let Some((handle, view)) = &self.active_window {
                 let view = view.clone();
@@ -3616,6 +3917,60 @@ mod tests {
             assert_eq!(ex + plan.to_local_x.round() as i32, plan.cap_x);
             assert_eq!(ey + plan.to_local_y.round() as i32, plan.cap_y);
         }
+    }
+
+    #[test]
+    fn popup_position_supports_auto_edge_follow_cursor_and_remember_last() {
+        let work = Some((0, 0, 1920, 1040));
+        // AutoEdge docks cleanly against right edge, vertically centered.
+        let edge = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::AutoEdge,
+            phys_w: 680,
+            phys_h: 420,
+            margin: 12,
+            cursor_pos: Some((400, 300)),
+            cursor_work_area: work,
+            remembered_origin: None,
+            fallback_work_area: work,
+        });
+        assert_eq!(edge, Some((1920 - 680 - 12, (1040 - 420) / 2)));
+
+        // FollowCursor tracks cursor and clamps cleanly when near bottom-right corner.
+        let cur_mid = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::FollowCursor,
+            phys_w: 680,
+            phys_h: 420,
+            margin: 12,
+            cursor_pos: Some((300, 200)),
+            cursor_work_area: work,
+            remembered_origin: None,
+            fallback_work_area: work,
+        });
+        assert_eq!(cur_mid, Some((318, 218)));
+        let cur_corner = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::FollowCursor,
+            phys_w: 680,
+            phys_h: 420,
+            margin: 12,
+            cursor_pos: Some((1890, 1020)),
+            cursor_work_area: work,
+            remembered_origin: None,
+            fallback_work_area: work,
+        });
+        assert_eq!(cur_corner, Some((1920 - 680 - 12, 1040 - 420 - 12)));
+
+        // RememberLast restores previously dragged position safely.
+        let remembered = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::RememberLast,
+            phys_w: 680,
+            phys_h: 420,
+            margin: 12,
+            cursor_pos: Some((100, 100)),
+            cursor_work_area: work,
+            remembered_origin: Some((520, 260)),
+            fallback_work_area: work,
+        });
+        assert_eq!(remembered, Some((520, 260)));
     }
 
     #[test]

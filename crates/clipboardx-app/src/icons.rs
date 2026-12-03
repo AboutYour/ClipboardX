@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use clipboardx_platform::{
     begin_native_window_drag, cursor_screen_pos, move_own_window_visual_to,
@@ -9,8 +10,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AssetSource, ElementId, Hsla, IntoElement, MouseButton, MouseMoveEvent, Pixels,
-    Point, Result, Rgba, SharedString, Styled, Window, div, px, svg,
+    AnyElement, AssetSource, ElementId, Hsla, Image, ImageFormat, ImageSource, IntoElement,
+    MouseButton, MouseMoveEvent, ObjectFit, Pixels, Point, Result, SharedString, Styled, Window,
+    div, img, px, svg,
 };
 
 static BLIND_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -44,12 +46,6 @@ pub enum AppIcon {
     File,
     Copy,
     Clipboard,
-    BrandMarkFill,
-    BrandMarkFrame,
-    BrandMarkXMain,
-    BrandMarkXAccent,
-    BrandAppCard,
-    BrandAppClip,
 }
 
 impl AppIcon {
@@ -79,12 +75,6 @@ impl AppIcon {
             Self::File => "icons/file.svg",
             Self::Copy => "icons/copy.svg",
             Self::Clipboard => "icons/clipboard.svg",
-            Self::BrandMarkFill => "icons/brand_mark_fill.svg",
-            Self::BrandMarkFrame => "icons/brand_mark_frame.svg",
-            Self::BrandMarkXMain => "icons/brand_mark_x_main.svg",
-            Self::BrandMarkXAccent => "icons/brand_mark_x_accent.svg",
-            Self::BrandAppCard => "icons/brand_app_card.svg",
-            Self::BrandAppClip => "icons/brand_app_clip.svg",
         }
     }
 }
@@ -186,31 +176,43 @@ const APP_SVG_ASSETS: &[(&str, &[u8])] = &[
         AppIcon::Clipboard.asset_path(),
         include_bytes!("../../../assets/icons/clipboard.svg"),
     ),
-    (
-        AppIcon::BrandMarkFill.asset_path(),
-        include_bytes!("../../../assets/icons/brand_mark_fill.svg"),
-    ),
-    (
-        AppIcon::BrandMarkFrame.asset_path(),
-        include_bytes!("../../../assets/icons/brand_mark_frame.svg"),
-    ),
-    (
-        AppIcon::BrandMarkXMain.asset_path(),
-        include_bytes!("../../../assets/icons/brand_mark_x_main.svg"),
-    ),
-    (
-        AppIcon::BrandMarkXAccent.asset_path(),
-        include_bytes!("../../../assets/icons/brand_mark_x_accent.svg"),
-    ),
-    (
-        AppIcon::BrandAppCard.asset_path(),
-        include_bytes!("../../../assets/icons/brand_app_card.svg"),
-    ),
-    (
-        AppIcon::BrandAppClip.asset_path(),
-        include_bytes!("../../../assets/icons/brand_app_clip.svg"),
-    ),
 ];
+
+const BRAND_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/app_icon_256.png");
+const BRAND_CAPSULE_LIGHT_PNG: &[u8] =
+    include_bytes!("../../../assets/brand/capsule_mark_light_128.png");
+const BRAND_CAPSULE_NIGHT_PNG: &[u8] =
+    include_bytes!("../../../assets/brand/capsule_mark_night_128.png");
+
+fn brand_app_icon_image() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            BRAND_APP_ICON_PNG.to_vec(),
+        ))
+    }))
+}
+
+fn brand_capsule_mark_image(is_dark: bool) -> Arc<Image> {
+    static LIGHT_ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    static NIGHT_ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    if is_dark {
+        Arc::clone(NIGHT_ICON.get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                BRAND_CAPSULE_NIGHT_PNG.to_vec(),
+            ))
+        }))
+    } else {
+        Arc::clone(LIGHT_ICON.get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                BRAND_CAPSULE_LIGHT_PNG.to_vec(),
+            ))
+        }))
+    }
+}
 
 /// Unified asset source serving bundled application SVG icons first,
 /// falling back to `gpui_kit::assets::AllAssets` for supplementary controls.
@@ -246,88 +248,21 @@ pub fn app_icon(icon: AppIcon, size_px: f32, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-fn rgba_hex(hex: u32, alpha: f32) -> Hsla {
-    Rgba {
-        r: ((hex >> 16) & 0xFF) as f32 / 255.0,
-        g: ((hex >> 8) & 0xFF) as f32 / 255.0,
-        b: (hex & 0xFF) as f32 / 255.0,
-        a: alpha,
-    }
-    .into()
-}
-
-/// Renders the layered dual-tone ClipboardX brand mark used inside the floating glass capsule.
+/// Renders the frameless glass-embedded ClipboardX sapphire-X mark inside the floating capsule.
 pub fn brand_capsule_mark(size_px: f32, is_dark: bool) -> AnyElement {
-    let (body_fill, frame_color, x_main, x_accent) = if is_dark {
-        (
-            rgba_hex(0x60A5FA, 0.24),
-            rgba_hex(0x60A5FA, 1.0),
-            rgba_hex(0xF8FAFC, 1.0),
-            rgba_hex(0x60A5FA, 1.0),
-        )
-    } else {
-        (
-            rgba_hex(0x3B82F6, 0.14),
-            rgba_hex(0x2563EB, 1.0),
-            rgba_hex(0x1E3A8A, 1.0),
-            rgba_hex(0x2563EB, 1.0),
-        )
-    };
-
-    let layer = |icon: AppIcon, color: Hsla| {
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(app_icon(icon, size_px, color))
-    };
-
-    div()
-        .relative()
+    img(ImageSource::Image(brand_capsule_mark_image(is_dark)))
         .size(px(size_px))
+        .object_fit(ObjectFit::Contain)
         .flex_shrink_0()
-        .child(layer(AppIcon::BrandMarkFill, body_fill))
-        .child(layer(AppIcon::BrandMarkFrame, frame_color))
-        .child(layer(AppIcon::BrandMarkXMain, x_main))
-        .child(layer(AppIcon::BrandMarkXAccent, x_accent))
         .into_any_element()
 }
 
-/// Renders the ClipboardX squircle application icon with layered clipboard card and dual-tone X.
+/// Renders the full-color ClipboardX squircle application icon derived from `assets/brand/app_icon.svg`.
 pub fn brand_app_icon(size_px: f32) -> AnyElement {
-    let radius = (size_px * 0.225).max(5.0);
-    let layer = |icon: AppIcon, color: Hsla| {
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(app_icon(icon, size_px, color))
-    };
-
-    div()
-        .relative()
+    img(ImageSource::Image(brand_app_icon_image()))
         .size(px(size_px))
-        .rounded(px(radius))
-        .overflow_hidden()
+        .object_fit(ObjectFit::Contain)
         .flex_shrink_0()
-        .bg(rgba_hex(0x172554, 1.0))
-        .child(
-            div()
-                .absolute()
-                .right(px(-size_px * 0.18))
-                .bottom(px(-size_px * 0.22))
-                .size(px(size_px * 0.88))
-                .rounded(px(999.0))
-                .bg(rgba_hex(0x2563EB, 0.62)),
-        )
-        .child(layer(AppIcon::BrandAppCard, rgba_hex(0xF8FAFC, 0.98)))
-        .child(layer(AppIcon::BrandAppClip, rgba_hex(0x3B82F6, 1.0)))
-        .child(layer(AppIcon::BrandMarkXMain, rgba_hex(0x1D4ED8, 1.0)))
-        .child(layer(AppIcon::BrandMarkXAccent, rgba_hex(0x38BDF8, 1.0)))
         .into_any_element()
 }
 

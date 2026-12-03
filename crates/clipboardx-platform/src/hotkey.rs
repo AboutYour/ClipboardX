@@ -601,6 +601,11 @@ impl HotkeyTriggerStateMachine {
     /// Handles global hotkey press according to the configured trigger mode.
     pub fn on_hotkey_pressed(&mut self, mode: HotkeyTriggerMode, now: Instant) -> TriggerOutcome {
         if self.visible {
+            // Suppress OS auto-repeat `WM_HOTKEY` events emitted while the user is still holding
+            // the same shortcut combination during a HoldToPeek / SmartHybrid gesture.
+            if self.hold_session_active {
+                return TriggerOutcome::None;
+            }
             self.visible = false;
             self.pressed_at = None;
             self.hold_session_active = false;
@@ -1254,6 +1259,38 @@ mod tests {
         assert!(!sm.needs_modifier_polling());
         assert_eq!(
             sm.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, Instant::now()),
+            TriggerOutcome::Hide
+        );
+        assert!(!sm.is_visible());
+    }
+
+    #[test]
+    fn smart_hybrid_suppresses_os_auto_repeat_hotkey_during_hold() {
+        let mut sm = HotkeyTriggerStateMachine::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            sm.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
+            TriggerOutcome::Show
+        );
+        // OS auto-repeat fires another Pressed at +500ms while keys are still held -> must be ignored.
+        assert_eq!(
+            sm.on_hotkey_pressed(
+                HotkeyTriggerMode::SmartHybrid,
+                t0 + Duration::from_millis(500)
+            ),
+            TriggerOutcome::None
+        );
+        assert!(sm.is_visible());
+        assert!(sm.needs_modifier_polling());
+
+        // Releasing all keys after long hold cleanly hides the panel.
+        assert_eq!(
+            sm.on_modifier_tick(
+                HotkeyTriggerMode::SmartHybrid,
+                false,
+                260,
+                t0 + Duration::from_millis(620)
+            ),
             TriggerOutcome::Hide
         );
         assert!(!sm.is_visible());

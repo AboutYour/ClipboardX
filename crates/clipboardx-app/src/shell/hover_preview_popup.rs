@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use clipboardx_core::service::format_bytes;
 use clipboardx_model::{
-    ClipItem, ClipKind, ClipboardPayload, PlatformBridge, SmartSubtype, ThemeId, VaultEntry,
+    ClipItem, ClipKind, ClipboardPayload, PlatformBridge, SmartSubtype, VaultEntry,
 };
 use clipboardx_platform::{open_external_url, reveal_file_in_os};
 use gpui_kit::prelude::*;
@@ -21,8 +21,8 @@ use crate::history::preview::{
 use crate::shell::WINDOW_SHADOW_MARGIN;
 use crate::state::AppRuntime;
 use crate::theme::{
-    MotionSpec, ThemePalette, contrasting_fg_for_hex, ease_out_expo_cubic, lerp_f32,
-    mono_font_family, parse_hex_str_hsla, resolve_theme_id, ui_font_family, ui_weight_bold,
+    MotionSpec, ThemePalette, ThemeSignature, contrasting_fg_for_hex, ease_out_expo_cubic,
+    lerp_f32, mono_font_family, parse_hex_str_hsla, ui_font_family, ui_weight_bold,
 };
 
 /// Fixed outer visual canvas size of the pooled hover preview window (`340 × 268`).
@@ -196,7 +196,7 @@ pub struct HoverPreviewSpec {
 pub struct HoverPreviewPopupView {
     runtime: Rc<AppRuntime>,
     spec: HoverPreviewSpec,
-    cached_theme_id: ThemeId,
+    cached_theme_sig: ThemeSignature,
     cached_palette: ThemePalette,
     entrance_started_at: Option<Instant>,
     pointer_inside: bool,
@@ -212,13 +212,13 @@ impl HoverPreviewPopupView {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let cfg = runtime.snapshot_config();
-        let theme_id = resolve_theme_id(&cfg, window.appearance());
-        let palette = ThemePalette::from_theme_id(theme_id);
+        let theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
+        let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         cx.notify();
         Self {
             runtime,
             spec,
-            cached_theme_id: theme_id,
+            cached_theme_sig: theme_sig,
             cached_palette: palette,
             entrance_started_at: Some(Instant::now()),
             pointer_inside: false,
@@ -235,10 +235,10 @@ impl HoverPreviewPopupView {
         cx: &mut Context<'_, Self>,
     ) {
         let cfg = self.runtime.snapshot_config();
-        let next_theme = resolve_theme_id(&cfg, window.appearance());
-        if next_theme != self.cached_theme_id {
-            self.cached_theme_id = next_theme;
-            self.cached_palette = ThemePalette::from_theme_id(next_theme);
+        let next_sig = ThemeSignature::from_config(&cfg, window.appearance());
+        if next_sig != self.cached_theme_sig {
+            self.cached_theme_sig = next_sig;
+            self.cached_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         }
         self.spec = spec;
         self.copied_feedback = None;

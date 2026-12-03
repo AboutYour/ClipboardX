@@ -73,12 +73,47 @@ pub struct ThemePalette {
     pub shadow_tight_alpha: f32,
 }
 
-impl ThemePalette {
-    /// Builds a GPUI palette from the SSOT theme identifier.
-    pub fn from_theme_id(theme_id: ThemeId) -> Self {
-        let tokens: ThemeTokens = theme_id.tokens();
+/// Signature identifying the effective theme (base preset + optional custom surface/accent overrides).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeSignature {
+    pub theme_id: ThemeId,
+    pub custom_surface_hex: Option<String>,
+    pub custom_accent_hex: Option<String>,
+}
+
+impl ThemeSignature {
+    pub fn from_config(config: &AppConfig, appearance: WindowAppearance) -> Self {
         Self {
-            is_dark: theme_id.is_dark(),
+            theme_id: resolve_theme_id(config, appearance),
+            custom_surface_hex: config.custom_surface_hex.clone(),
+            custom_accent_hex: config.custom_accent_hex.clone(),
+        }
+    }
+}
+
+impl ThemePalette {
+    /// Builds a GPUI palette from the SSOT theme identifier (used in unit tests).
+    #[cfg(test)]
+    pub fn from_theme_id(theme_id: ThemeId) -> Self {
+        Self::from_tokens(theme_id.tokens(), theme_id.is_dark())
+    }
+
+    /// Resolves the effective GPUI palette from `AppConfig` and OS appearance, applying
+    /// any custom panel surface and/or accent `#HEX` overrides cleanly.
+    pub fn resolve_for_config(config: &AppConfig, appearance: WindowAppearance) -> Self {
+        let theme_id = resolve_theme_id(config, appearance);
+        let (tokens, is_dark) = theme_id.tokens().with_custom_colors(
+            theme_id.is_dark(),
+            config.custom_surface_hex.as_deref(),
+            config.custom_accent_hex.as_deref(),
+        );
+        Self::from_tokens(tokens, is_dark)
+    }
+
+    /// Converts concrete SSOT `ThemeTokens` plus dark/light polarity into GPUI HSLA values.
+    pub fn from_tokens(tokens: ThemeTokens, is_dark: bool) -> Self {
+        Self {
+            is_dark,
             bg_window: hex_to_hsla(tokens.bg_window, 1.0),
             bg_surface: hex_to_hsla(tokens.bg_surface, 1.0),
             bg_elevated: hex_to_hsla(tokens.bg_elevated, 1.0),

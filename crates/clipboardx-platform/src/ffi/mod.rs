@@ -76,6 +76,25 @@ pub fn is_hotkey_modifier_held(hotkey_spec: &str) -> bool {
     }
 }
 
+/// Polls whether the non-modifier trigger key in `hotkey_spec` (e.g. `V` in `"Alt+V"`)
+/// is physically held down so auto-repeat cannot leak characters into the search box.
+pub fn is_hotkey_main_key_held(hotkey_spec: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::is_main_key_held(hotkey_spec)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hotkey_spec;
+        false
+    }
+}
+
+/// Polls whether either the modifier keys or the main trigger key of `hotkey_spec` is still held.
+pub fn is_hotkey_any_key_held(hotkey_spec: &str) -> bool {
+    is_hotkey_modifier_held(hotkey_spec) || is_hotkey_main_key_held(hotkey_spec)
+}
+
 /// Returns `true` if any physical modifier key (`Alt`, `Shift`, `Ctrl`, or `Win`) is currently
 /// pressed down, allowing `simulate_paste` to wait briefly so synthetic `Ctrl+V` never collides
 /// with held shortcut modifiers.
@@ -355,6 +374,19 @@ pub fn own_window_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
     #[cfg(target_os = "windows")]
     {
         windows_impl::own_window_monitor_work_area()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Returns the monitor work area `(left, top, right, bottom)` in physical screen pixels for the
+/// monitor currently hosting the OS mouse cursor (multi-monitor aware).
+pub fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::cursor_monitor_work_area()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -919,6 +951,64 @@ mod windows_impl {
             return false;
         }
         required_vks.into_iter().all(is_vk_down)
+    }
+
+    pub fn is_main_key_held(hotkey_spec: &str) -> bool {
+        let Some(vk) = parse_main_key_vk(hotkey_spec) else {
+            return false;
+        };
+        is_vk_down(vk)
+    }
+
+    fn parse_main_key_vk(hotkey_spec: &str) -> Option<i32> {
+        let mut main_token: Option<String> = None;
+        for part in hotkey_spec.split('+') {
+            let trimmed = part.trim().to_ascii_uppercase();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed.as_str() {
+                "ALT" | "OPTION" | "CTRL" | "CONTROL" | "SHIFT" | "WIN" | "SUPER" | "CMD"
+                | "META" => {}
+                _ => main_token = Some(trimmed),
+            }
+        }
+        let key = main_token?;
+        if key.len() == 1 {
+            let b = key.as_bytes()[0];
+            if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                return Some(i32::from(b));
+            }
+        }
+        match key.as_str() {
+            "SPACE" => Some(0x20),
+            "TAB" => Some(0x09),
+            "ENTER" | "RETURN" => Some(0x0D),
+            "BACKSLASH" | "\\" => Some(0xDC),
+            "SLASH" | "/" => Some(0xBF),
+            "MINUS" | "-" => Some(0xBD),
+            "EQUAL" | "=" => Some(0xBB),
+            "BRACKETLEFT" | "[" => Some(0xDB),
+            "BRACKETRIGHT" | "]" => Some(0xDD),
+            "SEMICOLON" | ";" => Some(0xBA),
+            "QUOTE" | "'" => Some(0xDE),
+            "COMMA" | "," => Some(0xBC),
+            "PERIOD" | "." => Some(0xBE),
+            "BACKQUOTE" | "`" => Some(0xC0),
+            "F1" => Some(0x70),
+            "F2" => Some(0x71),
+            "F3" => Some(0x72),
+            "F4" => Some(0x73),
+            "F5" => Some(0x74),
+            "F6" => Some(0x75),
+            "F7" => Some(0x76),
+            "F8" => Some(0x77),
+            "F9" => Some(0x78),
+            "F10" => Some(0x79),
+            "F11" => Some(0x7A),
+            "F12" => Some(0x7B),
+            _ => None,
+        }
     }
 
     fn is_vk_down(vk: i32) -> bool {
@@ -1555,6 +1645,25 @@ mod windows_impl {
         // SAFETY: Read-only Win32 monitor query for the validated `hwnd`.
         unsafe {
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let w = info.rcWork;
+                Some((w.left, w.top, w.right, w.bottom))
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
+        let (cx, cy) = cursor_screen_pos()?;
+        let pt = POINT { x: cx, y: cy };
+        // SAFETY: Read-only Win32 monitor query for the current physical cursor point.
+        unsafe {
+            let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()

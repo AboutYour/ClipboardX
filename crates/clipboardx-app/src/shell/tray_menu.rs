@@ -13,8 +13,8 @@ use crate::icons::{AppIcon, app_icon, brand_app_icon};
 use crate::shell::WINDOW_SHADOW_MARGIN;
 use crate::state::AppRuntime;
 use crate::theme::{
-    MotionSpec, ThemePalette, ease_out_expo_cubic, lerp_f32, mono_font_family, resolve_theme_id,
-    ui_font_family, ui_weight_bold,
+    MotionSpec, ThemePalette, ease_out_expo_cubic, lerp_f32, mono_font_family, ui_font_family,
+    ui_weight_bold,
 };
 
 /// Visual logical dimensions of the minimalist borderless GPUI tray context menu.
@@ -74,8 +74,7 @@ impl TrayMenuView {
 impl Render for TrayMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let cfg = self.runtime.snapshot_config();
-        let theme_id = resolve_theme_id(&cfg, window.appearance());
-        let palette = ThemePalette::from_theme_id(theme_id);
+        let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let is_paused = self.runtime.is_paused();
 
         let p = if let Some(started_at) = self.entrance_started_at {

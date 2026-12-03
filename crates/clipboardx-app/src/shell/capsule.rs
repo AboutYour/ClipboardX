@@ -371,7 +371,7 @@ pub fn render_idle_mini_capsule(
     palette: &ThemePalette,
     on_expand: Rc<dyn Fn()>,
 ) -> AnyElement {
-    let icon_sz = (20.0 * icon_scale).clamp(14.0, 24.0);
+    let icon_sz = (24.0 * icon_scale).clamp(18.0, 28.0);
     let pulse = pulse_strength.clamp(0.0, 1.0);
     let sheen_top_alpha = if palette.is_dark { 0.18 } else { 0.65 };
     let sheen_bg = linear_gradient(

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ThemeId, ThemeMode};
+use crate::{LayoutSpec, ThemeId, ThemeMode};
 
 /// Supported UI locales.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -52,6 +52,39 @@ pub enum WindowBlurBehavior {
     DockRightCapsule,
     /// Hide completely to the system tray whenever focus is lost.
     AutoHide,
+}
+
+/// Positioning strategy when the main floating panel is invoked via hotkey or tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowPopupPosition {
+    /// Dock cleanly near the monitor's right edge without obstructing the central workspace.
+    #[default]
+    AutoEdge,
+    /// Open near the active mouse cursor position, clamped safely inside the cursor monitor.
+    FollowCursor,
+    /// Restore the last manually dragged window coordinates across invocations (Ditto-style).
+    RememberLast,
+}
+
+impl WindowPopupPosition {
+    pub const ALL: &'static [Self] = &[Self::AutoEdge, Self::FollowCursor, Self::RememberLast];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::AutoEdge => "settings.general.popup_pos_edge",
+            Self::FollowCursor => "settings.general.popup_pos_cursor",
+            Self::RememberLast => "settings.general.popup_pos_remember",
+        }
+    }
+
+    pub const fn desc_i18n_key(self) -> &'static str {
+        match self {
+            Self::AutoEdge => "settings.general.popup_pos_edge_sub",
+            Self::FollowCursor => "settings.general.popup_pos_cursor_sub",
+            Self::RememberLast => "settings.general.popup_pos_remember_sub",
+        }
+    }
 }
 
 /// Gesture that expands the docked `38x58` mini-capsule into the full floating panel.
@@ -144,6 +177,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ui_scale_percent() -> u16 {
+    AppConfig::UI_SCALE_DEFAULT
+}
+
+fn default_pin_opacity_percent() -> u8 {
+    100
+}
+
 /// Three-tier UI typography & row-density scale preset (SSOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -211,6 +252,16 @@ pub struct AppConfig {
     #[serde(default)]
     pub blur_behavior: WindowBlurBehavior,
     #[serde(default)]
+    pub popup_position: WindowPopupPosition,
+    #[serde(default)]
+    pub remembered_window_origin: Option<(i32, i32)>,
+    #[serde(default = "default_true")]
+    pub pin_double_click_close: bool,
+    #[serde(default = "default_true")]
+    pub pin_hide_panel_after_pin: bool,
+    #[serde(default = "default_pin_opacity_percent")]
+    pub pin_default_opacity_percent: u8,
+    #[serde(default)]
     pub capsule_expand_trigger: CapsuleExpandTrigger,
     #[serde(default = "default_true")]
     pub auto_edge_snap: bool,
@@ -224,7 +275,13 @@ pub struct AppConfig {
     pub dark_theme: ThemeId,
     pub light_theme: ThemeId,
     #[serde(default)]
+    pub custom_surface_hex: Option<String>,
+    #[serde(default)]
+    pub custom_accent_hex: Option<String>,
+    #[serde(default)]
     pub ui_font_scale: UiFontScale,
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u16,
     pub window_vibrancy: bool,
     pub vault_unlock_policy: VaultUnlockPolicy,
     pub vault_timeout_minutes: u32,
@@ -257,6 +314,11 @@ impl Default for AppConfig {
             hold_threshold_ms: 260,
             paste_mode: PasteActionMode::AutoPaste,
             blur_behavior: WindowBlurBehavior::DockRightCapsule,
+            popup_position: WindowPopupPosition::AutoEdge,
+            remembered_window_origin: None,
+            pin_double_click_close: true,
+            pin_hide_panel_after_pin: true,
+            pin_default_opacity_percent: 100,
             capsule_expand_trigger: CapsuleExpandTrigger::Hover,
             auto_edge_snap: true,
             launch_at_startup: false,
@@ -267,7 +329,10 @@ impl Default for AppConfig {
             theme_mode: ThemeMode::System,
             dark_theme: ThemeId::ZedOneDark,
             light_theme: ThemeId::MinimalLight,
+            custom_surface_hex: None,
+            custom_accent_hex: None,
             ui_font_scale: UiFontScale::Compact,
+            ui_scale_percent: Self::UI_SCALE_DEFAULT,
             window_vibrancy: false,
             vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
             vault_timeout_minutes: 10,
@@ -290,6 +355,79 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Minimum customizable global UI scale percentage (`90%`).
+    pub const UI_SCALE_MIN: u16 = 90;
+    /// Default global UI scale percentage (`100%`).
+    pub const UI_SCALE_DEFAULT: u16 = 100;
+    /// Maximum customizable global UI scale percentage (`150%`).
+    pub const UI_SCALE_MAX: u16 = 150;
+    /// Fine step increment for `-` / `+` buttons (`5%`).
+    pub const UI_SCALE_STEP: u16 = 5;
+
+    /// Returns the active global UI scale percentage clamped to `[90, 150]`.
+    pub const fn normalized_ui_scale_percent(&self) -> u16 {
+        if self.ui_scale_percent < Self::UI_SCALE_MIN {
+            Self::UI_SCALE_MIN
+        } else if self.ui_scale_percent > Self::UI_SCALE_MAX {
+            Self::UI_SCALE_MAX
+        } else {
+            self.ui_scale_percent
+        }
+    }
+
+    /// Global proportional UI scale multiplier (`0.90` ..= `1.50`).
+    pub fn ui_scale_factor(&self) -> f32 {
+        f32::from(self.normalized_ui_scale_percent()) / 100.0
+    }
+
+    /// Scales a base logical pixel value proportionally with `ui_scale_factor`, rounded to `0.5px`.
+    pub fn scale_px(&self, base: f32) -> f32 {
+        ((base * self.ui_scale_factor()) * 2.0).round() / 2.0
+    }
+
+    /// Scaled dual-pane logical window width (e.g. `680px` at 100%, `850px` at 125%).
+    pub fn scaled_dual_width(&self) -> f32 {
+        (LayoutSpec::WINDOW_DUAL_WIDTH * self.ui_scale_factor()).round()
+    }
+
+    /// Scaled slim single-column logical window width (e.g. `328px` at 100%, `410px` at 125%).
+    pub fn scaled_slim_width(&self) -> f32 {
+        (LayoutSpec::WINDOW_SLIM_WIDTH * self.ui_scale_factor()).round()
+    }
+
+    /// Scaled default logical window height (e.g. `420px` at 100%, `525px` at 125%).
+    pub fn scaled_window_height(&self) -> f32 {
+        (LayoutSpec::WINDOW_HEIGHT * self.ui_scale_factor()).round()
+    }
+
+    /// Scaled left list column width in dual-pane mode.
+    pub fn scaled_left_list_width(&self) -> f32 {
+        (LayoutSpec::LEFT_LIST_WIDTH * self.ui_scale_factor()).round()
+    }
+
+    /// Scaled settings sidebar navigation width.
+    pub fn scaled_settings_nav_width(&self) -> f32 {
+        (LayoutSpec::SETTINGS_NAV_WIDTH * self.ui_scale_factor()).round()
+    }
+
+    /// Effective list row height scaling cleanly with `ui_scale_percent`.
+    pub fn scaled_list_row_height(&self) -> f32 {
+        (LayoutSpec::LIST_ROW_HEIGHT * self.ui_scale_factor()).round()
+    }
+
+    /// Effective list row stride (row height + vertical gap).
+    pub fn scaled_list_row_stride(&self) -> f32 {
+        self.scaled_list_row_height() + (4.0 * self.ui_scale_factor()).round().max(3.0)
+    }
+
+    /// Steps the UI scale percentage safely within `[90, 150]`.
+    pub fn step_ui_scale(current: u16, delta: i16) -> u16 {
+        let next = i32::from(current) + i32::from(delta);
+        next.clamp(i32::from(Self::UI_SCALE_MIN), i32::from(Self::UI_SCALE_MAX)) as u16
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +440,28 @@ mod tests {
         assert!(cfg.ignore_confidential_clipboard);
         assert!(cfg.restore_clipboard_after_autofill);
         assert!(!cfg.window_vibrancy);
+        assert_eq!(cfg.ui_scale_percent, 100);
+        assert!(cfg.custom_surface_hex.is_none());
+        assert!(cfg.custom_accent_hex.is_none());
+    }
+
+    #[test]
+    fn ui_scale_clamps_and_scales_window_geometry_proportionally() {
+        let mut cfg = AppConfig {
+            ui_scale_percent: 125,
+            ..Default::default()
+        };
+        assert_eq!(cfg.scaled_dual_width(), 850.0);
+        assert_eq!(cfg.scaled_slim_width(), 410.0);
+        assert_eq!(cfg.scaled_window_height(), 525.0);
+        assert_eq!(cfg.scaled_list_row_height(), 50.0);
+
+        cfg.ui_scale_percent = 40;
+        assert_eq!(cfg.normalized_ui_scale_percent(), AppConfig::UI_SCALE_MIN);
+        cfg.ui_scale_percent = 300;
+        assert_eq!(cfg.normalized_ui_scale_percent(), AppConfig::UI_SCALE_MAX);
+        assert_eq!(AppConfig::step_ui_scale(100, 5), 105);
+        assert_eq!(AppConfig::step_ui_scale(150, 5), 150);
+        assert_eq!(AppConfig::step_ui_scale(90, -5), 90);
     }
 }

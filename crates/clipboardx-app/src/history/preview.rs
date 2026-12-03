@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use clipboardx_core::inspector::strip_tracking_params;
 use clipboardx_core::service::format_bytes;
-use clipboardx_model::{ClipItem, ClipItemId, ClipKind, RgbHex, SmartSubtype, UiFontScale};
+use clipboardx_model::{ClipItem, ClipItemId, ClipKind, RgbHex, SmartSubtype};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -37,6 +37,7 @@ pub struct PreviewCallbacks {
     pub on_toggle_image_scale: AppAction,
     pub on_run_ocr: Rc<dyn Fn(ClipItemId)>,
     pub on_toggle_pin: Rc<dyn Fn(ClipItemId)>,
+    pub on_pin_to_screen: Rc<dyn Fn(ClipItemId)>,
     pub on_edit_alias: WindowAction,
     pub on_edit_group: WindowAction,
     pub on_edit_content: WindowAction,
@@ -243,7 +244,12 @@ pub struct PreviewRenderProps<'a> {
     pub native_ocr_tag: &'a str,
     pub ocr_running: bool,
     pub search_query: &'a str,
-    pub font_scale: UiFontScale,
+    pub ui_scale: f32,
+}
+
+#[inline]
+fn spx(ui_scale: f32, base: f32) -> f32 {
+    ((base * ui_scale) * 2.0).round() / 2.0
 }
 
 /// Renders the right-side preview surface (`bg/surface`, radius `12px`,
@@ -332,12 +338,12 @@ pub fn render_preview_card(
         props.native_ocr_tag,
         props.ocr_running,
         props.search_query,
-        props.font_scale,
+        props.ui_scale,
         palette,
         callbacks,
     );
 
-    let bottom_actions = render_clean_action_bar(item, palette, callbacks);
+    let bottom_actions = render_clean_action_bar(item, props.ui_scale, palette, callbacks);
     div()
         .size_full()
         .rounded(px(clipboardx_model::LayoutSpec::RIGHT_SURFACE_RADIUS))
@@ -365,7 +371,7 @@ fn render_main_section(
     native_ocr_tag: &str,
     ocr_running: bool,
     search_query: &str,
-    font_scale: UiFontScale,
+    ui_scale: f32,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -418,14 +424,14 @@ fn render_main_section(
                 &callbacks.on_copy_snippet,
             ),
             SmartSubtype::Json | SmartSubtype::Code => {
-                render_code_main(item, prep, font_scale, palette)
+                render_code_main(item, prep, ui_scale, palette)
             }
             SmartSubtype::Plain => render_plain_text_main(
                 item,
                 prep,
                 copied_badge,
                 search_query,
-                font_scale,
+                ui_scale,
                 palette,
                 callbacks,
             ),
@@ -1664,7 +1670,7 @@ fn render_base64_main(
 fn render_code_main(
     item: &ClipItem,
     prep: &PreparedPreview,
-    font_scale: UiFontScale,
+    ui_scale: f32,
     palette: &ThemePalette,
 ) -> AnyElement {
     let lang = item
@@ -1710,11 +1716,11 @@ fn render_code_main(
                 .gap(px(9.0))
                 .child(
                     div()
-                        .w(px(gutter_w))
+                        .w(px((gutter_w * ui_scale).round()))
                         .flex_shrink_0()
                         .font_family(mono_font_family())
-                        .text_size(px(font_scale.px(10.0)))
-                        .line_height(px(font_scale.px(16.0)))
+                        .text_size(px(spx(ui_scale, 10.0)))
+                        .line_height(px(spx(ui_scale, 16.0)))
                         .text_color(palette.text_muted)
                         .text_right()
                         .child(line_numbers),
@@ -1724,8 +1730,8 @@ fn render_code_main(
                         .flex_1()
                         .min_w_0()
                         .font_family(mono_font_family())
-                        .text_size(px(font_scale.px(11.0)))
-                        .line_height(px(font_scale.px(16.0)))
+                        .text_size(px(spx(ui_scale, 11.0)))
+                        .line_height(px(spx(ui_scale, 16.0)))
                         .text_color(palette.text_primary)
                         .child(StyledText::new(visible).with_highlights(highlights)),
                 ),
@@ -1775,7 +1781,7 @@ fn render_plain_text_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
     search_query: &str,
-    font_scale: UiFontScale,
+    ui_scale: f32,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -1862,8 +1868,8 @@ fn render_plain_text_main(
                 .px(px(10.0))
                 .py(px(9.0))
                 .overflow_y_scroll()
-                .text_size(px(font_scale.px(12.0)))
-                .line_height(px(font_scale.px(18.0)))
+                .text_size(px(spx(ui_scale, 12.0)))
+                .line_height(px(spx(ui_scale, 18.0)))
                 .text_color(palette.text_primary)
                 .child(if highlights.is_empty() {
                     StyledText::new(body_text).into_any_element()
@@ -2164,9 +2170,12 @@ fn render_clean_top_meta(
 /// Renders the bottom action bar with secondary item operations and the primary paste action.
 fn render_clean_action_bar(
     item: &ClipItem,
+    ui_scale: f32,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let act_font = spx(ui_scale, 11.0);
+    let act_lh = spx(ui_scale, 15.0);
     let id = item.summary.id;
     let is_pinned = item.summary.is_pinned;
     let has_alias = !item.summary.alias.trim().is_empty();
@@ -2180,6 +2189,7 @@ fn render_clean_action_bar(
         );
 
     let on_pin = Rc::clone(&callbacks.on_toggle_pin);
+    let on_pin_screen = Rc::clone(&callbacks.on_pin_to_screen);
     let on_alias = Rc::clone(&callbacks.on_edit_alias);
     let on_group = Rc::clone(&callbacks.on_edit_group);
     let on_edit = Rc::clone(&callbacks.on_edit_content);
@@ -2332,15 +2342,32 @@ fn render_clean_action_bar(
                 })
                 .child(
                     div()
+                        .id("preview-act-pin-screen")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(palette.accent_blue_soft)
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .text_size(px(act_font))
+                        .line_height(px(act_lh))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_blue)
+                        .on_click(move |_, _, _| on_pin_screen(id))
+                        .child(t!("preview.pin_to_screen").to_string()),
+                )
+                .child(
+                    div()
                         .id("preview-act-paste")
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .px(px(13.0))
-                        .py(px(5.0))
+                        .px(px(spx(ui_scale, 13.0)))
+                        .py(px(spx(ui_scale, 5.0)))
                         .rounded(px(7.0))
                         .bg(palette.accent_blue)
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .text_size(px(act_font))
+                        .line_height(px(act_lh))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_on_primary)
                         .on_click(move |_, _, _| on_paste(id, false))
