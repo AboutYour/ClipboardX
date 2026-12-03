@@ -3192,6 +3192,11 @@ impl ShellController {
         match (opened, built_view) {
             (Ok(handle), Some(view)) => {
                 self.pin_stickers.push((sticker_id, handle.into(), view));
+                clipboardx_platform::configure_pin_sticker_window();
+                cx.spawn(async move |_| {
+                    clipboardx_platform::configure_pin_sticker_window();
+                })
+                .detach();
                 if self.runtime.snapshot_config().pin_hide_panel_after_pin {
                     self.handle_after_paste(cx);
                 }
@@ -3432,6 +3437,7 @@ impl ShellController {
                 window.remove_window();
             });
         }
+        clipboardx_platform::reset_own_window_hwnd();
         self.last_window_focused = false;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
