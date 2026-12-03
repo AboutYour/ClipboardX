@@ -4,8 +4,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use clipboardx_core::inspector::strip_tracking_params;
+use clipboardx_core::semantic::analyze_semantics;
 use clipboardx_core::service::format_bytes;
-use clipboardx_model::{ClipItem, ClipItemId, ClipKind, RgbHex, SmartSubtype};
+use clipboardx_model::{ClipItem, ClipItemId, ClipKind, RgbHex, SemanticInsights, SmartSubtype};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
@@ -80,6 +81,7 @@ pub struct PreviewCallbacks {
     pub on_edit_group: WindowAction,
     pub on_edit_content: WindowAction,
     pub on_delete: Rc<dyn Fn(ClipItemId)>,
+    pub on_toggle_reveal_sensitive: AppAction,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +123,7 @@ pub struct PreparedPreview {
     pub base64_decoded_full: Option<String>,
     pub base64_decoded_truncated: String,
     pub base64_raw_truncated: String,
+    pub semantic: SemanticInsights,
 }
 
 impl PreparedPreview {
@@ -170,6 +173,11 @@ impl PreparedPreview {
             base64_decoded_full: None,
             base64_decoded_truncated: String::new(),
             base64_raw_truncated: String::new(),
+            semantic: if matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText) {
+                analyze_semantics(&item.full_text)
+            } else {
+                SemanticInsights::default()
+            },
         };
 
         match item.summary.kind {
@@ -311,6 +319,8 @@ pub struct PreviewRenderProps<'a> {
     pub ui_scale: f32,
     pub selectable_textarea: Option<&'a Entity<TextareaState>>,
     pub selected_snippet: Option<String>,
+    pub mask_sensitive: bool,
+    pub reveal_sensitive: bool,
 }
 
 #[inline]
@@ -395,7 +405,22 @@ pub fn render_preview_card(
         palette,
         callbacks,
     );
-    let main_body = render_main_section(item, prep, &props, palette, callbacks);
+    let semantic_strip = render_semantic_insights_strip(
+        prep,
+        props.copied_badge,
+        props.mask_sensitive,
+        props.reveal_sensitive,
+        palette,
+        callbacks,
+    );
+    let is_masked_sensitive =
+        props.mask_sensitive && !props.reveal_sensitive && prep.semantic.sensitive.is_some();
+    let main_body = if is_masked_sensitive && let Some(sensitive) = prep.semantic.sensitive.as_ref()
+    {
+        render_masked_sensitive_body(sensitive, palette, callbacks)
+    } else {
+        render_main_section(item, prep, &props, palette, callbacks)
+    };
 
     let bottom_actions = render_clean_action_bar(
         item,
@@ -417,8 +442,359 @@ pub fn render_preview_card(
         .flex_col()
         .gap(px(10.0))
         .child(top_meta)
+        .when_some(semantic_strip, |el, strip| el.child(strip))
         .child(div().flex_1().min_h_0().overflow_hidden().child(main_body))
         .child(bottom_actions)
+        .into_any_element()
+}
+
+fn render_semantic_insights_strip(
+    prep: &PreparedPreview,
+    copied_badge: Option<&str>,
+    mask_sensitive: bool,
+    reveal_sensitive: bool,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> Option<AnyElement> {
+    let semantic = &prep.semantic;
+    let has_cron = semantic.cron.is_some();
+    let has_tracking_url =
+        semantic.cleaned_url.is_some() && !semantic.stripped_tracking_params.is_empty();
+    let has_otp = semantic.otp_code.is_some();
+    let has_sensitive = semantic.sensitive.is_some();
+    if !has_cron && !has_tracking_url && !has_otp && !has_sensitive {
+        return None;
+    }
+
+    let is_zh = rust_i18n::locale().to_lowercase().starts_with("zh");
+    let mut strip = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+
+    if let Some(cron) = semantic.cron.as_ref() {
+        let desc = if is_zh { &cron.zh_cn } else { &cron.en_us };
+        strip = strip.child(
+            div()
+                .w_full()
+                .rounded(px(8.0))
+                .bg(palette.bg_code)
+                .px(px(9.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(palette.accent_blue_soft)
+                        .text_size(px(9.0))
+                        .line_height(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.accent_blue)
+                        .child(t!("preview.semantic_cron").to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .text_color(palette.text_primary)
+                        .truncate()
+                        .child(desc.clone()),
+                ),
+        );
+    }
+
+    if let Some(clean_url) = semantic
+        .cleaned_url
+        .as_ref()
+        .filter(|_| !semantic.stripped_tracking_params.is_empty())
+    {
+        let clean_copied = copied_badge == Some("semantic-copy-clean-url");
+        let on_copy = Rc::clone(&callbacks.on_copy_snippet);
+        let url_val = clean_url.clone();
+        let count = semantic.stripped_tracking_params.len();
+        strip = strip.child(
+            div()
+                .w_full()
+                .rounded(px(8.0))
+                .bg(palette.bg_code)
+                .px(px(9.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(10.0))
+                        .line_height(px(13.5))
+                        .text_color(palette.accent_green)
+                        .truncate()
+                        .child(t!("preview.semantic_tracking_stripped", count = count).to_string()),
+                )
+                .child(
+                    div()
+                        .id("semantic-copy-clean-url")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(5.0))
+                        .bg(if clean_copied {
+                            palette.accent_green_soft
+                        } else {
+                            palette.accent_blue_soft
+                        })
+                        .hover(|s| {
+                            if clean_copied {
+                                s
+                            } else {
+                                s.bg(palette.bg_hover)
+                            }
+                        })
+                        .text_size(px(10.0))
+                        .line_height(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if clean_copied {
+                            palette.accent_green
+                        } else {
+                            palette.accent_blue
+                        })
+                        .on_click(move |_, _, cx| {
+                            on_copy(
+                                SharedString::from("semantic-copy-clean-url"),
+                                url_val.clone(),
+                                cx,
+                            );
+                        })
+                        .child(if clean_copied {
+                            format!("{} ✓", t!("preview.copied"))
+                        } else {
+                            t!("preview.semantic_clean_url").to_string()
+                        }),
+                ),
+        );
+    }
+
+    if let Some(otp) = semantic.otp_code.as_ref() {
+        let otp_copied = copied_badge == Some("semantic-copy-otp");
+        let on_copy = Rc::clone(&callbacks.on_copy_snippet);
+        let otp_val = otp.clone();
+        strip = strip.child(
+            div()
+                .w_full()
+                .rounded(px(8.0))
+                .bg(palette.bg_code)
+                .px(px(9.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(palette.accent_amber_soft)
+                                .text_size(px(9.0))
+                                .line_height(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.accent_amber)
+                                .child(t!("preview.semantic_otp_badge").to_string()),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(px(12.0))
+                                .line_height(px(15.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child(otp.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("semantic-copy-otp")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(5.0))
+                        .bg(if otp_copied {
+                            palette.accent_green_soft
+                        } else {
+                            palette.bg_elevated
+                        })
+                        .hover(|s| {
+                            if otp_copied {
+                                s
+                            } else {
+                                s.bg(palette.bg_hover)
+                            }
+                        })
+                        .text_size(px(10.0))
+                        .line_height(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if otp_copied {
+                            palette.accent_green
+                        } else {
+                            palette.text_primary
+                        })
+                        .on_click(move |_, _, cx| {
+                            on_copy(SharedString::from("semantic-copy-otp"), otp_val.clone(), cx);
+                        })
+                        .child(if otp_copied {
+                            format!("{} ✓", t!("preview.copied"))
+                        } else {
+                            t!("preview.semantic_copy_otp").to_string()
+                        }),
+                ),
+        );
+    }
+
+    if let Some(sensitive) = semantic.sensitive.as_ref() {
+        let on_toggle = Rc::clone(&callbacks.on_toggle_reveal_sensitive);
+        strip = strip.child(
+            div()
+                .w_full()
+                .rounded(px(8.0))
+                .bg(palette.bg_code)
+                .px(px(9.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(palette.accent_amber_soft)
+                                .text_size(px(9.0))
+                                .line_height(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.accent_amber)
+                                .child(t!("preview.semantic_sensitive_badge").to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(10.0))
+                                .line_height(px(13.5))
+                                .text_color(palette.text_secondary)
+                                .truncate()
+                                .child(sensitive.label.clone()),
+                        ),
+                )
+                .when(mask_sensitive, |row| {
+                    row.child(
+                        div()
+                            .id("semantic-toggle-reveal")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded(px(5.0))
+                            .bg(palette.bg_elevated)
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .text_size(px(10.0))
+                            .line_height(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .on_click(move |_, _, cx| on_toggle(cx))
+                            .child(if reveal_sensitive {
+                                t!("preview.semantic_hide").to_string()
+                            } else {
+                                t!("preview.semantic_reveal").to_string()
+                            }),
+                    )
+                }),
+        );
+    }
+
+    Some(strip.into_any_element())
+}
+
+fn render_masked_sensitive_body(
+    sensitive: &clipboardx_model::SensitiveMatch,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> AnyElement {
+    let on_toggle = Rc::clone(&callbacks.on_toggle_reveal_sensitive);
+    div()
+        .size_full()
+        .rounded(px(9.0))
+        .bg(palette.bg_code)
+        .p(px(14.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(7.0))
+                .bg(palette.bg_elevated)
+                .font_family(mono_font_family())
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(palette.text_primary)
+                .text_center()
+                .truncate()
+                .child(sensitive.masked_preview.clone()),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .line_height(px(14.0))
+                .text_color(palette.text_muted)
+                .text_center()
+                .child(t!("preview.semantic_masked_hint").to_string()),
+        )
+        .child(
+            div()
+                .id("masked-body-reveal-btn")
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(palette.bg_elevated)
+                .hover(|s| s.bg(palette.bg_hover))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .on_click(move |_, _, cx| on_toggle(cx))
+                .child(t!("preview.semantic_reveal").to_string()),
+        )
         .into_any_element()
 }
 
@@ -3092,6 +3468,7 @@ mod tests {
                 source_app_name: None,
                 byte_size: 7,
                 is_pinned: false,
+                pin_order: None,
                 group_id: None,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -3152,6 +3529,7 @@ mod tests {
                 source_app_name: None,
                 byte_size: huge_cjk.len() as u64,
                 is_pinned: false,
+                pin_order: None,
                 group_id: None,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -3169,5 +3547,59 @@ mod tests {
         assert!(prep.code_formatted.len() <= MAX_PREVIEW_TEXT_BYTES);
         assert!(prep.code_visible.len() <= MAX_PREVIEW_TEXT_BYTES);
         assert!(prep.code_total_lines >= 3600);
+    }
+
+    #[test]
+    fn prepared_preview_populates_semantic_insights_for_cron_url_otp_and_secrets() {
+        use clipboardx_model::ClipSummary;
+
+        let make_item = |text: &str, subtype: SmartSubtype| ClipItem {
+            summary: ClipSummary {
+                id: ClipItemId(101),
+                kind: ClipKind::Text,
+                subtype,
+                content_hash: "sem".to_owned(),
+                preview_text: text.to_owned(),
+                alias: String::new(),
+                ocr_text: String::new(),
+                source_app_name: None,
+                byte_size: text.len() as u64,
+                is_pinned: false,
+                pin_order: None,
+                group_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                use_count: 1,
+                thumb_ref: None,
+                detected_lang: None,
+                meta_json: "{}".to_owned(),
+                match_snippet: None,
+            },
+            full_text: text.to_owned(),
+            payload_inline: None,
+            blob_ref: None,
+        };
+
+        let cron_prep = PreparedPreview::from_item(&make_item("0 9 * * 1-5", SmartSubtype::Plain));
+        assert!(cron_prep.semantic.cron.is_some());
+
+        let url_prep = PreparedPreview::from_item(&make_item(
+            "https://example.com/p?utm_source=x&fbclid=1&id=42",
+            SmartSubtype::Url,
+        ));
+        assert_eq!(
+            url_prep.semantic.cleaned_url.as_deref(),
+            Some("https://example.com/p?id=42")
+        );
+        assert_eq!(url_prep.semantic.stripped_tracking_params.len(), 2);
+
+        let otp_prep = PreparedPreview::from_item(&make_item("482910", SmartSubtype::Plain));
+        assert_eq!(otp_prep.semantic.otp_code.as_deref(), Some("482910"));
+
+        let secret_prep = PreparedPreview::from_item(&make_item(
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            SmartSubtype::Plain,
+        ));
+        assert!(secret_prep.semantic.sensitive.is_some());
     }
 }

@@ -173,6 +173,8 @@ impl SettingsView {
         let count = self.cached_total_count;
         let usage = self.cached_storage_usage;
         let rt_prune = Rc::clone(&self.runtime);
+        let rt_reclaim = Rc::clone(&self.runtime);
+        let rt_clear = Rc::clone(&self.runtime);
         let retention = cfg.retention.clone();
 
         div()
@@ -201,27 +203,101 @@ impl SettingsView {
                 &t!("settings.storage.retention_title"),
                 Some(
                     div()
-                        .id("settings-prune-now")
-                        .cursor_pointer()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_secondary)
-                        .hover(|s| s.text_color(palette.text_primary))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !was_blind_drag_consumed() {
-                                let removed =
-                                    rt_prune.service.prune_retention(&retention).unwrap_or(0);
-                                this.storage_status = Some((
-                                    t!("settings.storage.pruned_msg", count = removed).to_string(),
-                                    false,
-                                ));
-                                this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                rt_prune.notify_ui(crate::state::UiEvent::HistoryUpdated);
-                                cx.notify();
-                            }
-                        }))
-                        .child(t!("settings.storage.prune_now").to_string())
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("settings-prune-now")
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_secondary)
+                                .hover(|s| s.text_color(palette.text_primary))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !was_blind_drag_consumed() {
+                                        let removed = rt_prune
+                                            .service
+                                            .prune_retention(&retention)
+                                            .unwrap_or(0);
+                                        let _ = rt_prune.service.reclaim_disk_space();
+                                        this.storage_status = Some((
+                                            t!("settings.storage.pruned_msg", count = removed)
+                                                .to_string(),
+                                            false,
+                                        ));
+                                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                        rt_prune.notify_ui(crate::state::UiEvent::HistoryUpdated);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(t!("settings.storage.prune_now").to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("settings-reclaim-disk-space")
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_blue)
+                                .hover(|s| s.text_color(palette.text_primary))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !was_blind_drag_consumed() {
+                                        match rt_reclaim.service.reclaim_disk_space() {
+                                            Ok(()) => {
+                                                this.storage_status = Some((
+                                                    t!("settings.storage.reclaim_done_msg")
+                                                        .to_string(),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                this.storage_status = Some((
+                                                    t!(
+                                                        "settings.storage.reclaim_err_msg",
+                                                        error = err.to_string()
+                                                    )
+                                                    .to_string(),
+                                                    true,
+                                                ));
+                                            }
+                                        }
+                                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(t!("settings.storage.reclaim_space").to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("settings-clear-unpinned")
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_red)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !was_blind_drag_consumed() {
+                                        let removed =
+                                            rt_clear.service.clear_unpinned().unwrap_or(0);
+                                        let _ = rt_clear.service.reclaim_disk_space();
+                                        this.storage_status = Some((
+                                            t!(
+                                                "settings.storage.clear_unpinned_msg",
+                                                count = removed
+                                            )
+                                            .to_string(),
+                                            false,
+                                        ));
+                                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                        rt_clear.notify_ui(crate::state::UiEvent::HistoryUpdated);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(t!("settings.storage.clear_unpinned_btn").to_string()),
+                        )
                         .into_any_element(),
                 ),
                 palette,

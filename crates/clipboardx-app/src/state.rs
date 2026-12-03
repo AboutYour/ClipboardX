@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use clipboardx_core::{
-    AppPaths, CbxArchive, CbxExportStats, CbxImportStats, ClipboardService, ConfigStore,
-    VaultService,
+    AppPaths, CbxArchive, CbxExportStats, CbxImportStats, ClipboardCoalescer, ClipboardService,
+    CoalesceDecision, ConfigStore, VaultService,
 };
 use clipboardx_model::{
     AppConfig, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardXError,
@@ -21,12 +21,14 @@ use clipboardx_ocr::{
     InstalledOcrPlugin, OcrPluginManager, native_provider, resolve_active_provider,
 };
 use clipboardx_platform::clipboard::ClipboardWatcherHandle;
+use clipboardx_platform::ffi::query_active_window_info;
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     AutofillAction, CaptureGate, DesktopPlatformBridge, DesktopSessionDiagnostics, HotkeyService,
     HotkeyTriggerStateMachine, SelfWriteSuppressor, TrayAction, TrayService,
-    collect_session_diagnostics, execute_account_autofill, load_image_file_as_png_bytes,
-    single_image_file_path_from_payload, start_clipboard_watcher, sync_launch_at_startup,
+    cleanup_stale_temp_drag_pngs, collect_session_diagnostics, execute_account_autofill,
+    load_image_file_as_png_bytes, single_image_file_path_from_payload, start_clipboard_watcher,
+    sync_launch_at_startup,
 };
 use clipboardx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore, crypto::CryptoKeys};
 use clipboardx_updater::{
@@ -309,6 +311,7 @@ pub struct AppRuntime {
     pub trigger_sm: Mutex<HotkeyTriggerStateMachine>,
     pub tray: Mutex<Option<TrayService>>,
     pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
+    pub last_foreground_app: Mutex<Option<String>>,
     image_cache: RefCell<BoundedImageLruCache>,
     evicted_gpu_images: RefCell<Vec<Arc<Image>>>,
     _watcher: Mutex<Option<ClipboardWatcherHandle>>,
@@ -327,6 +330,7 @@ impl AppRuntime {
         if let Ok(current_exe) = std::env::current_exe() {
             cleanup_stale_backup(&current_exe);
         }
+        let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
 
         let config_store = ConfigStore::new(paths.config_path.clone());
         let config = config_store.load_or_default()?;
@@ -375,11 +379,25 @@ impl AppRuntime {
             let wakeup = Arc::clone(&ui_wakeup);
             let ocr_queue = ocr_tx.clone();
             let in_flight = Arc::clone(&ocr_in_flight);
+            let coalescer = Arc::new(Mutex::new(ClipboardCoalescer::default()));
             match start_clipboard_watcher(
                 gate.clone(),
                 suppressor.clone(),
                 Box::new(move |event| {
                     if paused_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let fingerprint = payload_coalesce_fingerprint(&event.payload);
+                    if let Ok(mut guard) = coalescer.lock()
+                        && matches!(
+                            guard.evaluate(
+                                &fingerprint,
+                                event.source_app_name.as_deref(),
+                                event.captured_at_ms
+                            ),
+                            CoalesceDecision::DropDuplicate
+                        )
+                    {
                         return;
                     }
                     let cfg_snap = config_arc
@@ -462,6 +480,7 @@ impl AppRuntime {
             trigger_sm: Mutex::new(HotkeyTriggerStateMachine::new()),
             tray: Mutex::new(None),
             last_foreground: Mutex::new(None),
+            last_foreground_app: Mutex::new(None),
             image_cache: RefCell::new(BoundedImageLruCache::new(
                 MAX_SHARED_IMAGE_CACHE,
                 MAX_SHARED_IMAGE_BYTES,
@@ -590,13 +609,13 @@ impl AppRuntime {
         let bytes = summary
             .thumb_ref
             .as_deref()
-            .and_then(|r| blobs.get_bytes(r).ok())
+            .and_then(|r| blobs.get_image_png_bytes(r).ok())
             .or_else(|| {
                 self.service
                     .get_item(summary.id)
                     .ok()
                     .and_then(|it| it.blob_ref)
-                    .and_then(|r| blobs.get_bytes(&r).ok())
+                    .and_then(|r| blobs.get_image_png_bytes(&r).ok())
             })?;
         let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
         let entry = CachedImageThumb {
@@ -628,11 +647,11 @@ impl AppRuntime {
             .summary
             .thumb_ref
             .as_deref()
-            .and_then(|r| blobs.get_bytes(r).ok())
+            .and_then(|r| blobs.get_image_png_bytes(r).ok())
             .or_else(|| {
                 item.blob_ref
                     .as_deref()
-                    .and_then(|r| blobs.get_bytes(r).ok())
+                    .and_then(|r| blobs.get_image_png_bytes(r).ok())
             })?;
         let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
         let entry = CachedImageThumb {
@@ -874,6 +893,20 @@ impl AppRuntime {
         {
             *guard = token;
         }
+        let app_info = query_active_window_info();
+        if let Some(app_name) = app_info.app_name.filter(|name| !name.trim().is_empty())
+            && let Ok(mut guard) = self.last_foreground_app.lock()
+        {
+            *guard = Some(app_name);
+        }
+    }
+
+    /// Returns the last captured external foreground application name for contextual Frecency.
+    pub fn last_foreground_app_name(&self) -> Option<String> {
+        self.last_foreground_app
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
@@ -890,6 +923,9 @@ impl AppRuntime {
     ) -> Result<(), ClipboardXError> {
         let payload = self.service.load_payload_for_paste(id, plain_text_only)?;
         self.platform.write_clipboard(&payload)?;
+
+        let active_app = self.last_foreground_app_name();
+        let _ = self.service.record_paste_usage(id, active_app.as_deref());
 
         let cfg = self.snapshot_config();
         let should_auto_paste = !copy_only
@@ -1549,6 +1585,56 @@ fn spawn_periodic_update_check(
         .ok();
 }
 
+/// Fast, zero-dependency 64-bit FNV-1a payload fingerprint for `ClipboardCoalescer` debouncing.
+fn payload_coalesce_fingerprint(payload: &ClipboardPayload) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    match payload {
+        ClipboardPayload::Text { plain } => {
+            mix(b"T:");
+            mix(plain.as_bytes());
+            format!("t:{}:{hash:016x}", plain.len())
+        }
+        ClipboardPayload::RichText { plain, html, rtf } => {
+            mix(b"R:");
+            mix(plain.as_bytes());
+            if let Some(h) = html {
+                mix(b"|H:");
+                mix(h.as_bytes());
+            }
+            if let Some(r) = rtf {
+                mix(b"|F:");
+                mix(r.as_bytes());
+            }
+            format!("r:{}:{hash:016x}", plain.len())
+        }
+        ClipboardPayload::Image {
+            png_bytes,
+            width,
+            height,
+        } => {
+            mix(b"I:");
+            mix(&width.to_le_bytes());
+            mix(&height.to_le_bytes());
+            mix(png_bytes);
+            format!("i:{width}x{height}:{}:{hash:016x}", png_bytes.len())
+        }
+        ClipboardPayload::Files { paths } => {
+            mix(b"F:");
+            for p in paths {
+                mix(p.as_bytes());
+                mix(b"\0");
+            }
+            format!("f:{}:{hash:016x}", paths.len())
+        }
+    }
+}
+
 fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
     let cb = slot.lock().ok().and_then(|g| g.clone());
     if let Some(cb) = cb {
@@ -1575,6 +1661,20 @@ fn spawn_background_maintenance(
                     let _ = std::fs::remove_file(&wakeup_signal_path);
                     let _ = ui_tx.send(UiEvent::ActivateExistingInstance);
                     trigger_ui_wakeup(&ui_wakeup);
+                }
+                // Periodically auto-burn expired OTP codes every ~5s when enabled (`ttl > 0`).
+                if ticks.is_multiple_of(18) {
+                    let otp_ttl = config
+                        .lock()
+                        .map(|c| c.auto_expire_otp_seconds)
+                        .unwrap_or(0);
+                    if otp_ttl > 0
+                        && let Ok(burned) = service.purge_expired_otp(otp_ttl)
+                        && burned > 0
+                    {
+                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                        trigger_ui_wakeup(&ui_wakeup);
+                    }
                 }
                 // Run initial retention prune ~8s after startup, then every ~30 minutes.
                 if ticks == 30 || ticks.is_multiple_of(6400) {

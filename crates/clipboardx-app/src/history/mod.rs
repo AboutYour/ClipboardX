@@ -1,6 +1,7 @@
 pub mod preview;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,17 +9,21 @@ use std::time::{Duration, Instant};
 use clipboardx_core::inspector::parse_data_image_uri;
 use clipboardx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, FilterTab, Group, GroupId,
-    HotkeyKeyDecision, LayoutSpec, PlatformBridge, SmartSubtype, VaultEntry, VaultEntryId,
-    VaultUnlockPolicy,
+    HotkeyKeyDecision, LayoutSpec, PinMoveDirection, PlatformBridge, SmartSubtype, VaultEntry,
+    VaultEntryId, VaultUnlockPolicy,
 };
-use clipboardx_platform::{AutofillAction, open_external_url, reveal_file_in_os};
+use clipboardx_platform::{
+    AutofillAction, NativeDragData, is_cursor_over_own_window, open_external_url,
+    reveal_file_in_os, start_native_drag, write_temp_drag_png,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
-    ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, ObjectFit, Pixels, Point,
-    Render, SharedString, StyledText, Subscription, Task, Window, div, img, list, px,
+    ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Pixels, Point, Render, SharedString, StyledText, Subscription, Task, Window, div,
+    img, list, px,
 };
 use rust_i18n::t;
 
@@ -122,6 +127,14 @@ enum ContextMenuAction {
     },
     ClipCopyOnly(ClipItemId),
     ClipPinToScreen(ClipItemId),
+    ClipToggleTopPin {
+        id: ClipItemId,
+        is_top_pinned: bool,
+    },
+    ClipMovePinned {
+        id: ClipItemId,
+        direction: PinMoveDirection,
+    },
     ClipCopyOcr(String),
     ClipToggleFavorite(ClipItemId),
     ClipEditAlias,
@@ -134,6 +147,16 @@ enum ContextMenuAction {
     },
     VaultEdit(VaultEntry),
     VaultDelete(VaultEntryId),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RowIconDragState {
+    item_id: ClipItemId,
+    source_row_index: usize,
+    is_top_pinned: bool,
+    start_pos: Point<Pixels>,
+    active: bool,
+    target_pinned_index: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +288,8 @@ pub struct HistoryPanel {
     active_index: Option<usize>,
     pointer_hovered_index: Option<usize>,
     pressed_clip_id: Option<ClipItemId>,
+    row_icon_drag: Option<RowIconDragState>,
+    revealed_sensitive_id: Option<ClipItemId>,
     context_menu: Option<ContextMenuState>,
     selected_item: Option<ClipItem>,
     prepared_preview: Option<PreparedPreview>,
@@ -393,6 +418,8 @@ impl HistoryPanel {
             active_index: None,
             pointer_hovered_index: None,
             pressed_clip_id: None,
+            row_icon_drag: None,
+            revealed_sensitive_id: None,
             context_menu: None,
             selected_item: None,
             prepared_preview: None,
@@ -534,14 +561,16 @@ impl HistoryPanel {
                     combined.push(RowEntry::Vault(entry));
                 }
             }
+            let active_app = self.runtime.last_foreground_app_name();
             let clip_hits = self
                 .runtime
                 .service
-                .query_summaries(
+                .query_summaries_with_context(
                     tab,
                     group,
                     &query,
                     cfg.hide_favorites_in_all,
+                    active_app.as_deref(),
                     self.fetch_limit,
                 )
                 .unwrap_or_default();
@@ -636,6 +665,7 @@ impl HistoryPanel {
                 let valid_cached = self.item_cache.get(&summary.id).is_some_and(|(it, _)| {
                     it.summary.updated_at_ms == summary.updated_at_ms
                         && it.summary.is_pinned == summary.is_pinned
+                        && it.summary.pin_order == summary.pin_order
                         && it.summary.group_id == summary.group_id
                         && it.summary.alias == summary.alias
                         && it.summary.ocr_text == summary.ocr_text
@@ -666,6 +696,8 @@ impl HistoryPanel {
         self.prepared_preview = None;
         self.selected_item = None;
         self.selected_vault = None;
+        self.row_icon_drag = None;
+        self.revealed_sensitive_id = None;
         sync_readonly_textarea(&self.preview_textarea, "", window, cx);
         if self.content_editing_id.is_none() {
             sync_readonly_textarea(&self.content_input, "", window, cx);
@@ -808,6 +840,7 @@ impl HistoryPanel {
                         summary_hint.is_none_or(|s| {
                             it.summary.updated_at_ms == s.updated_at_ms
                                 && it.summary.is_pinned == s.is_pinned
+                                && it.summary.pin_order == s.pin_order
                                 && it.summary.group_id == s.group_id
                                 && it.summary.alias == s.alias
                                 && it.summary.ocr_text == s.ocr_text
@@ -865,6 +898,9 @@ impl HistoryPanel {
                 self.vault_ui.reveal_password = false;
                 self.vault_ui.confirm_delete_id = None;
                 let id = summary.id;
+                if self.revealed_sensitive_id != Some(id) {
+                    self.revealed_sensitive_id = None;
+                }
                 if self
                     .selected_item
                     .as_ref()
@@ -879,6 +915,7 @@ impl HistoryPanel {
                 let resolved = if let Some(cached) = self.item_cache.get(&id).filter(|(it, _)| {
                     it.summary.updated_at_ms == summary.updated_at_ms
                         && it.summary.is_pinned == summary.is_pinned
+                        && it.summary.pin_order == summary.pin_order
                         && it.summary.group_id == summary.group_id
                         && it.summary.alias == summary.alias
                         && it.summary.ocr_text == summary.ocr_text
@@ -1444,6 +1481,26 @@ impl HistoryPanel {
         }
 
         match key {
+            "up" if secondary && mods.shift => {
+                if let Some(idx) = self.active_index
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+                    && summary.is_top_pinned()
+                {
+                    let id = summary.id;
+                    self.move_pinned_and_follow(id, PinMoveDirection::Up, cx);
+                }
+                cx.stop_propagation();
+            }
+            "down" if secondary && mods.shift => {
+                if let Some(idx) = self.active_index
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+                    && summary.is_top_pinned()
+                {
+                    let id = summary.id;
+                    self.move_pinned_and_follow(id, PinMoveDirection::Down, cx);
+                }
+                cx.stop_propagation();
+            }
             "up" => {
                 if !self.rows.is_empty() {
                     let next = match self.active_index {
@@ -1646,6 +1703,191 @@ impl HistoryPanel {
         })
         .detach();
     }
+
+    fn select_clip_by_id(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
+        if let Some(new_idx) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, RowEntry::Clip(s) if s.id == id))
+        {
+            self.select_index(new_idx, cx);
+        }
+    }
+
+    fn toggle_top_pin_and_follow(
+        &mut self,
+        id: ClipItemId,
+        is_top_pinned: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if is_top_pinned {
+            let _ = self.runtime.service.unpin_item(id);
+        } else {
+            let _ = self.runtime.service.pin_item(id);
+        }
+        self.item_cache.remove(&id);
+        self.refresh_items(cx);
+        self.select_clip_by_id(id, cx);
+    }
+
+    fn move_pinned_and_follow(
+        &mut self,
+        id: ClipItemId,
+        direction: PinMoveDirection,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.runtime.service.move_pinned_item(id, direction).is_ok() {
+            self.item_cache.clear();
+            self.refresh_items(cx);
+            self.select_clip_by_id(id, cx);
+        }
+    }
+
+    fn pinned_clip_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| matches!(row, RowEntry::Clip(s) if s.is_top_pinned()))
+            .count()
+    }
+
+    fn build_native_drag_data(&self, id: ClipItemId) -> Option<NativeDragData> {
+        let item = self.runtime.service.get_item(id).ok()?;
+        match item.summary.kind {
+            ClipKind::Files => {
+                let meta: serde_json::Value =
+                    serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
+                let paths: Vec<PathBuf> = meta["paths"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(PathBuf::from))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        item.full_text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(PathBuf::from)
+                            .collect()
+                    });
+                let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+                if existing.is_empty() {
+                    Some(NativeDragData::Text(item.full_text))
+                } else {
+                    Some(NativeDragData::Files(existing))
+                }
+            }
+            ClipKind::Image => {
+                let hash = item.blob_ref.as_deref()?;
+                let png_bytes = self
+                    .runtime
+                    .service
+                    .store()
+                    .blobs()
+                    .get_image_png_bytes(hash)
+                    .ok()?;
+                let temp_path = write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0)).ok()?;
+                Some(NativeDragData::Files(vec![temp_path]))
+            }
+            ClipKind::Text | ClipKind::RichText => Some(NativeDragData::Text(item.full_text)),
+        }
+    }
+
+    fn launch_native_drag_for_clip(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
+        self.row_icon_drag = None;
+        self.pressed_clip_id = None;
+        (self.on_request)(PanelRequest::HoverPreview(None));
+        let Some(drag_data) = self.build_native_drag_data(id) else {
+            cx.notify();
+            return;
+        };
+        let _ = start_native_drag(&drag_data);
+        cx.notify();
+    }
+
+    fn handle_row_icon_drag_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(mut drag) = self.row_icon_drag else {
+            return;
+        };
+        let dx = f32::from(ev.position.x - drag.start_pos.x);
+        let dy = f32::from(ev.position.y - drag.start_pos.y);
+        if !drag.active {
+            if dx.hypot(dy) < 5.0 {
+                return;
+            }
+            drag.active = true;
+            self.pressed_clip_id = None;
+            (self.on_request)(PanelRequest::HoverPreview(None));
+        }
+
+        if is_cursor_over_own_window() == Some(false) {
+            self.launch_native_drag_for_clip(drag.item_id, cx);
+            return;
+        }
+
+        if drag.is_top_pinned {
+            let pinned_count = self.pinned_clip_count();
+            if pinned_count > 1 {
+                let cfg = self.runtime.snapshot_config();
+                let stride = cfg.scaled_list_row_stride().max(24.0);
+                let delta_rows = (dy / stride).round() as isize;
+                let base_pin_idx = self
+                    .rows
+                    .iter()
+                    .take(drag.source_row_index)
+                    .filter(|r| matches!(r, RowEntry::Clip(s) if s.is_top_pinned()))
+                    .count() as isize;
+                let clamped = (base_pin_idx + delta_rows).clamp(0, (pinned_count - 1) as isize);
+                drag.target_pinned_index = Some(clamped as usize);
+            }
+        }
+        self.row_icon_drag = Some(drag);
+        cx.notify();
+    }
+
+    fn handle_row_icon_drag_end(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(drag) = self.row_icon_drag.take() else {
+            return;
+        };
+        if !drag.active {
+            if let Some(cur_idx) = self
+                .rows
+                .iter()
+                .position(|row| matches!(row, RowEntry::Clip(s) if s.id == drag.item_id))
+            {
+                self.select_index(cur_idx, cx);
+            }
+            let _ = self.runtime.execute_paste(drag.item_id, false, false);
+            (self.on_request)(PanelRequest::AfterPaste);
+            return;
+        }
+
+        if drag.is_top_pinned
+            && let Some(target_idx) = drag.target_pinned_index
+            && self
+                .runtime
+                .service
+                .move_pinned_to(drag.item_id, target_idx)
+                .is_ok()
+        {
+            self.item_cache.clear();
+            self.refresh_items(cx);
+            self.select_clip_by_id(drag.item_id, cx);
+            return;
+        }
+        cx.notify();
+    }
 }
 
 impl Render for HistoryPanel {
@@ -1675,10 +1917,17 @@ impl Render for HistoryPanel {
             && let (Some(item), Some(prep)) = (&self.selected_item, &self.prepared_preview)
             && matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
         {
-            let text_opt = match item.summary.subtype {
-                SmartSubtype::Plain => Some(prep.plain_truncated.as_str()),
-                SmartSubtype::Code | SmartSubtype::Json => Some(prep.code_visible.as_str()),
-                _ => None,
+            let text_opt = if cfg.mask_sensitive_preview
+                && self.revealed_sensitive_id != Some(item.summary.id)
+                && let Some(sens) = prep.semantic.sensitive.as_ref()
+            {
+                Some(sens.masked_preview.as_str())
+            } else {
+                match item.summary.subtype {
+                    SmartSubtype::Plain => Some(prep.plain_truncated.as_str()),
+                    SmartSubtype::Code | SmartSubtype::Json => Some(prep.code_visible.as_str()),
+                    _ => None,
+                }
             };
             if let Some(text) = text_opt {
                 let bounded = clamp_textarea_preview_text(text);
@@ -1752,6 +2001,8 @@ impl Render for HistoryPanel {
         let runtime_for_list = Rc::clone(&self.runtime);
         let groups_for_list = self.groups.clone();
         let search_query_for_list = self.search_query.clone();
+        let mask_sensitive_for_list = cfg.mask_sensitive_preview;
+        let active_row_drag = self.row_icon_drag;
         let ui_scale = cfg.ui_scale_factor();
         let list_palette = palette.clone();
         let list_weak = cx.weak_entity();
@@ -1815,6 +2066,8 @@ impl Render for HistoryPanel {
             .id("clipboardx-history-root")
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .on_mouse_move(cx.listener(Self::handle_row_icon_drag_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_row_icon_drag_end))
             .relative()
             .size_full()
             .font_family(ui_font_family())
@@ -2467,11 +2720,49 @@ impl Render for HistoryPanel {
                                                     .find(|g| g.id == gid)
                                                     .map(|g| g.name.as_str())
                                             });
+                                            let weak_drag = list_weak.clone();
+                                            let on_icon_drag_start: RowIconDragStartCb = Rc::new(
+                                                move |row_ix, clip_id, is_top_pinned, pos, cx| {
+                                                    let _ = weak_drag.update(cx, |panel, cx| {
+                                                        panel.row_icon_drag =
+                                                            Some(RowIconDragState {
+                                                                item_id: clip_id,
+                                                                source_row_index: row_ix,
+                                                                is_top_pinned,
+                                                                start_pos: pos,
+                                                                active: false,
+                                                                target_pinned_index: None,
+                                                            });
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            );
+                                            let is_drag_source = active_row_drag.is_some_and(|d| {
+                                                d.active && d.item_id == summary.id
+                                            });
+                                            let is_pin_drop_target =
+                                                active_row_drag.is_some_and(|d| {
+                                                    d.active
+                                                        && d.is_top_pinned
+                                                        && summary.is_top_pinned()
+                                                        && d.item_id != summary.id
+                                                        && d.target_pinned_index.is_some_and(|t| {
+                                                            let cur_pin_idx = rows_snapshot
+                                                                .iter()
+                                                                .take(ix)
+                                                                .filter(|r| {
+                                                                    matches!(r, RowEntry::Clip(s) if s.is_top_pinned())
+                                                                })
+                                                                .count();
+                                                            cur_pin_idx == t
+                                                        })
+                                                });
                                             let actions = ClipRowActions {
                                                 on_press: on_clip_press,
                                                 on_activate: on_clip_activate,
                                                 on_hover,
                                                 on_context_menu,
+                                                on_icon_drag_start,
                                             };
                                             render_clip_row(
                                                 ClipRowProps {
@@ -2480,8 +2771,11 @@ impl Render for HistoryPanel {
                                                     thumb,
                                                     group_label,
                                                     search_query: &search_query_for_list,
+                                                    mask_sensitive: mask_sensitive_for_list,
                                                     is_active,
                                                     is_pointer_hovered,
+                                                    is_drag_source,
+                                                    is_pin_drop_target,
                                                     slim_visual,
                                                     ui_scale,
                                                 },
@@ -2819,6 +3113,12 @@ impl HistoryPanel {
             ContextMenuAction::ClipPinToScreen(id) => {
                 (self.on_request)(PanelRequest::PinToScreen(id));
                 cx.notify();
+            }
+            ContextMenuAction::ClipToggleTopPin { id, is_top_pinned } => {
+                self.toggle_top_pin_and_follow(id, is_top_pinned, cx);
+            }
+            ContextMenuAction::ClipMovePinned { id, direction } => {
+                self.move_pinned_and_follow(id, direction, cx);
             }
             ContextMenuAction::ClipCopyOcr(ocr_text) => {
                 let payload = ClipboardPayload::Text { plain: ocr_text };
@@ -3334,6 +3634,24 @@ impl HistoryPanel {
                 let _ = runtime_del.service.delete_item(id);
                 runtime_del.notify_ui(crate::state::UiEvent::HistoryUpdated);
             }),
+            on_toggle_reveal_sensitive: Rc::new({
+                let weak_rev = cx.weak_entity();
+                move |cx| {
+                    if was_blind_drag_consumed() {
+                        return;
+                    }
+                    let _ = weak_rev.update(cx, |panel, cx| {
+                        if let Some(id) = panel.selected_item.as_ref().map(|it| it.summary.id) {
+                            if panel.revealed_sensitive_id == Some(id) {
+                                panel.revealed_sensitive_id = None;
+                            } else {
+                                panel.revealed_sensitive_id = Some(id);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            }),
         };
 
         let active_ocr_tag = self.runtime.active_ocr_short_name();
@@ -3343,6 +3661,10 @@ impl HistoryPanel {
             .is_some_and(|it| self.runtime.is_ocr_running(it.summary.id));
 
         let selected_snippet = selected_textarea_snippet(&self.preview_textarea, cx);
+        let reveal_sensitive = self
+            .selected_item
+            .as_ref()
+            .is_some_and(|it| self.revealed_sensitive_id == Some(it.summary.id));
         render_preview_card(
             PreviewRenderProps {
                 item: self.selected_item.as_ref(),
@@ -3355,9 +3677,11 @@ impl HistoryPanel {
                 native_ocr_tag: &active_ocr_tag,
                 ocr_running,
                 search_query: &self.search_query,
-                ui_scale: self.runtime.snapshot_config().ui_scale_factor(),
+                ui_scale: cfg.ui_scale_factor(),
                 selectable_textarea: Some(&self.preview_textarea),
                 selected_snippet,
+                mask_sensitive: cfg.mask_sensitive_preview,
+                reveal_sensitive,
             },
             palette,
             &callbacks,
@@ -4051,9 +4375,27 @@ impl HistoryPanel {
 }
 
 type ClipItemCb = Rc<dyn Fn(ClipItemId, &mut App)>;
+type RowIconDragStartCb = Rc<dyn Fn(usize, ClipItemId, bool, Point<Pixels>, &mut App)>;
 
 fn should_activate_pressed_clip(pressed: Option<ClipItemId>, released: ClipItemId) -> bool {
     pressed == Some(released)
+}
+
+fn display_preview_for_summary(summary: &ClipSummary, mask_sensitive: bool) -> String {
+    let alias_trimmed = summary.alias.trim();
+    if !alias_trimmed.is_empty() {
+        return alias_trimmed.to_owned();
+    }
+    if mask_sensitive && !summary.meta_json.is_empty() {
+        let meta: serde_json::Value = serde_json::from_str(&summary.meta_json).unwrap_or_default();
+        if meta["is_sensitive"].as_bool() == Some(true)
+            && let Some(masked) = meta["masked_preview"].as_str()
+            && !masked.is_empty()
+        {
+            return masked.to_owned();
+        }
+    }
+    summary.preview_text.clone()
 }
 
 struct ClipRowActions {
@@ -4061,10 +4403,12 @@ struct ClipRowActions {
     on_activate: ClipItemCb,
     on_hover: RowHoverCb,
     on_context_menu: RowContextMenuCb,
+    on_icon_drag_start: RowIconDragStartCb,
 }
 
 /// Renders a `44px` history list row:
-/// aligned `22x22` left slot (color dot / micro-thumb / monochrome hairline icon),
+/// aligned `22x22` left slot (color dot / micro-thumb / monochrome hairline icon) that also acts
+/// as the drag handle for pinned-order sorting & native OS drag-out,
 /// unified single `bg_hover` highlight resting on the last hovered row,
 /// crisp title + subtle source line, and quiet right-aligned timestamp (or `Paste` in slim mode).
 struct ClipRowProps<'a> {
@@ -4073,8 +4417,11 @@ struct ClipRowProps<'a> {
     thumb: Option<Arc<Image>>,
     group_label: Option<&'a str>,
     search_query: &'a str,
+    mask_sensitive: bool,
     is_active: bool,
     is_pointer_hovered: bool,
+    is_drag_source: bool,
+    is_pin_drop_target: bool,
     slim_visual: bool,
     ui_scale: f32,
 }
@@ -4091,8 +4438,11 @@ fn render_clip_row(
         thumb,
         group_label,
         search_query,
+        mask_sensitive,
         is_active,
         is_pointer_hovered,
+        is_drag_source,
+        is_pin_drop_target,
         slim_visual,
         ui_scale,
     } = props;
@@ -4127,11 +4477,7 @@ fn render_clip_row(
     } else {
         source.to_owned()
     };
-    let display_title = if has_alias {
-        alias_trimmed.to_owned()
-    } else {
-        summary.preview_text.clone()
-    };
+    let display_title = display_preview_for_summary(summary, mask_sensitive);
     let title_highlights = build_query_highlights(&display_title, search_query, palette);
     let subtitle_highlights = if summary.match_snippet.is_some() {
         build_query_highlights(&subtitle, search_query, palette)
@@ -4146,7 +4492,7 @@ fn render_clip_row(
         rel_time
     };
 
-    let left_slot: AnyElement = if is_color {
+    let left_icon_inner: AnyElement = if is_color {
         let swatch = extract_color_swatch_hsla(&summary.preview_text, &summary.meta_json)
             .unwrap_or(palette.accent_blue);
         div()
@@ -4202,6 +4548,18 @@ fn render_clip_row(
 
     let id = summary.id;
     let is_pinned = summary.is_pinned;
+    let is_top_pinned = summary.is_top_pinned();
+    let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
+    let left_slot = div()
+        .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
+        .size(px(22.0))
+        .flex_shrink_0()
+        .cursor_grab()
+        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+            cx.stop_propagation();
+            on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
+        })
+        .child(left_icon_inner);
 
     let title_div = div()
         .flex_1()
@@ -4269,15 +4627,29 @@ fn render_clip_row(
         })
         .child(
             div()
+                .relative()
                 .size_full()
                 .rounded(px(9.0))
                 .bg(row_bg)
+                .when(is_drag_source, |el| el.opacity(0.55))
                 .px(px(10.0))
                 .py(px(6.0))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .gap(px(10.0))
+                .when(is_pin_drop_target, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(8.0))
+                            .right(px(8.0))
+                            .h(px(2.0))
+                            .rounded(px(99.0))
+                            .bg(palette.accent_blue),
+                    )
+                })
                 .child(left_slot)
                 .child(
                     div()
@@ -4293,6 +4665,9 @@ fn render_clip_row(
                                 .items_center()
                                 .gap(px(4.0))
                                 .min_w_0()
+                                .when(is_top_pinned, |el| {
+                                    el.child(kit_icon(IconName::Pin, 9.5, palette.accent_blue))
+                                })
                                 .when(is_pinned, |el| {
                                     el.child(kit_icon(
                                         IconName::StarFill,
@@ -4512,6 +4887,52 @@ fn build_context_menu_items(row: &RowEntry) -> Vec<ContextMenuItem> {
                     label: t!("context_menu.copy_ocr").to_string(),
                     tone: ContextMenuTone::AccentPurple,
                     action: ContextMenuAction::ClipCopyOcr(ocr_text.to_owned()),
+                });
+            }
+            items.push(ContextMenuItem {
+                id: "ctx-top-pin",
+                icon: IconName::Pin,
+                label: if summary.is_top_pinned() {
+                    t!("context_menu.unpin_top").to_string()
+                } else {
+                    t!("context_menu.pin_top").to_string()
+                },
+                tone: ContextMenuTone::AccentBlue,
+                action: ContextMenuAction::ClipToggleTopPin {
+                    id,
+                    is_top_pinned: summary.is_top_pinned(),
+                },
+            });
+            if summary.is_top_pinned() {
+                items.push(ContextMenuItem {
+                    id: "ctx-pin-up",
+                    icon: IconName::ArrowUp,
+                    label: t!("context_menu.move_pin_up").to_string(),
+                    tone: ContextMenuTone::Primary,
+                    action: ContextMenuAction::ClipMovePinned {
+                        id,
+                        direction: PinMoveDirection::Up,
+                    },
+                });
+                items.push(ContextMenuItem {
+                    id: "ctx-pin-down",
+                    icon: IconName::ArrowDown,
+                    label: t!("context_menu.move_pin_down").to_string(),
+                    tone: ContextMenuTone::Primary,
+                    action: ContextMenuAction::ClipMovePinned {
+                        id,
+                        direction: PinMoveDirection::Down,
+                    },
+                });
+                items.push(ContextMenuItem {
+                    id: "ctx-pin-first",
+                    icon: IconName::ChevronsUp,
+                    label: t!("context_menu.move_pin_top").to_string(),
+                    tone: ContextMenuTone::Primary,
+                    action: ContextMenuAction::ClipMovePinned {
+                        id,
+                        direction: PinMoveDirection::Top,
+                    },
                 });
             }
             items.push(ContextMenuItem {
@@ -4788,6 +5209,7 @@ mod tests {
             thumb_ref: None,
             source_app_name: Some("App".to_owned()),
             is_pinned: false,
+            pin_order: None,
             group_id: None,
             use_count: 1,
             byte_size: 5,
@@ -4813,32 +5235,42 @@ mod tests {
 
     #[test]
     fn context_menu_items_and_heights_derive_from_single_model() {
-        // Image without OCR: 8 items (includes pin_to_screen, ends with delete) => 8 + 8*24 + 7*2 = 214px.
+        // Image without OCR (unpinned): 9 items (includes pin_to_screen + pin_top, ends with delete) => 8 + 9*24 + 8*2 = 240px.
         let img_items =
             build_context_menu_items(&RowEntry::Clip(sample_clip_summary(ClipKind::Image, "")));
-        assert_eq!(img_items.len(), 8);
+        assert_eq!(img_items.len(), 9);
         assert!(img_items.iter().any(|it| it.id == "ctx-pin-screen"));
+        assert!(img_items.iter().any(|it| it.id == "ctx-top-pin"));
         assert_eq!(img_items.last().map(|it| it.id), Some("ctx-del"));
-        assert_eq!(compute_context_menu_height(&img_items), 214.0);
+        assert_eq!(compute_context_menu_height(&img_items), 240.0);
 
-        // Image with OCR: 9 items => 8 + 9*24 + 8*2 = 240px.
+        // Image with OCR (unpinned): 10 items => 8 + 10*24 + 9*2 = 266px.
         let img_ocr_items = build_context_menu_items(&RowEntry::Clip(sample_clip_summary(
             ClipKind::Image,
             "detected text",
         )));
-        assert_eq!(img_ocr_items.len(), 9);
+        assert_eq!(img_ocr_items.len(), 10);
         assert!(img_ocr_items.iter().any(|it| it.id == "ctx-copy-ocr"));
-        assert_eq!(compute_context_menu_height(&img_ocr_items), 240.0);
+        assert_eq!(compute_context_menu_height(&img_ocr_items), 266.0);
 
-        // Text with OCR (maximum clip menu): 10 items => 8 + 10*24 + 9*2 = 266px.
+        // Text with OCR (unpinned): 11 items => 8 + 11*24 + 10*2 = 292px.
         let text_ocr_items = build_context_menu_items(&RowEntry::Clip(sample_clip_summary(
             ClipKind::Text,
             "ocr snippet",
         )));
-        assert_eq!(text_ocr_items.len(), 10);
+        assert_eq!(text_ocr_items.len(), 11);
         assert!(text_ocr_items.iter().any(|it| it.id == "ctx-edit-content"));
         assert_eq!(text_ocr_items.last().map(|it| it.id), Some("ctx-del"));
-        assert_eq!(compute_context_menu_height(&text_ocr_items), 266.0);
+        assert_eq!(compute_context_menu_height(&text_ocr_items), 292.0);
+
+        // Top-pinned text item adds up/down/first pin movement items (3 extra items).
+        let mut pinned_text = sample_clip_summary(ClipKind::Text, "");
+        pinned_text.pin_order = Some(100);
+        let pinned_items = build_context_menu_items(&RowEntry::Clip(pinned_text));
+        assert_eq!(pinned_items.len(), 13);
+        assert!(pinned_items.iter().any(|it| it.id == "ctx-pin-up"));
+        assert!(pinned_items.iter().any(|it| it.id == "ctx-pin-down"));
+        assert!(pinned_items.iter().any(|it| it.id == "ctx-pin-first"));
 
         // Vault entry: 5 items => 8 + 5*24 + 4*2 = 136px.
         let vault_items = build_context_menu_items(&RowEntry::Vault(sample_vault_entry()));
@@ -4849,7 +5281,7 @@ mod tests {
 
     #[test]
     fn context_menu_bottom_click_flips_upward_without_clipping_delete_item() {
-        // Worst-case 10-item text+OCR menu (266px tall) in slim 328x420 panel.
+        // Unpinned text+OCR menu (11 items, 292px tall) in slim 328x420 panel.
         let items = build_context_menu_items(&RowEntry::Clip(sample_clip_summary(
             ClipKind::Text,
             "ocr text",
@@ -4862,7 +5294,7 @@ mod tests {
             LayoutSpec::WINDOW_HEIGHT,
         );
         assert!(layout.flipped_upward);
-        assert_eq!(layout.height, 266.0);
+        assert_eq!(layout.height, 292.0);
         assert!(
             layout.left >= CONTEXT_MENU_MARGIN
                 && layout.left + layout.width
@@ -4872,7 +5304,7 @@ mod tests {
             layout.top >= CONTEXT_MENU_MARGIN
                 && layout.top + layout.height <= LayoutSpec::WINDOW_HEIGHT - CONTEXT_MENU_MARGIN
         );
-        assert_eq!(layout.top, 380.0 - 266.0);
+        assert_eq!(layout.top, 380.0 - 292.0);
 
         // Clicking near the top opens downward without flipping.
         let upper = compute_context_menu_layout(

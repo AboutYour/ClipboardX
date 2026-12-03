@@ -1498,6 +1498,7 @@ mod tests {
                 thumb_ref: None,
                 source_app_name: Some("Notepad".to_owned()),
                 is_pinned: false,
+                pin_order: None,
                 group_id: None,
                 use_count: 1,
                 byte_size: text.len() as u64,

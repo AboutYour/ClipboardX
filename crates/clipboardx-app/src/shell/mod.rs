@@ -23,14 +23,16 @@ use clipboardx_model::{
 };
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
-    HoverPopupPlacement, TrayAction, WindowResizeEdge, apply_own_window_visual_bounds,
-    begin_atomic_window_transition, bring_own_window_to_front, configure_custom_shadow_window,
-    configure_transient_popup_window, cursor_monitor_work_area, cursor_screen_pos, cursor_screen_y,
-    flush_own_window_paint, is_any_mouse_button_down, is_cursor_over_hover_preview,
+    HoverPopupPlacement, TrayAction, WindowResizeEdge, all_monitor_work_areas,
+    apply_own_window_visual_bounds, begin_atomic_window_transition, bring_own_window_to_front,
+    cleanup_stale_temp_drag_pngs, configure_custom_shadow_window, configure_transient_popup_window,
+    cursor_monitor_work_area, cursor_screen_pos, cursor_screen_y, flush_own_window_paint,
+    foreground_caret_screen_rect, is_any_mouse_button_down, is_cursor_over_hover_preview,
     is_cursor_over_own_window, is_hotkey_any_key_held, is_hotkey_main_key_held,
-    is_left_mouse_button_down, move_own_window_visual_to, own_window_monitor_work_area,
-    own_window_visual_origin, own_window_visual_rect, position_hover_preview_popup,
-    predict_clamped_visual_origin, remember_own_window_hwnd, reset_hover_preview_popup_hwnd,
+    is_left_mouse_button_down, monitor_work_area_at, move_own_window_visual_to,
+    own_window_monitor_work_area, own_window_visual_origin, own_window_visual_rect,
+    position_hover_preview_popup, predict_clamped_visual_origin, register_hover_preview_hwnd,
+    register_tray_popup_hwnd, remember_own_window_hwnd, reset_hover_preview_popup_hwnd,
     reset_transient_popup_hwnd, resize_own_window_clamped, set_own_window_topmost,
     trim_process_working_set,
 };
@@ -315,21 +317,24 @@ impl ShellMorphAnim {
 }
 
 /// Input parameters for resolving main panel invocation coordinates across monitor layouts.
-pub(crate) struct PopupPositionInput {
+pub(crate) struct PopupPositionInput<'a> {
     pub mode: WindowPopupPosition,
     pub phys_w: i32,
     pub phys_h: i32,
     pub margin: i32,
     pub cursor_pos: Option<(i32, i32)>,
     pub cursor_work_area: Option<(i32, i32, i32, i32)>,
+    pub caret_rect: Option<(i32, i32, i32, i32)>,
+    pub caret_work_area: Option<(i32, i32, i32, i32)>,
     pub remembered_origin: Option<(i32, i32)>,
     pub fallback_work_area: Option<(i32, i32, i32, i32)>,
+    pub all_work_areas: &'a [(i32, i32, i32, i32)],
 }
 
 /// Computes target physical visual `(x, y)` origin for invoking the main panel according to
-/// the user's `WindowPopupPosition` setting (`AutoEdge` / `FollowCursor` / `RememberLast`),
-/// always clamped strictly inside the active monitor work area.
-pub(crate) fn compute_popup_visual_origin(input: PopupPositionInput) -> Option<(i32, i32)> {
+/// the user's `WindowPopupPosition` setting (`AutoEdge` / `FollowCursor` / `FollowCaret` /
+/// `RememberLast`), always clamped strictly inside an active online monitor work area.
+pub(crate) fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32, i32)> {
     let PopupPositionInput {
         mode,
         phys_w,
@@ -337,15 +342,33 @@ pub(crate) fn compute_popup_visual_origin(input: PopupPositionInput) -> Option<(
         margin,
         cursor_pos,
         cursor_work_area,
+        caret_rect,
+        caret_work_area,
         remembered_origin,
         fallback_work_area,
+        all_work_areas,
     } = input;
-    let work = cursor_work_area.or(fallback_work_area)?;
+    let work = cursor_work_area
+        .or(fallback_work_area)
+        .or_else(|| all_work_areas.first().copied())?;
     let (wl, wt, wr, wb) = work;
     let min_x = wl + margin;
     let max_x = (wr - phys_w - margin).max(min_x);
     let min_y = wt + margin;
     let max_y = (wb - phys_h - margin).max(min_y);
+
+    let follow_cursor_or_center = || {
+        if let Some((cx, cy)) = cursor_pos {
+            let offset = (margin.max(8) + 6).min(24);
+            let x = (cx + offset).clamp(min_x, max_x);
+            let y = (cy + offset).clamp(min_y, max_y);
+            (x, y)
+        } else {
+            let x = (wl + (wr - wl - phys_w) / 2).clamp(min_x, max_x);
+            let y = (wt + (wb - wt - phys_h) / 2).clamp(min_y, max_y);
+            (x, y)
+        }
+    };
 
     match mode {
         WindowPopupPosition::AutoEdge => {
@@ -353,23 +376,55 @@ pub(crate) fn compute_popup_visual_origin(input: PopupPositionInput) -> Option<(
             let y = (wt + (wb - wt - phys_h) / 2).clamp(min_y, max_y);
             Some((x, y))
         }
-        WindowPopupPosition::FollowCursor => {
-            if let Some((cx, cy)) = cursor_pos {
-                let offset = (margin.max(8) + 6).min(24);
-                let x = (cx + offset).clamp(min_x, max_x);
-                let y = (cy + offset).clamp(min_y, max_y);
+        WindowPopupPosition::FollowCursor => Some(follow_cursor_or_center()),
+        WindowPopupPosition::FollowCaret => {
+            if let Some((cl, ct, _cr, cb)) = caret_rect {
+                let (cwl, cwt, cwr, cwb) = caret_work_area.unwrap_or(work);
+                let cmin_x = cwl + margin;
+                let cmax_x = (cwr - phys_w - margin).max(cmin_x);
+                let cmin_y = cwt + margin;
+                let cmax_y = (cwb - phys_h - margin).max(cmin_y);
+                let gap = (margin / 2).clamp(6, 14);
+                let x = cl.clamp(cmin_x, cmax_x);
+                // Prefer opening directly below the caret; flip cleanly above when bottom room is insufficient.
+                let y = if cb + gap + phys_h <= cwb - margin {
+                    (cb + gap).clamp(cmin_y, cmax_y)
+                } else if ct - gap - phys_h >= cwt + margin {
+                    (ct - gap - phys_h).clamp(cmin_y, cmax_y)
+                } else {
+                    (cb + gap).clamp(cmin_y, cmax_y)
+                };
                 Some((x, y))
             } else {
-                let x = (wl + (wr - wl - phys_w) / 2).clamp(min_x, max_x);
-                let y = (wt + (wb - wt - phys_h) / 2).clamp(min_y, max_y);
-                Some((x, y))
+                // Gracefully degrade to pointer position for custom-drawn editors without native caret APIs.
+                Some(follow_cursor_or_center())
             }
         }
         WindowPopupPosition::RememberLast => {
             if let Some((rx, ry)) = remembered_origin {
-                // Clamp gently against the fallback/current work area if known, preserving multi-monitor positions
-                // when `rx, ry` already sit on another screen.
-                if let Some((fwl, fwt, fwr, fwb)) = fallback_work_area
+                if !all_work_areas.is_empty() {
+                    // Multi-monitor hot-unplug guard: verify remembered origin still intersects an online monitor.
+                    let matched_monitor =
+                        all_work_areas.iter().copied().find(|&(ml, mt, mr, mb)| {
+                            let pad = 48;
+                            rx + phys_w > ml + pad
+                                && rx < mr - pad
+                                && ry + phys_h > mt + pad
+                                && ry < mb - pad
+                        });
+                    if let Some((ml, mt, mr, mb)) = matched_monitor {
+                        let mmin_x = ml + margin;
+                        let mmax_x = (mr - phys_w - margin).max(mmin_x);
+                        let mmin_y = mt + margin;
+                        let mmax_y = (mb - phys_h - margin).max(mmin_y);
+                        Some((rx.clamp(mmin_x, mmax_x), ry.clamp(mmin_y, mmax_y)))
+                    } else {
+                        // Remembered monitor was unplugged: safely recenter on the active monitor.
+                        let x = (wl + (wr - wl - phys_w) / 2).clamp(min_x, max_x);
+                        let y = (wt + (wb - wt - phys_h) / 2).clamp(min_y, max_y);
+                        Some((x, y))
+                    }
+                } else if let Some((fwl, fwt, fwr, fwb)) = fallback_work_area
                     && rx >= fwl - phys_w / 2
                     && rx <= fwr
                     && ry >= fwt - phys_h / 2
@@ -417,13 +472,9 @@ fn estimate_display_scale_factor(
 /// Pre-computes logical `Bounds<Pixels>` for opening the main floating panel directly at its
 /// target popup origin (eliminating the first-frame centered white flash before `SetWindowPos`).
 fn compute_initial_popup_window_bounds(
-    mode: WindowPopupPosition,
     visual_size: (f32, f32),
     scale: f32,
-    cursor_pos: Option<(i32, i32)>,
-    cursor_work_area: Option<(i32, i32, i32, i32)>,
-    remembered_origin: Option<(i32, i32)>,
-    fallback_work_area: Option<(i32, i32, i32, i32)>,
+    input: PopupPositionInput<'_>,
 ) -> Option<Bounds<gpui_kit::Pixels>> {
     let (visual_w, visual_h) = visual_size;
     let scale = if scale.is_finite() {
@@ -431,19 +482,7 @@ fn compute_initial_popup_window_bounds(
     } else {
         1.0
     };
-    let phys_w = (visual_w * scale).round() as i32;
-    let phys_h = (visual_h * scale).round() as i32;
-    let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-    let (px_x, px_y) = compute_popup_visual_origin(PopupPositionInput {
-        mode,
-        phys_w,
-        phys_h,
-        margin: phys_margin,
-        cursor_pos,
-        cursor_work_area,
-        remembered_origin,
-        fallback_work_area,
-    })?;
+    let (px_x, px_y) = compute_popup_visual_origin(input)?;
     let pad = WINDOW_SHADOW_MARGIN * 2.0;
     let origin_x = px_x as f32 / scale - WINDOW_SHADOW_MARGIN;
     let origin_y = px_y as f32 / scale - WINDOW_SHADOW_MARGIN;
@@ -451,6 +490,24 @@ fn compute_initial_popup_window_bounds(
         point(px(origin_x), px(origin_y)),
         size(px(visual_w + pad), px(visual_h + pad)),
     ))
+}
+
+type ScreenRectI32 = (i32, i32, i32, i32);
+
+/// Resolves live caret screen rect and its containing monitor work area when `FollowCaret` is active.
+fn capture_caret_context(
+    mode: WindowPopupPosition,
+) -> (Option<ScreenRectI32>, Option<ScreenRectI32>) {
+    if mode != WindowPopupPosition::FollowCaret {
+        return (None, None);
+    }
+    let caret = foreground_caret_screen_rect();
+    let work = caret.and_then(|(cl, ct, cr, cb)| {
+        let cx = cl + (cr - cl) / 2;
+        let cy = ct + (cb - ct) / 2;
+        monitor_work_area_at(cx, cy)
+    });
+    (caret, work)
 }
 
 /// Pre-computes logical `Bounds<Pixels>` for opening the custom tray context menu directly beside
@@ -2593,6 +2650,8 @@ impl AppWorkspaceView {
         let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
 
         let cfg = self.runtime.snapshot_config();
+        let all_monitors = all_monitor_work_areas();
+        let (caret_rect, caret_work_area) = capture_caret_context(cfg.popup_position);
         let (target_panel_origin, from_x, from_y) = if !from_hover
             && cfg.popup_position != WindowPopupPosition::AutoEdge
             && let Some((px_x, px_y)) = compute_popup_visual_origin(PopupPositionInput {
@@ -2602,8 +2661,11 @@ impl AppWorkspaceView {
                 margin: phys_margin,
                 cursor_pos: cursor_screen_pos(),
                 cursor_work_area: cursor_monitor_work_area(),
+                caret_rect,
+                caret_work_area,
                 remembered_origin: cfg.remembered_window_origin,
                 fallback_work_area: own_window_monitor_work_area(),
+                all_work_areas: &all_monitors,
             }) {
             (Some((px_x, px_y)), 0.0, 0.0)
         } else if let (Some(cap_rect), Some(work)) =
@@ -3992,6 +4054,7 @@ impl ShellController {
             anchor_row_center_y: row_center_y,
         };
         let opened = cx.open_window(options, |window, cx| {
+            register_hover_preview_hwnd();
             let view = cx.new(|cx| HoverPreviewPopupView::new(runtime, initial_spec, window, cx));
             built_view = Some(view.clone());
             cx.new(|cx| {
@@ -4081,6 +4144,7 @@ impl ShellController {
         let tx = self.tray_menu_tx.clone();
         let wake_tray = Rc::clone(&self.wake_drain);
         let opened = cx.open_window(options, |window, cx| {
+            register_tray_popup_hwnd();
             let scale = window.scale_factor();
             let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
             let phys_h = (TRAY_MENU_HEIGHT * scale).round() as i32;
@@ -4128,7 +4192,14 @@ impl ShellController {
             let full_img = item
                 .blob_ref
                 .as_deref()
-                .and_then(|hash| self.runtime.service.store().blobs().get_bytes(hash).ok())
+                .and_then(|hash| {
+                    self.runtime
+                        .service
+                        .store()
+                        .blobs()
+                        .get_image_png_bytes(hash)
+                        .ok()
+                })
                 .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
             if let Some(img) = full_img {
                 (Some(img), dims)
@@ -4308,22 +4379,41 @@ impl ShellController {
         let cursor_pos = cursor_screen_pos();
         let cursor_work = cursor_monitor_work_area();
         let fallback_work = own_window_monitor_work_area();
-        let scale_est = self.estimated_target_scale(cursor_work.or(fallback_work), cx);
+        let all_monitors = all_monitor_work_areas();
+        let (caret_rect, caret_work) = capture_caret_context(cfg.popup_position);
+        let scale_est = self.estimated_target_scale(
+            caret_work
+                .or(cursor_work)
+                .or(fallback_work)
+                .or_else(|| all_monitors.first().copied()),
+            cx,
+        );
         let visual_h = clamp_height_to_work_area(
             cfg.effective_window_height(),
-            cursor_work.or(fallback_work),
+            caret_work.or(cursor_work).or(fallback_work),
             scale_est,
         );
         let pad = WINDOW_SHADOW_MARGIN * 2.0;
 
+        let est_phys_w = (visual_w * scale_est).round() as i32;
+        let est_phys_h = (visual_h * scale_est).round() as i32;
+        let est_margin = (DOCK_MARGIN_LOGICAL * scale_est).round() as i32;
         let bounds = compute_initial_popup_window_bounds(
-            cfg.popup_position,
             (visual_w, visual_h),
             scale_est,
-            cursor_pos,
-            cursor_work,
-            cfg.remembered_window_origin,
-            fallback_work,
+            PopupPositionInput {
+                mode: cfg.popup_position,
+                phys_w: est_phys_w,
+                phys_h: est_phys_h,
+                margin: est_margin,
+                cursor_pos,
+                cursor_work_area: cursor_work,
+                caret_rect,
+                caret_work_area: caret_work,
+                remembered_origin: cfg.remembered_window_origin,
+                fallback_work_area: fallback_work,
+                all_work_areas: &all_monitors,
+            },
         )
         .map(WindowBounds::Windowed)
         .unwrap_or_else(|| {
@@ -4398,10 +4488,13 @@ impl ShellController {
                     phys_w,
                     phys_h,
                     margin: phys_margin,
-                    cursor_pos: cursor_screen_pos(),
-                    cursor_work_area: cursor_monitor_work_area(),
+                    cursor_pos,
+                    cursor_work_area: cursor_work,
+                    caret_rect,
+                    caret_work_area: caret_work,
                     remembered_origin: cfg.remembered_window_origin,
-                    fallback_work_area: own_window_monitor_work_area(),
+                    fallback_work_area: fallback_work,
+                    all_work_areas: &all_monitors,
                 }) {
                     apply_own_window_visual_bounds(px_x, px_y, phys_w, phys_h, Some(keep_topmost));
                 }
@@ -4542,6 +4635,7 @@ impl ShellController {
         }
 
         self.runtime.reclaim_storage_memory();
+        let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
         trim_process_working_set();
     }
 
@@ -5360,8 +5454,9 @@ mod tests {
     }
 
     #[test]
-    fn popup_position_supports_auto_edge_follow_cursor_and_remember_last() {
+    fn popup_position_supports_auto_edge_follow_cursor_caret_and_remember_last() {
         let work = Some((0, 0, 1920, 1040));
+        let monitors = [(0, 0, 1920, 1040)];
         // AutoEdge docks cleanly against right edge, vertically centered.
         let edge = compute_popup_visual_origin(PopupPositionInput {
             mode: WindowPopupPosition::AutoEdge,
@@ -5370,8 +5465,11 @@ mod tests {
             margin: 12,
             cursor_pos: Some((400, 300)),
             cursor_work_area: work,
+            caret_rect: None,
+            caret_work_area: None,
             remembered_origin: None,
             fallback_work_area: work,
+            all_work_areas: &monitors,
         });
         assert_eq!(edge, Some((1920 - 680 - 12, (1040 - 420) / 2)));
 
@@ -5383,8 +5481,11 @@ mod tests {
             margin: 12,
             cursor_pos: Some((300, 200)),
             cursor_work_area: work,
+            caret_rect: None,
+            caret_work_area: None,
             remembered_origin: None,
             fallback_work_area: work,
+            all_work_areas: &monitors,
         });
         assert_eq!(cur_mid, Some((318, 218)));
         let cur_corner = compute_popup_visual_origin(PopupPositionInput {
@@ -5394,12 +5495,62 @@ mod tests {
             margin: 12,
             cursor_pos: Some((1890, 1020)),
             cursor_work_area: work,
+            caret_rect: None,
+            caret_work_area: None,
             remembered_origin: None,
             fallback_work_area: work,
+            all_work_areas: &monitors,
         });
         assert_eq!(cur_corner, Some((1920 - 680 - 12, 1040 - 420 - 12)));
 
-        // RememberLast restores previously dragged position safely.
+        // FollowCaret opens below caret when space allows, flips above near bottom, and falls back to cursor when absent.
+        let caret_below = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::FollowCaret,
+            phys_w: 680,
+            phys_h: 420,
+            margin: 12,
+            cursor_pos: Some((100, 100)),
+            cursor_work_area: work,
+            caret_rect: Some((420, 240, 422, 260)),
+            caret_work_area: work,
+            remembered_origin: None,
+            fallback_work_area: work,
+            all_work_areas: &monitors,
+        });
+        assert_eq!(caret_below, Some((420, 266)));
+
+        let caret_above = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::FollowCaret,
+            phys_w: 680,
+            phys_h: 420,
+            margin: 12,
+            cursor_pos: Some((100, 100)),
+            cursor_work_area: work,
+            caret_rect: Some((420, 820, 422, 840)),
+            caret_work_area: work,
+            remembered_origin: None,
+            fallback_work_area: work,
+            all_work_areas: &monitors,
+        });
+        assert_eq!(caret_above, Some((420, 820 - 6 - 420)));
+
+        let caret_fallback = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::FollowCaret,
+            phys_w: 680,
+            phys_h: 420,
+            margin: 12,
+            cursor_pos: Some((300, 200)),
+            cursor_work_area: work,
+            caret_rect: None,
+            caret_work_area: None,
+            remembered_origin: None,
+            fallback_work_area: work,
+            all_work_areas: &monitors,
+        });
+        assert_eq!(caret_fallback, Some((318, 218)));
+
+        // RememberLast restores previously dragged position safely when monitor is online,
+        // and recenters on the active monitor if an external monitor was hot-unplugged.
         let remembered = compute_popup_visual_origin(PopupPositionInput {
             mode: WindowPopupPosition::RememberLast,
             phys_w: 680,
@@ -5407,10 +5558,31 @@ mod tests {
             margin: 12,
             cursor_pos: Some((100, 100)),
             cursor_work_area: work,
+            caret_rect: None,
+            caret_work_area: None,
             remembered_origin: Some((520, 260)),
             fallback_work_area: work,
+            all_work_areas: &monitors,
         });
         assert_eq!(remembered, Some((520, 260)));
+
+        let unplugged_fallback = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::RememberLast,
+            phys_w: 680,
+            phys_h: 420,
+            margin: 12,
+            cursor_pos: Some((100, 100)),
+            cursor_work_area: work,
+            caret_rect: None,
+            caret_work_area: None,
+            remembered_origin: Some((2600, 300)),
+            fallback_work_area: work,
+            all_work_areas: &monitors,
+        });
+        assert_eq!(
+            unplugged_fallback,
+            Some(((1920 - 680) / 2, (1040 - 420) / 2))
+        );
     }
 
     #[test]
@@ -5436,14 +5608,23 @@ mod tests {
         let scale = estimate_display_scale_factor((0, 0, 2880, 1728), Some((1920.0, 1200.0)));
         assert!((scale - 1.5).abs() < 0.01);
 
+        let monitors = [(0, 0, 2880, 1728)];
         let b = compute_initial_popup_window_bounds(
-            WindowPopupPosition::AutoEdge,
             (680.0, 420.0),
             scale,
-            Some((1000, 800)),
-            work,
-            None,
-            work,
+            PopupPositionInput {
+                mode: WindowPopupPosition::AutoEdge,
+                phys_w: (680.0 * scale).round() as i32,
+                phys_h: (420.0 * scale).round() as i32,
+                margin: (DOCK_MARGIN_LOGICAL * scale).round() as i32,
+                cursor_pos: Some((1000, 800)),
+                cursor_work_area: work,
+                caret_rect: None,
+                caret_work_area: None,
+                remembered_origin: None,
+                fallback_work_area: work,
+                all_work_areas: &monitors,
+            },
         );
         let Some(bounds) = b else {
             return;

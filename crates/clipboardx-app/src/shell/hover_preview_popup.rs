@@ -292,17 +292,22 @@ pub struct HoverPreviewPopupView {
     feedback_clear_task: Option<Task<()>>,
 }
 
-fn extract_hover_selectable_text(spec: &HoverPreviewSpec) -> String {
+fn extract_hover_selectable_text(spec: &HoverPreviewSpec, mask_sensitive: bool) -> String {
     let raw = match &spec.content {
-        HoverPreviewContent::Clip { item, prepared, .. } => match item.summary.kind {
-            ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
-                SmartSubtype::Plain => prepared.plain_truncated.as_str(),
-                SmartSubtype::Code | SmartSubtype::Json => prepared.code_visible.as_str(),
-                SmartSubtype::Base64 => prepared.base64_decoded_truncated.as_str(),
-                _ => "",
-            },
-            ClipKind::Image | ClipKind::Files => item.summary.ocr_text.trim(),
-        },
+        HoverPreviewContent::Clip { item, prepared, .. } => {
+            if mask_sensitive && let Some(sensitive) = prepared.semantic.sensitive.as_ref() {
+                return sensitive.masked_preview.clone();
+            }
+            match item.summary.kind {
+                ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
+                    SmartSubtype::Plain => prepared.plain_truncated.as_str(),
+                    SmartSubtype::Code | SmartSubtype::Json => prepared.code_visible.as_str(),
+                    SmartSubtype::Base64 => prepared.base64_decoded_truncated.as_str(),
+                    _ => "",
+                },
+                ClipKind::Image | ClipKind::Files => item.summary.ocr_text.trim(),
+            }
+        }
         HoverPreviewContent::Vault(_) => "",
     };
     clamp_textarea_preview_text(raw)
@@ -318,7 +323,7 @@ impl HoverPreviewPopupView {
         let cfg = runtime.snapshot_config();
         let theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        let initial_text = extract_hover_selectable_text(&spec);
+        let initial_text = extract_hover_selectable_text(&spec, cfg.mask_sensitive_preview);
         let selectable_text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .soft_wrap(true)
@@ -353,7 +358,7 @@ impl HoverPreviewPopupView {
             self.cached_theme_sig = next_sig;
             self.cached_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         }
-        let next_text = extract_hover_selectable_text(&spec);
+        let next_text = extract_hover_selectable_text(&spec, cfg.mask_sensitive_preview);
         sync_readonly_textarea(&self.selectable_text, &next_text, window, cx);
         self.spec = spec;
         self.resizing_height = None;
@@ -669,6 +674,36 @@ impl HoverPreviewPopupView {
             self.render_clip_body(item, prep, image, image_orig_dims, copied_key, palette, cx);
         let resizable = hover_content_supports_custom_height(&self.spec.content);
         let is_resizing = self.resizing_height.is_some();
+        let is_zh = rust_i18n::locale().to_lowercase().starts_with("zh");
+        let hover_semantic_badge: Option<(String, String, gpui_kit::Hsla, gpui_kit::Hsla)> =
+            if let Some(cron) = prep.semantic.cron.as_ref() {
+                Some((
+                    t!("preview.semantic_cron").to_string(),
+                    if is_zh {
+                        cron.zh_cn.clone()
+                    } else {
+                        cron.en_us.clone()
+                    },
+                    palette.accent_blue_soft,
+                    palette.accent_blue,
+                ))
+            } else if let Some(sens) = prep.semantic.sensitive.as_ref() {
+                Some((
+                    t!("preview.semantic_sensitive_badge").to_string(),
+                    sens.label.clone(),
+                    palette.accent_amber_soft,
+                    palette.accent_amber,
+                ))
+            } else {
+                prep.semantic.otp_code.as_ref().map(|otp| {
+                    (
+                        t!("preview.semantic_otp_badge").to_string(),
+                        otp.clone(),
+                        palette.accent_amber_soft,
+                        palette.accent_amber,
+                    )
+                })
+            };
 
         div()
             .size_full()
@@ -735,6 +770,46 @@ impl HoverPreviewPopupView {
                             ),
                     )
                     .when_some(header_action, |el, chip| el.child(chip)),
+            )
+            .when_some(
+                hover_semantic_badge,
+                |el, (tag, detail, pill_bg, pill_fg)| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .rounded(px(6.0))
+                            .bg(palette.bg_code)
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(pill_bg)
+                                    .text_size(px(8.5))
+                                    .line_height(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pill_fg)
+                                    .child(tag),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(10.0))
+                                    .line_height(px(13.0))
+                                    .text_color(palette.text_secondary)
+                                    .truncate()
+                                    .child(detail),
+                            ),
+                    )
+                },
             )
             .child(
                 div()
@@ -1908,6 +1983,7 @@ mod tests {
                 source_app_name: Some("Code".to_owned()),
                 byte_size: text.len() as u64,
                 is_pinned: false,
+                pin_order: None,
                 group_id: None,
                 created_at_ms: 0,
                 updated_at_ms: 0,

@@ -292,72 +292,78 @@ impl SettingsView {
         div()
             .w_full()
             .flex()
-            .items_stretch()
+            .flex_col()
             .gap(px(7.0))
-            .children(WindowPopupPosition::ALL.iter().copied().map(|pos| {
-                let active = cfg.popup_position == pos;
-                let rt_pos = Rc::clone(&self.runtime);
-                div()
-                    .id(SharedString::from(format!("popup-pos-{}", pos.i18n_key())))
-                    .cursor_pointer()
-                    .flex_1()
-                    .min_w_0()
-                    .rounded(px(9.0))
-                    .bg(if active {
-                        palette.bg_selected
-                    } else {
-                        palette.bg_window
-                    })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if !was_blind_drag_consumed() {
-                            rt_pos.update_config(|c| c.popup_position = pos);
-                            cx.notify();
-                        }
-                    }))
-                    .child(
+            .children(WindowPopupPosition::ALL.chunks(2).map(|row| {
+                div().w_full().flex().items_stretch().gap(px(7.0)).children(
+                    row.iter().copied().map(|pos| {
+                        let active = cfg.popup_position == pos;
+                        let rt_pos = Rc::clone(&self.runtime);
                         div()
-                            .w_full()
+                            .id(SharedString::from(format!("popup-pos-{}", pos.i18n_key())))
+                            .cursor_pointer()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(px(9.0))
+                            .bg(if active {
+                                palette.bg_selected
+                            } else {
+                                palette.bg_window
+                            })
+                            .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                            .px(px(10.0))
+                            .py(px(8.0))
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.0))
+                            .flex_col()
+                            .gap(px(3.0))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if !was_blind_drag_consumed() {
+                                    rt_pos.update_config(|c| c.popup_position = pos);
+                                    cx.notify();
+                                }
+                            }))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .line_height(px(14.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if active {
-                                        palette.accent_blue
-                                    } else {
-                                        palette.text_primary
-                                    })
-                                    .child(t!(pos.i18n_key()).to_string()),
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .line_height(px(14.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if active {
+                                                palette.accent_blue
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .child(t!(pos.i18n_key()).to_string()),
+                                    )
+                                    .child(
+                                        div().size(px(6.5)).flex_shrink_0().rounded(px(99.0)).bg(
+                                            if active {
+                                                palette.accent_blue
+                                            } else {
+                                                palette.bg_elevated
+                                            },
+                                        ),
+                                    ),
                             )
-                            .child(div().size(px(6.5)).flex_shrink_0().rounded(px(99.0)).bg(
-                                if active {
-                                    palette.accent_blue
-                                } else {
-                                    palette.bg_elevated
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .line_height(px(13.0))
-                            .text_color(if active {
-                                palette.text_secondary
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(t!(pos.desc_i18n_key()).to_string()),
-                    )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .line_height(px(13.0))
+                                    .text_color(if active {
+                                        palette.text_secondary
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .child(t!(pos.desc_i18n_key()).to_string()),
+                            )
+                    }),
+                )
             }))
             .into_any_element()
     }

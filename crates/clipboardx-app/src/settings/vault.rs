@@ -19,6 +19,12 @@ use super::shared::{
 };
 
 const VAULT_TIMEOUT_OPTIONS: &[u32] = &[5, 15, 30, 60];
+const OTP_EXPIRE_OPTIONS: &[(u32, &str)] = &[
+    (0, "settings.vault_privacy.otp_expire_off"),
+    (60, "settings.vault_privacy.otp_expire_60s"),
+    (180, "settings.vault_privacy.otp_expire_180s"),
+    (300, "settings.vault_privacy.otp_expire_300s"),
+];
 
 impl SettingsView {
     pub(super) fn submit_vault_passphrase_change(
@@ -120,6 +126,8 @@ impl SettingsView {
         let rt_lock = Rc::clone(&self.runtime);
         let rt_conf = Rc::clone(&self.runtime);
         let rt_rest = Rc::clone(&self.runtime);
+        let rt_mask = Rc::clone(&self.runtime);
+        let rt_otp = Rc::clone(&self.runtime);
         let has_envelope = self.runtime.vault.has_passphrase_envelope();
         let pw_btn_label = if has_envelope {
             t!("settings.vault_privacy.change_pass").to_string()
@@ -303,8 +311,52 @@ impl SettingsView {
                             });
                             cx.notify();
                         }),
+                    ))
+                    .child(clean_toggle_row(
+                        "toggle-mask-sensitive-preview",
+                        &t!("settings.vault_privacy.mask_sensitive"),
+                        &t!("settings.vault_privacy.mask_sensitive_sub"),
+                        cfg.mask_sensitive_preview,
+                        palette,
+                        cx.listener(move |_, _, _, cx| {
+                            rt_mask.update_config(|c| {
+                                c.mask_sensitive_preview = !c.mask_sensitive_preview;
+                            });
+                            rt_mask.notify_ui(crate::state::UiEvent::HistoryUpdated);
+                            cx.notify();
+                        }),
                     )),
             )
+            .child(section_header(
+                &t!("settings.vault_privacy.otp_expire_title"),
+                Some(
+                    div()
+                        .text_size(px(9.5))
+                        .line_height(px(13.0))
+                        .text_color(palette.text_muted)
+                        .child(t!("settings.vault_privacy.otp_expire_sub").to_string())
+                        .into_any_element(),
+                ),
+                palette,
+            ))
+            .child(clean_segment_bar(
+                palette.bg_code,
+                OTP_EXPIRE_OPTIONS
+                    .iter()
+                    .map(|&(secs, key)| {
+                        let rt = Rc::clone(&rt_otp);
+                        (
+                            t!(key).to_string(),
+                            cfg.auto_expire_otp_seconds == secs,
+                            Rc::new(cx.listener(move |_, _, _, cx| {
+                                rt.update_config(|c| c.auto_expire_otp_seconds = secs);
+                                cx.notify();
+                            })) as SegmentClickHandler,
+                        )
+                    })
+                    .collect(),
+                palette,
+            ))
             .child(self.render_blacklist_header(palette, cx))
             .child(self.render_blacklist_group(cfg, palette, cx))
             .into_any_element()
