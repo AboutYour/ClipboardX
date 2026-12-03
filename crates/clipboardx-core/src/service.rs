@@ -4,16 +4,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clipboardx_model::{
     AppConfig, CapturedClipboardEvent, ClipItem, ClipItemId, ClipKind, ClipSummary,
-    ClipboardPayload, ClipboardXError, FilterTab, Group, GroupId, RetentionPolicy,
+    ClipboardPayload, ClipboardXError, FilterTab, Group, GroupId, PinMoveDirection,
+    RetentionPolicy, SemanticInsights,
 };
 use clipboardx_storage::HistoryStore;
 use clipboardx_storage::crypto::sha256_hex;
 use clipboardx_storage::db::NewClipRecord;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use crate::inspector::inspect_text;
 use crate::pinyin_index::build_pinyin_index;
-use crate::search::{filter_and_rank_candidates, parse_query};
+use crate::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
 
 const INLINE_TEXT_LIMIT_BYTES: usize = 64 * 1024;
 const PREVIEW_TRUNCATE_CHARS: usize = 240;
@@ -53,7 +54,13 @@ impl ClipboardService {
 
                 let hash = sha256_hex(plain.as_bytes());
                 let inspected = inspect_text(&plain);
-                let preview = truncate_preview(&plain);
+                let preview = if config.mask_sensitive_preview
+                    && let Some(sensitive) = &inspected.insights.sensitive
+                {
+                    sensitive.masked_preview.clone()
+                } else {
+                    truncate_preview(&plain)
+                };
                 let pinyin_idx = build_pinyin_index(&plain);
                 let (payload_inline, blob_ref) = if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
                     (Some(plain.clone()), None)
@@ -62,11 +69,11 @@ impl ClipboardService {
                     (None, Some(href))
                 };
 
-                let meta = json!({
-                    "chars": plain.chars().count(),
-                    "lines": plain.lines().count().max(1),
-                    "color_hex": inspected.color_hex,
-                });
+                let mut meta = Map::new();
+                meta.insert("chars".to_owned(), json!(plain.chars().count()));
+                meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
+                meta.insert("color_hex".to_owned(), json!(inspected.color_hex));
+                attach_semantic_meta(&mut meta, &inspected.insights);
 
                 NewClipRecord {
                     content_hash: hash,
@@ -79,7 +86,7 @@ impl ClipboardService {
                     payload_inline,
                     blob_ref,
                     thumb_ref: None,
-                    meta_json: meta.to_string(),
+                    meta_json: Value::Object(meta).to_string(),
                     source_app_name: event.source_app_name,
                     source_app_id: event.source_app_id,
                     byte_size,
@@ -98,7 +105,13 @@ impl ClipboardService {
 
                 let hash = sha256_hex(serialized.as_bytes());
                 let inspected = inspect_text(&plain);
-                let preview = truncate_preview(&plain);
+                let preview = if config.mask_sensitive_preview
+                    && let Some(sensitive) = &inspected.insights.sensitive
+                {
+                    sensitive.masked_preview.clone()
+                } else {
+                    truncate_preview(&plain)
+                };
                 let pinyin_idx = build_pinyin_index(&plain);
 
                 let (payload_inline, blob_ref) = if serialized.len() <= INLINE_TEXT_LIMIT_BYTES {
@@ -108,12 +121,12 @@ impl ClipboardService {
                     (None, Some(href))
                 };
 
-                let meta = json!({
-                    "chars": plain.chars().count(),
-                    "lines": plain.lines().count().max(1),
-                    "has_html": html.is_some(),
-                    "has_rtf": rtf.is_some(),
-                });
+                let mut meta = Map::new();
+                meta.insert("chars".to_owned(), json!(plain.chars().count()));
+                meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
+                meta.insert("has_html".to_owned(), json!(html.is_some()));
+                meta.insert("has_rtf".to_owned(), json!(rtf.is_some()));
+                attach_semantic_meta(&mut meta, &inspected.insights);
 
                 NewClipRecord {
                     content_hash: hash,
@@ -126,7 +139,7 @@ impl ClipboardService {
                     payload_inline,
                     blob_ref,
                     thumb_ref: None,
-                    meta_json: meta.to_string(),
+                    meta_json: Value::Object(meta).to_string(),
                     source_app_name: event.source_app_name,
                     source_app_id: event.source_app_id,
                     byte_size,
@@ -138,16 +151,22 @@ impl ClipboardService {
                 width,
                 height,
             } => {
-                let byte_size = png_bytes.len() as u64;
-                if byte_size == 0 || byte_size > config.retention.max_item_bytes {
+                let raw_size = png_bytes.len() as u64;
+                if raw_size == 0 || raw_size > config.retention.max_item_bytes {
                     return Ok(None);
                 }
                 let hash = sha256_hex(&png_bytes);
-                let blob_ref = self.store.blobs().put_bytes(&png_bytes)?;
+                let (blob_ref, stored_size, format_tag) =
+                    self.store.blobs().put_optimized_image(&png_bytes)?;
                 let thumb_ref = self.store.blobs().put_image_thumbnail(&png_bytes).ok();
 
-                let preview = format!("截图 {width}×{height} · {}", format_bytes(byte_size));
-                let meta = json!({ "width": width, "height": height, "format": "PNG" });
+                let preview = format!("截图 {width}×{height} · {}", format_bytes(stored_size));
+                let meta = json!({
+                    "width": width,
+                    "height": height,
+                    "format": format_tag,
+                    "original_bytes": raw_size,
+                });
 
                 NewClipRecord {
                     content_hash: hash,
@@ -163,7 +182,7 @@ impl ClipboardService {
                     meta_json: meta.to_string(),
                     source_app_name: event.source_app_name,
                     source_app_id: event.source_app_id,
-                    byte_size,
+                    byte_size: stored_size,
                     timestamp_ms: event.captured_at_ms,
                 }
             }
@@ -221,6 +240,20 @@ impl ClipboardService {
         hide_favorites_in_all: bool,
         limit: usize,
     ) -> Result<Vec<ClipSummary>, ClipboardXError> {
+        self.query_summaries_with_context(tab, group_id, query, hide_favorites_in_all, None, limit)
+    }
+
+    /// Queries and ranks history summaries with optional foreground application context
+    /// (`active_app`) for gentle contextual frecency fusion.
+    pub fn query_summaries_with_context(
+        &self,
+        tab: FilterTab,
+        group_id: Option<GroupId>,
+        query: &str,
+        hide_favorites_in_all: bool,
+        active_app: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ClipSummary>, ClipboardXError> {
         let parsed = parse_query(query);
         let effective_tab = if tab == FilterTab::All {
             parsed.type_filter.unwrap_or(FilterTab::All)
@@ -253,7 +286,27 @@ impl ClipboardService {
             exclude_favorites,
             candidate_limit,
         )?;
-        let ranked = filter_and_rank_candidates(candidates, &parsed);
+        let sys_now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let max_cand_ts = candidates
+            .iter()
+            .map(|c| {
+                c.last_pasted_at_ms
+                    .unwrap_or(c.summary.updated_at_ms)
+                    .max(c.summary.updated_at_ms)
+            })
+            .max()
+            .unwrap_or(sys_now_ms);
+        let ranked = filter_and_rank_candidates_with_context(
+            candidates,
+            &parsed,
+            SearchContext {
+                active_app,
+                now_ms: sys_now_ms.max(max_cand_ts),
+            },
+        );
         Ok(ranked.into_iter().take(limit).collect())
     }
 
@@ -267,6 +320,72 @@ impl ClipboardService {
 
     pub fn toggle_pin(&self, id: ClipItemId) -> Result<bool, ClipboardXError> {
         Ok(self.store.toggle_pin(id)?)
+    }
+
+    pub fn pin_item(&self, id: ClipItemId) -> Result<i64, ClipboardXError> {
+        Ok(self.store.pin_item(id)?)
+    }
+
+    pub fn unpin_item(&self, id: ClipItemId) -> Result<bool, ClipboardXError> {
+        Ok(self.store.unpin_item(id)?)
+    }
+
+    pub fn move_pinned_item(
+        &self,
+        id: ClipItemId,
+        direction: PinMoveDirection,
+    ) -> Result<Option<i64>, ClipboardXError> {
+        Ok(self.store.move_pinned_item(id, direction)?)
+    }
+
+    pub fn move_pinned_to(
+        &self,
+        id: ClipItemId,
+        target_index: usize,
+    ) -> Result<Option<i64>, ClipboardXError> {
+        Ok(self.store.move_pinned_to(id, target_index)?)
+    }
+
+    pub fn list_pinned_ids(&self) -> Result<Vec<ClipItemId>, ClipboardXError> {
+        Ok(self.store.list_pinned_ids()?)
+    }
+
+    pub fn record_paste_usage(
+        &self,
+        id: ClipItemId,
+        target_app_name: Option<&str>,
+    ) -> Result<(), ClipboardXError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Ok(self.store.record_paste_usage(id, target_app_name, now_ms)?)
+    }
+
+    pub fn reclaim_disk_space(&self) -> Result<(), ClipboardXError> {
+        Ok(self.store.reclaim_disk_space()?)
+    }
+
+    /// Auto-burns detected OTP codes older than `ttl_seconds` (`0` = disabled).
+    pub fn purge_expired_otp(&self, ttl_seconds: u32) -> Result<usize, ClipboardXError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.purge_expired_otp_at(ttl_seconds, now_ms)
+    }
+
+    /// Deterministic timestamp variant of [`Self::purge_expired_otp`] for unit/integration testing.
+    pub fn purge_expired_otp_at(
+        &self,
+        ttl_seconds: u32,
+        now_ms: i64,
+    ) -> Result<usize, ClipboardXError> {
+        if ttl_seconds == 0 {
+            return Ok(0);
+        }
+        let cutoff_ms = now_ms.saturating_sub(i64::from(ttl_seconds) * 1_000);
+        Ok(self.store.purge_expired_otp(cutoff_ms)?)
     }
 
     pub fn update_alias(&self, id: ClipItemId, alias: &str) -> Result<(), ClipboardXError> {
@@ -327,11 +446,11 @@ impl ClipboardService {
             let href = self.store.blobs().put_bytes(plain.as_bytes())?;
             (None, Some(href))
         };
-        let meta = json!({
-            "chars": plain.chars().count(),
-            "lines": plain.lines().count().max(1),
-            "color_hex": inspected.color_hex,
-        });
+        let mut meta = Map::new();
+        meta.insert("chars".to_owned(), json!(plain.chars().count()));
+        meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
+        meta.insert("color_hex".to_owned(), json!(inspected.color_hex));
+        attach_semantic_meta(&mut meta, &inspected.insights);
         Ok(NewClipRecord {
             content_hash: hash,
             kind: ClipKind::Text,
@@ -343,7 +462,7 @@ impl ClipboardService {
             payload_inline,
             blob_ref,
             thumb_ref: None,
-            meta_json: meta.to_string(),
+            meta_json: Value::Object(meta).to_string(),
             source_app_name,
             source_app_id: None,
             byte_size: plain.len() as u64,
@@ -467,6 +586,34 @@ impl ClipboardService {
                 Ok(ClipboardPayload::Files { paths })
             }
         }
+    }
+}
+
+fn attach_semantic_meta(meta: &mut Map<String, Value>, insights: &SemanticInsights) {
+    if insights.is_empty() {
+        return;
+    }
+    let tags: Vec<&'static str> = insights.tags.iter().map(|t| t.as_str()).collect();
+    meta.insert("semantic_tags".to_owned(), json!(tags));
+    if let Some(cron) = &insights.cron {
+        meta.insert("cron_zh".to_owned(), json!(cron.zh_cn));
+        meta.insert("cron_en".to_owned(), json!(cron.en_us));
+    }
+    if let Some(cleaned_url) = &insights.cleaned_url {
+        meta.insert("cleaned_url".to_owned(), json!(cleaned_url));
+        meta.insert(
+            "stripped_tracking_params".to_owned(),
+            json!(insights.stripped_tracking_params),
+        );
+    }
+    if let Some(otp) = &insights.otp_code {
+        meta.insert("is_otp".to_owned(), json!(true));
+        meta.insert("otp_code".to_owned(), json!(otp));
+    }
+    if let Some(sensitive) = &insights.sensitive {
+        meta.insert("is_sensitive".to_owned(), json!(true));
+        meta.insert("sensitive_label".to_owned(), json!(sensitive.label));
+        meta.insert("masked_preview".to_owned(), json!(sensitive.masked_preview));
     }
 }
 

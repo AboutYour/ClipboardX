@@ -1,13 +1,16 @@
-use clipboardx_model::SmartSubtype;
+use clipboardx_model::{SemanticInsights, SmartSubtype};
+
+use crate::semantic::{analyze_semantics, clean_url_tracking};
 
 const MAX_INSPECT_BYTES: usize = 512 * 1024;
 
 /// Output of lightweight deterministic content inspection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InspectionResult {
     pub subtype: SmartSubtype,
     pub detected_lang: Option<String>,
     pub color_hex: Option<String>,
+    pub insights: SemanticInsights,
 }
 
 /// Inspects plain text offline without heavy parser dependencies.
@@ -17,6 +20,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
             subtype: SmartSubtype::Plain,
             detected_lang: None,
             color_hex: None,
+            insights: SemanticInsights::default(),
         };
     }
 
@@ -26,14 +30,18 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
             subtype: SmartSubtype::Plain,
             detected_lang: None,
             color_hex: None,
+            insights: SemanticInsights::default(),
         };
     }
+
+    let insights = analyze_semantics(trimmed);
 
     if let Some(hex) = parse_hex_color_normalized(trimmed) {
         return InspectionResult {
             subtype: SmartSubtype::Color,
             detected_lang: None,
             color_hex: Some(hex),
+            insights,
         };
     }
 
@@ -42,6 +50,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
             subtype: SmartSubtype::Jwt,
             detected_lang: Some("json".to_owned()),
             color_hex: None,
+            insights,
         };
     }
 
@@ -50,6 +59,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
             subtype: SmartSubtype::Timestamp,
             detected_lang: None,
             color_hex: None,
+            insights,
         };
     }
 
@@ -58,6 +68,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
             subtype: SmartSubtype::Url,
             detected_lang: None,
             color_hex: None,
+            insights,
         };
     }
 
@@ -66,6 +77,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
             subtype: SmartSubtype::Json,
             detected_lang: Some("json".to_owned()),
             color_hex: None,
+            insights,
         };
     }
 
@@ -74,6 +86,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
             subtype: SmartSubtype::Code,
             detected_lang: Some(lang.to_owned()),
             color_hex: None,
+            insights,
         };
     }
 
@@ -82,6 +95,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
             subtype: SmartSubtype::Base64,
             detected_lang: None,
             color_hex: None,
+            insights,
         };
     }
 
@@ -89,6 +103,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
         subtype: SmartSubtype::Plain,
         detected_lang: None,
         color_hex: None,
+        insights,
     }
 }
 
@@ -536,35 +551,12 @@ pub fn parse_data_image_uri(s: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Strips common tracking query parameters (`utm_*`, `fbclid`, `gclid`, `spm`) from a URL.
+/// Strips common tracking query parameters (`utm_*`, `fbclid`, `gclid`, `spm`, `ref`, `igsh`, etc.) from a URL.
 pub fn strip_tracking_params(raw_url: &str) -> String {
-    let Some((base, query)) = raw_url.split_once('?') else {
-        return raw_url.to_owned();
-    };
-    let (query_part, fragment) = match query.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (query, None),
-    };
-    let kept: Vec<&str> = query_part
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !key.is_empty()
-                && !key.starts_with("utm_")
-                && !matches!(key.as_str(), "fbclid" | "gclid" | "spm" | "igshid" | "ref")
-        })
-        .collect();
-
-    let mut out = if kept.is_empty() {
-        base.to_owned()
-    } else {
-        format!("{base}?{}", kept.join("&"))
-    };
-    if let Some(frag) = fragment {
-        out.push('#');
-        out.push_str(frag);
+    match clean_url_tracking(raw_url) {
+        Some((cleaned, _)) => cleaned,
+        None => raw_url.to_owned(),
     }
-    out
 }
 
 #[cfg(test)]

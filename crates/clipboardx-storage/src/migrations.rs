@@ -66,7 +66,8 @@ CREATE TRIGGER IF NOT EXISTS clip_items_ad AFTER DELETE ON clip_items BEGIN
     VALUES ('delete', old.id, old.search_text, old.alias, old.pinyin_index, old.ocr_text, COALESCE(old.source_app_name, ''));
 END;
 
-CREATE TRIGGER IF NOT EXISTS clip_items_au AFTER UPDATE ON clip_items BEGIN
+CREATE TRIGGER IF NOT EXISTS clip_items_au
+AFTER UPDATE OF search_text, alias, pinyin_index, ocr_text, source_app_name ON clip_items BEGIN
     INSERT INTO clip_items_fts(clip_items_fts, rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)
     VALUES ('delete', old.id, old.search_text, old.alias, old.pinyin_index, old.ocr_text, COALESCE(old.source_app_name, ''));
     INSERT INTO clip_items_fts(rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)
@@ -98,10 +99,76 @@ CREATE INDEX IF NOT EXISTS idx_vault_updated ON vault_entries(updated_at DESC);
 INSERT OR REPLACE INTO vault_meta(key, value) VALUES ('version', '1');
 "#;
 
-/// Applies initial schema migrations for `history.db`.
+/// Applies idempotent schema migrations for `history.db` (v1 -> v2).
 pub fn migrate_history_db(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(HISTORY_SCHEMA_V1)
-        .map_err(|err| StorageError::Database(format!("history migration failed: {err}")))
+        .map_err(|err| StorageError::Database(format!("history migration v1 failed: {err}")))?;
+    migrate_history_v2(conn)
+}
+
+/// Lossless v2 migration adding independent top-pin ordering and paste frecency telemetry columns.
+fn migrate_history_v2(conn: &Connection) -> Result<(), StorageError> {
+    let mut existing_cols = std::collections::BTreeSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(clip_items)")
+            .map_err(|err| StorageError::Database(format!("inspect clip_items schema: {err}")))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|err| StorageError::Database(format!("read clip_items columns: {err}")))?;
+        for col in rows {
+            existing_cols.insert(col.map_err(|err| StorageError::Database(err.to_string()))?);
+        }
+    }
+
+    let additions = [
+        (
+            "pin_order",
+            "ALTER TABLE clip_items ADD COLUMN pin_order INTEGER",
+        ),
+        (
+            "paste_count",
+            "ALTER TABLE clip_items ADD COLUMN paste_count INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "last_pasted_at",
+            "ALTER TABLE clip_items ADD COLUMN last_pasted_at INTEGER",
+        ),
+        (
+            "paste_apps_json",
+            "ALTER TABLE clip_items ADD COLUMN paste_apps_json TEXT NOT NULL DEFAULT '{}'",
+        ),
+    ];
+
+    for (col_name, ddl) in additions {
+        if !existing_cols.contains(col_name) {
+            conn.execute_batch(ddl).map_err(|err| {
+                StorageError::Database(format!("history migration v2 add {col_name} failed: {err}"))
+            })?;
+        }
+    }
+
+    conn.execute_batch(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_items_pin_order
+            ON clip_items(pin_order ASC)
+            WHERE pin_order IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_items_last_pasted
+            ON clip_items(last_pasted_at DESC);
+        DROP TRIGGER IF EXISTS clip_items_au;
+        CREATE TRIGGER clip_items_au
+        AFTER UPDATE OF search_text, alias, pinyin_index, ocr_text, source_app_name ON clip_items BEGIN
+            INSERT INTO clip_items_fts(clip_items_fts, rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)
+            VALUES ('delete', old.id, old.search_text, old.alias, old.pinyin_index, old.ocr_text, COALESCE(old.source_app_name, ''));
+            INSERT INTO clip_items_fts(rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)
+            VALUES (new.id, new.search_text, new.alias, new.pinyin_index, new.ocr_text, COALESCE(new.source_app_name, ''));
+        END;
+        INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '2');
+        "#,
+    )
+    .map_err(|err| StorageError::Database(format!("history migration v2 indexes failed: {err}")))?;
+
+    Ok(())
 }
 
 /// Applies initial schema migrations for `vault.db`.

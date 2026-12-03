@@ -1,10 +1,19 @@
+use std::collections::HashMap;
 use std::ops::Range;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clipboardx_model::{ClipKind, ClipSummary, FilterTab, SmartSubtype};
 use clipboardx_storage::SearchCandidate;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use regex::Regex;
+
+/// Runtime ranking context for hybrid frecency + foreground-app contextual search fusion.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchContext<'a> {
+    pub active_app: Option<&'a str>,
+    pub now_ms: i64,
+}
 
 /// Structured search query extracted from raw user search bar input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,11 +82,47 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
 }
 
 /// Evaluates full search candidates (including complete `search_text` and `pinyin_index`),
-/// ranking exact/alias/pinyin/deep-text/fuzzy hits and extracting `match_snippet` when a match
-/// occurs beyond the 240-character preview prefix.
+/// ranking exact/alias/title/body/pinyin/OCR/fuzzy hits with frecency decay and keeping
+/// independently top-pinned items pinned at the top.
 pub fn filter_and_rank_candidates(
     candidates: Vec<SearchCandidate>,
     parsed: &ParsedQuery,
+) -> Vec<ClipSummary> {
+    let sys_now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let max_cand_ts = candidates
+        .iter()
+        .map(|c| {
+            c.last_pasted_at_ms
+                .unwrap_or(c.summary.updated_at_ms)
+                .max(c.summary.updated_at_ms)
+        })
+        .max()
+        .unwrap_or(sys_now_ms);
+    let now_ms = sys_now_ms.max(max_cand_ts);
+    filter_and_rank_candidates_with_context(
+        candidates,
+        parsed,
+        SearchContext {
+            active_app: None,
+            now_ms,
+        },
+    )
+}
+
+/// Evaluates full search candidates with hybrid ranking fusion:
+/// - Independent top-pinned items (`pin_order.is_some()`) always remain pinned at the top
+///   in ascending `pin_order`.
+/// - Field priority: alias (备注) > title/first-line (标题) > body (正文) > pinyin > OCR.
+/// - Exact and prefix match boosts on alias/title/body/pinyin.
+/// - Frecency boost (`ln(paste_count + 1) * 0.5^(age_hours / 72)`).
+/// - Gentle contextual boost when `ctx.active_app` matches source app or prior paste destinations.
+pub fn filter_and_rank_candidates_with_context(
+    candidates: Vec<SearchCandidate>,
+    parsed: &ParsedQuery,
+    ctx: SearchContext<'_>,
 ) -> Vec<ClipSummary> {
     let regex = parsed
         .regex_pattern
@@ -127,15 +172,24 @@ pub fn filter_and_rank_candidates(
         .collect();
 
     if parsed.free_text.is_empty() {
+        filtered.sort_by(|a, b| {
+            compare_pin_order(&a.summary, &b.summary)
+                .then_with(|| b.summary.updated_at_ms.cmp(&a.summary.updated_at_ms))
+        });
         return filtered.into_iter().map(|c| c.summary).collect();
     }
 
-    let tokens_lower: Vec<String> = parsed
-        .free_text
+    let query_lower = parsed.free_text.trim().to_lowercase();
+    let tokens_lower: Vec<String> = query_lower
         .split_whitespace()
         .filter(|t| !t.is_empty())
-        .map(str::to_lowercase)
+        .map(str::to_owned)
         .collect();
+    let active_app_lower = ctx
+        .active_app
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
 
     let mut matcher = Matcher::new(Config::DEFAULT);
     let pattern = Pattern::new(
@@ -150,7 +204,9 @@ pub fn filter_and_rank_candidates(
     let mut scored: Vec<(i64, ClipSummary)> = filtered
         .drain(..)
         .filter_map(|mut cand| {
-            let alias_l = cand.summary.alias.to_lowercase();
+            let alias_l = cand.summary.alias.trim().to_lowercase();
+            let title_l =
+                extract_title_line(&cand.search_text, &cand.summary.preview_text).to_lowercase();
             let preview_l = cand.summary.preview_text.to_lowercase();
             let full_l = cand.search_text.to_lowercase();
             let pinyin_l = cand.pinyin_index.to_lowercase();
@@ -164,25 +220,36 @@ pub fn filter_and_rank_candidates(
 
             let mut all_tokens_direct = true;
             let mut any_alias = false;
+            let mut any_title = false;
             let mut any_preview = false;
             let mut any_deep = false;
             let mut any_pinyin = false;
             let mut any_ocr = false;
+            let mut any_app = false;
             let mut deep_token: Option<&str> = None;
 
             for tok in &tokens_lower {
                 let hit_alias = !alias_l.is_empty() && alias_l.contains(tok);
+                let hit_title = !title_l.is_empty() && title_l.contains(tok);
                 let hit_preview = preview_l.contains(tok);
                 let hit_full = full_l.contains(tok);
                 let hit_pinyin = !pinyin_l.is_empty() && pinyin_l.contains(tok);
                 let hit_ocr = !ocr_l.is_empty() && ocr_l.contains(tok);
                 let hit_app = !app_l.is_empty() && app_l.contains(tok);
 
-                if !(hit_alias || hit_preview || hit_full || hit_pinyin || hit_ocr || hit_app) {
+                if !(hit_alias
+                    || hit_title
+                    || hit_preview
+                    || hit_full
+                    || hit_pinyin
+                    || hit_ocr
+                    || hit_app)
+                {
                     all_tokens_direct = false;
                     break;
                 }
                 any_alias |= hit_alias;
+                any_title |= hit_title;
                 any_preview |= hit_preview;
                 if hit_full && !hit_preview {
                     any_deep = true;
@@ -192,6 +259,7 @@ pub fn filter_and_rank_candidates(
                 }
                 any_pinyin |= hit_pinyin;
                 any_ocr |= hit_ocr;
+                any_app |= hit_app;
             }
 
             let haystack = format!(
@@ -208,11 +276,18 @@ pub fn filter_and_rank_candidates(
 
             let base_score = if all_tokens_direct {
                 let mut s = fuzzy_score.unwrap_or(80);
+                // Field priority: alias (备注) > title (标题) > body (正文) > pinyin > OCR
                 if any_alias {
-                    s += 2_400;
+                    s += 2_800;
+                    s += exact_or_prefix_bonus(&alias_l, &query_lower, 900, 500);
+                }
+                if any_title {
+                    s += 1_500;
+                    s += exact_or_prefix_bonus(&title_l, &query_lower, 500, 320);
                 }
                 if any_preview {
                     s += 900;
+                    s += exact_or_prefix_bonus(&preview_l, &query_lower, 260, 180);
                 } else if any_deep {
                     s += 720;
                     if let Some(tok) = deep_token {
@@ -222,13 +297,18 @@ pub fn filter_and_rank_candidates(
                 }
                 if any_pinyin {
                     s += 680;
+                    s += exact_or_prefix_bonus(&pinyin_l, &query_lower, 200, 140);
                 }
                 if any_ocr {
-                    s += 620;
+                    s += 520;
+                    s += exact_or_prefix_bonus(&ocr_l, &query_lower, 160, 100);
                     if !any_preview && cand.summary.match_snippet.is_none() {
                         cand.summary.match_snippet =
                             find_case_insensitive_snippet(&cand.summary.ocr_text, &tokens_lower[0]);
                     }
+                }
+                if any_app {
+                    s += 360;
                 }
                 s
             } else {
@@ -239,15 +319,127 @@ pub fn filter_and_rank_candidates(
                 fs
             };
 
-            Some((base_score, cand.summary))
+            let frecency_boost = compute_frecency_boost(
+                cand.paste_count,
+                cand.summary.use_count,
+                cand.last_pasted_at_ms.unwrap_or(cand.summary.updated_at_ms),
+                ctx.now_ms,
+            );
+            let app_context_boost = compute_active_app_boost(
+                active_app_lower.as_deref(),
+                &app_l,
+                &cand.paste_apps_json,
+            );
+
+            Some((
+                base_score + frecency_boost + app_context_boost,
+                cand.summary,
+            ))
         })
         .collect();
 
     scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
+        compare_pin_order(&a.1, &b.1)
+            .then_with(|| b.0.cmp(&a.0))
             .then_with(|| b.1.updated_at_ms.cmp(&a.1.updated_at_ms))
     });
     scored.into_iter().map(|(_, item)| item).collect()
+}
+
+fn compare_pin_order(a: &ClipSummary, b: &ClipSummary) -> std::cmp::Ordering {
+    a.pin_order
+        .is_none()
+        .cmp(&b.pin_order.is_none())
+        .then_with(|| a.pin_order.cmp(&b.pin_order))
+}
+
+fn extract_title_line<'a>(search_text: &'a str, preview_text: &'a str) -> &'a str {
+    search_text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| preview_text.trim())
+}
+
+fn exact_or_prefix_bonus(
+    field_lower: &str,
+    query_lower: &str,
+    exact_bonus: i64,
+    prefix_bonus: i64,
+) -> i64 {
+    if field_lower.is_empty() || query_lower.is_empty() {
+        return 0;
+    }
+    if field_lower == query_lower {
+        exact_bonus
+    } else if field_lower.starts_with(query_lower) {
+        prefix_bonus
+    } else if field_lower
+        .split_whitespace()
+        .any(|word| word.starts_with(query_lower))
+    {
+        prefix_bonus / 2
+    } else {
+        0
+    }
+}
+
+/// Computes `ln(paste_count + 1) * exp_decay(age_hours)` scaled to a gentle tie-breaking boost.
+fn compute_frecency_boost(
+    paste_count: u32,
+    use_count: u32,
+    reference_ts_ms: i64,
+    now_ms: i64,
+) -> i64 {
+    const HALF_LIFE_HOURS: f64 = 72.0;
+    let age_hours = (now_ms.saturating_sub(reference_ts_ms).max(0) as f64) / 3_600_000.0;
+    let decay = 0.5_f64.powf(age_hours / HALF_LIFE_HOURS);
+    if paste_count > 0 {
+        let freq = (f64::from(paste_count) + 1.0).ln();
+        (freq * decay * 180.0).round() as i64
+    } else if use_count > 1 {
+        let freq = (f64::from(use_count)).ln();
+        (freq * decay * 35.0).round().min(45.0) as i64
+    } else {
+        0
+    }
+}
+
+/// Computes a gentle contextual relevance boost when the foreground app matches either
+/// the source application or past paste targets recorded in `paste_apps_json`.
+fn compute_active_app_boost(
+    active_app_lower: Option<&str>,
+    source_app_lower: &str,
+    paste_apps_json: &str,
+) -> i64 {
+    let Some(active) = active_app_lower else {
+        return 0;
+    };
+    let mut boost = 0i64;
+    if !source_app_lower.is_empty()
+        && (source_app_lower == active
+            || source_app_lower.contains(active)
+            || active.contains(source_app_lower))
+    {
+        boost += 55;
+    }
+    if paste_apps_json.len() > 2
+        && let Ok(map) = serde_json::from_str::<HashMap<String, u32>>(paste_apps_json)
+    {
+        let mut matched_count = 0u32;
+        for (app_key, count) in map {
+            if app_key == active || app_key.contains(active) || active.contains(&app_key) {
+                matched_count = matched_count.saturating_add(count);
+            }
+        }
+        if matched_count > 0 {
+            let app_boost = ((f64::from(matched_count) + 1.0).ln() * 90.0)
+                .round()
+                .min(180.0) as i64;
+            boost += app_boost;
+        }
+    }
+    boost
 }
 
 /// Computes strictly ordered, non-overlapping UTF-8 byte ranges in `text` matching `raw_query`
@@ -405,6 +597,7 @@ mod tests {
                 thumb_ref: None,
                 source_app_name: Some("Editor".to_owned()),
                 is_pinned: false,
+                pin_order: None,
                 group_id: None,
                 use_count: 1,
                 byte_size: full.len() as u64,
@@ -415,6 +608,9 @@ mod tests {
             },
             search_text: full.to_owned(),
             pinyin_index: pinyin.to_owned(),
+            paste_count: 0,
+            last_pasted_at_ms: None,
+            paste_apps_json: "{}".to_owned(),
         }
     }
 

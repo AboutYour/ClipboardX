@@ -63,17 +63,25 @@ pub enum WindowPopupPosition {
     AutoEdge,
     /// Open near the active mouse cursor position, clamped safely inside the cursor monitor.
     FollowCursor,
+    /// Open near the foreground text caret when available, falling back smoothly to the pointer.
+    FollowCaret,
     /// Restore the last manually dragged window coordinates across invocations (Ditto-style).
     RememberLast,
 }
 
 impl WindowPopupPosition {
-    pub const ALL: &'static [Self] = &[Self::AutoEdge, Self::FollowCursor, Self::RememberLast];
+    pub const ALL: &'static [Self] = &[
+        Self::AutoEdge,
+        Self::FollowCursor,
+        Self::FollowCaret,
+        Self::RememberLast,
+    ];
 
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::AutoEdge => "settings.general.popup_pos_edge",
             Self::FollowCursor => "settings.general.popup_pos_cursor",
+            Self::FollowCaret => "settings.general.popup_pos_caret",
             Self::RememberLast => "settings.general.popup_pos_remember",
         }
     }
@@ -82,6 +90,7 @@ impl WindowPopupPosition {
         match self {
             Self::AutoEdge => "settings.general.popup_pos_edge_sub",
             Self::FollowCursor => "settings.general.popup_pos_cursor_sub",
+            Self::FollowCaret => "settings.general.popup_pos_caret_sub",
             Self::RememberLast => "settings.general.popup_pos_remember_sub",
         }
     }
@@ -295,6 +304,12 @@ pub struct AppConfig {
     pub vault_timeout_minutes: u32,
     pub ignore_confidential_clipboard: bool,
     pub restore_clipboard_after_autofill: bool,
+    /// Optional auto-burn TTL (seconds) for detected OTP/verification codes (`0` = disabled).
+    #[serde(default)]
+    pub auto_expire_otp_seconds: u32,
+    /// Masks high-entropy API keys / private keys in list preview rows (`true` by default).
+    #[serde(default = "default_true")]
+    pub mask_sensitive_preview: bool,
     pub app_blacklist: Vec<String>,
     pub retention: RetentionPolicy,
     pub auto_ocr_native: bool,
@@ -350,6 +365,8 @@ impl Default for AppConfig {
             vault_timeout_minutes: 10,
             ignore_confidential_clipboard: true,
             restore_clipboard_after_autofill: true,
+            auto_expire_otp_seconds: 0,
+            mask_sensitive_preview: true,
             app_blacklist: vec![
                 "1Password".to_owned(),
                 "Bitwarden".to_owned(),
@@ -540,7 +557,18 @@ mod tests {
         assert_eq!(cfg.retention.max_items, 2000);
         assert!(cfg.ignore_confidential_clipboard);
         assert!(cfg.restore_clipboard_after_autofill);
+        assert_eq!(cfg.auto_expire_otp_seconds, 0);
+        assert!(cfg.mask_sensitive_preview);
         assert!(!cfg.window_vibrancy);
+        assert_eq!(WindowPopupPosition::ALL.len(), 4);
+        assert_eq!(
+            WindowPopupPosition::FollowCaret.i18n_key(),
+            "settings.general.popup_pos_caret"
+        );
+        assert_eq!(
+            WindowPopupPosition::FollowCaret.desc_i18n_key(),
+            "settings.general.popup_pos_caret_sub"
+        );
         assert_eq!(cfg.ui_scale_percent, 100);
         assert!(cfg.custom_surface_hex.is_none());
         assert!(cfg.custom_accent_hex.is_none());

@@ -243,6 +243,9 @@ pub struct ClipSummary {
     pub thumb_ref: Option<String>,
     pub source_app_name: Option<String>,
     pub is_pinned: bool,
+    /// Independent top-pin slot order (`1, 2, 3, ...`) orthogonal to `is_pinned` favorites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_order: Option<i64>,
     pub group_id: Option<GroupId>,
     pub use_count: u32,
     pub byte_size: u64,
@@ -252,6 +255,104 @@ pub struct ClipSummary {
     /// Optional context snippet around a deep full-text or regex match beyond `preview_text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_snippet: Option<String>,
+}
+
+impl ClipSummary {
+    /// Returns whether this item is pinned to the top slot list (independent of favorites).
+    pub const fn is_top_pinned(&self) -> bool {
+        self.pin_order.is_some()
+    }
+}
+
+/// Relative move action for reordering independently top-pinned clipboard entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinMoveDirection {
+    Up,
+    Down,
+    Top,
+}
+
+/// Zero-dependency semantic tags detected on plain/rich text payloads by `clipboardx-core`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticKind {
+    Cron,
+    TrackingUrl,
+    IpAddress,
+    Cidr,
+    Sql,
+    Curl,
+    Email,
+    OtpCode,
+    SensitiveCredential,
+}
+
+impl SemanticKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cron => "cron",
+            Self::TrackingUrl => "tracking_url",
+            Self::IpAddress => "ip_address",
+            Self::Cidr => "cidr",
+            Self::Sql => "sql",
+            Self::Curl => "curl",
+            Self::Email => "email",
+            Self::OtpCode => "otp_code",
+            Self::SensitiveCredential => "sensitive_credential",
+        }
+    }
+}
+
+/// Human-readable bilingual explanation for a validated 5-field Cron expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronDescription {
+    pub expression: String,
+    pub zh_cn: String,
+    pub en_us: String,
+}
+
+/// Detected sensitive credential metadata with masked preview and Shannon entropy score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SensitiveMatch {
+    pub label: String,
+    pub masked_preview: String,
+    pub entropy: f64,
+}
+
+/// Lightweight structured semantic enrichment attached to inspected clipboard text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SemanticInsights {
+    pub tags: Vec<SemanticKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron: Option<CronDescription>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleaned_url: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stripped_tracking_params: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otp_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensitive: Option<SensitiveMatch>,
+}
+
+impl SemanticInsights {
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty()
+            && self.cron.is_none()
+            && self.cleaned_url.is_none()
+            && self.otp_code.is_none()
+            && self.sensitive.is_none()
+    }
+
+    pub fn is_sensitive(&self) -> bool {
+        self.sensitive.is_some()
+    }
+
+    pub fn is_otp(&self) -> bool {
+        self.otp_code.is_some()
+    }
 }
 
 /// Full history item loaded on demand for right-pane preview and paste write-back.

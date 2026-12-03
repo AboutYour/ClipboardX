@@ -11,7 +11,7 @@ use clipboardx_model::{
     ArchiveError, ClipItem, ClipboardXError, Group, GroupId, VaultEntry, VaultEntryDraft,
 };
 use clipboardx_storage::HistoryStore;
-use clipboardx_storage::db::NewClipRecord;
+use clipboardx_storage::db::{ImportClipOptions, NewClipRecord};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -353,13 +353,16 @@ impl CbxArchive {
                 timestamp_ms: item.summary.updated_at_ms,
             };
 
-            let inserted = history.import_item_idempotent(
+            let inserted = history.import_item_with_options(
                 &rec,
-                item.summary.is_pinned,
-                mapped_group,
-                &item.summary.alias,
-                &item.summary.ocr_text,
-                item.summary.created_at_ms,
+                &ImportClipOptions {
+                    is_pinned: item.summary.is_pinned,
+                    pin_order: item.summary.pin_order,
+                    group_id: mapped_group,
+                    alias: &item.summary.alias,
+                    ocr_text: &item.summary.ocr_text,
+                    created_at_ms: item.summary.created_at_ms,
+                },
             )?;
             if inserted {
                 history_imported += 1;

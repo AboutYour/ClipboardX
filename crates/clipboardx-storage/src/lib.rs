@@ -5,6 +5,7 @@
 //! - Content-addressed `XChaCha20-Poly1305` encrypted blob storage
 //! - OS keyring integration with `Zeroizing` secret wrappers
 
+pub mod compress;
 pub mod crypto;
 pub mod db;
 pub mod ditto;
@@ -13,7 +14,7 @@ pub mod migrations;
 pub mod vault;
 
 pub use crypto::{BlobStore, CryptoKeys, sha256_hex};
-pub use db::{HistoryStore, SearchCandidate};
+pub use db::{HistoryStore, ImportClipOptions, SearchCandidate};
 pub use ditto::{
     DittoClip, DittoDatabaseExport, DittoGroup, detect_default_ditto_db_path, read_ditto_database,
 };
