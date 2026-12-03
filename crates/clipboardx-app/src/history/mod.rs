@@ -2505,21 +2505,28 @@ impl HistoryPanel {
         };
         let win_h = LayoutSpec::WINDOW_HEIGHT;
         let menu_w = 156.0_f32;
-        let est_h = match &row {
-            RowEntry::Clip(s) if s.kind == ClipKind::Image && !s.ocr_text.trim().is_empty() => {
-                202.0
+        let item_count = match &row {
+            RowEntry::Clip(s) => {
+                // Base 7 items: paste, paste_plain, copy_only, favorite, alias, group, delete.
+                let mut count = 7usize;
+                if !s.ocr_text.trim().is_empty() {
+                    count += 1;
+                }
+                if matches!(s.kind, ClipKind::Text | ClipKind::RichText) {
+                    count += 1;
+                }
+                count
             }
-            RowEntry::Clip(_) => 180.0,
-            RowEntry::Vault(_) => 138.0,
+            RowEntry::Vault(_) => 5,
         };
+        let menu_h = context_menu_height(item_count);
 
         // Convert window-space click coordinates into the visual shell coordinate space
         // by subtracting the outer transparent shadow margin so the menu aligns under the cursor.
         let shadow_margin = crate::shell::WINDOW_SHADOW_MARGIN;
         let raw_x: f32 = f32::from(menu_state.position.x) - shadow_margin;
         let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin;
-        let left = raw_x.clamp(8.0, (win_w - menu_w - 8.0).max(8.0));
-        let top = raw_y.clamp(8.0, (win_h - est_h - 8.0).max(8.0));
+        let (left, top) = clamp_context_menu_origin(raw_x, raw_y, win_w, win_h, menu_w, menu_h);
 
         let mut card = div()
             .id("context-menu-card")
@@ -2531,10 +2538,10 @@ impl HistoryPanel {
             .rounded(px(9.0))
             .bg(palette.bg_surface)
             .shadow(palette.window_shadows())
-            .p(px(4.0))
+            .p(px(CONTEXT_MENU_PAD_Y))
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(CONTEXT_MENU_ITEM_GAP))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             });
@@ -4269,6 +4276,40 @@ fn clean_topbar_icon_btn(
         .into_any_element()
 }
 
+const CONTEXT_MENU_PAD_Y: f32 = 4.0;
+const CONTEXT_MENU_ITEM_H: f32 = 24.0;
+const CONTEXT_MENU_ITEM_GAP: f32 = 2.0;
+
+fn context_menu_height(item_count: usize) -> f32 {
+    if item_count == 0 {
+        return CONTEXT_MENU_PAD_Y * 2.0;
+    }
+    CONTEXT_MENU_PAD_Y * 2.0
+        + item_count as f32 * CONTEXT_MENU_ITEM_H
+        + item_count.saturating_sub(1) as f32 * CONTEXT_MENU_ITEM_GAP
+}
+
+fn clamp_context_menu_origin(
+    raw_x: f32,
+    raw_y: f32,
+    win_w: f32,
+    win_h: f32,
+    menu_w: f32,
+    menu_h: f32,
+) -> (f32, f32) {
+    const MARGIN: f32 = 8.0;
+    let max_left = (win_w - menu_w - MARGIN).max(MARGIN);
+    let max_top = (win_h - menu_h - MARGIN).max(MARGIN);
+    let left = raw_x.clamp(MARGIN, max_left);
+    let preferred_top = if raw_y + menu_h + MARGIN > win_h {
+        raw_y - menu_h
+    } else {
+        raw_y
+    };
+    let top = preferred_top.clamp(MARGIN, max_top);
+    (left, top)
+}
+
 fn ctx_menu_item(
     id: &'static str,
     icon: IconName,
@@ -4281,7 +4322,7 @@ fn ctx_menu_item(
         .id(id)
         .cursor_pointer()
         .w_full()
-        .h(px(24.0))
+        .h(px(CONTEXT_MENU_ITEM_H))
         .px(px(8.0))
         .rounded(px(6.0))
         .hover(|s| s.bg(palette.bg_hover))
@@ -4395,5 +4436,37 @@ mod tests {
         // Leave row 4: active remains pinned on 4
         let (active, ptr) = next_hover_state(active, ptr, 4, false);
         assert_eq!((active, ptr), (Some(4), None));
+    }
+
+    #[test]
+    fn context_menu_bottom_click_flips_upward_without_clipping_delete_item() {
+        // Text/RichText clip menu has 8 items => exact height = 8 + 8*24 + 7*2 = 214px.
+        let h8 = context_menu_height(8);
+        assert_eq!(h8, 214.0);
+
+        // Right-clicking the bottom-most row in slim 328x420 panel (y = 370) must flip upward
+        // so the bottom-most "Delete" item stays completely inside the viewport with >= 8px margin.
+        let (left, top) = clamp_context_menu_origin(
+            180.0,
+            370.0,
+            LayoutSpec::WINDOW_SLIM_WIDTH,
+            LayoutSpec::WINDOW_HEIGHT,
+            156.0,
+            h8,
+        );
+        assert!(left >= 8.0 && left + 156.0 <= LayoutSpec::WINDOW_SLIM_WIDTH - 8.0);
+        assert!(top >= 8.0 && top + h8 <= LayoutSpec::WINDOW_HEIGHT - 8.0);
+        assert_eq!(top, 370.0 - h8);
+
+        // Clicking near the top opens downward as expected.
+        let (_, top_upper) = clamp_context_menu_origin(
+            80.0,
+            90.0,
+            LayoutSpec::WINDOW_SLIM_WIDTH,
+            LayoutSpec::WINDOW_HEIGHT,
+            156.0,
+            h8,
+        );
+        assert_eq!(top_upper, 90.0);
     }
 }
