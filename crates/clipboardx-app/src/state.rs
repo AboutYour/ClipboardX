@@ -738,9 +738,19 @@ impl AppRuntime {
                 .hotkey_service
                 .lock()
                 .map_err(|_| "hotkey mutex poisoned".to_owned())?;
+            let required_event = match slot {
+                HotkeySlot::Toggle => HotkeyEventKind::TogglePanelPressed,
+                HotkeySlot::Compact => HotkeyEventKind::ToggleCompactPressed,
+                HotkeySlot::Pause => HotkeyEventKind::TogglePausePressed,
+            };
             // Release existing OS hotkey registrations before re-binding unchanged slots.
             *guard = None;
-            match HotkeyService::register_strict(&next_toggle, &next_compact, &next_pause) {
+            match HotkeyService::register_for_slot(
+                &next_toggle,
+                &next_compact,
+                &next_pause,
+                required_event,
+            ) {
                 Ok(svc) => {
                     *guard = Some(svc);
                 }

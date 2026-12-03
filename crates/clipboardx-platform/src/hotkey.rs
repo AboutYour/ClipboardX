@@ -379,18 +379,20 @@ impl HotkeyService {
         compact_spec: &str,
         pause_spec: &str,
     ) -> Result<Self, PlatformError> {
-        Self::register_inner(toggle_spec, compact_spec, pause_spec, false)
+        Self::register_inner(toggle_spec, compact_spec, pause_spec, None)
     }
 
-    /// Registers all three global hotkeys strictly, failing and rolling back if any slot is
-    /// duplicate, policy-reserved, or claimed by another OS application (except on-demand
-    /// Windows `Win+*` overrides).
-    pub fn register_strict(
+    /// Registers all three global hotkeys while strictly enforcing availability only for
+    /// `required_slot` (the slot currently being edited by the user). Unchanged slots that
+    /// conflict with another OS application are skipped with a warning instead of rolling back
+    /// the newly edited shortcut (e.g. setting `Win+V` must not fail when `Ctrl+Alt+P` is taken).
+    pub fn register_for_slot(
         toggle_spec: &str,
         compact_spec: &str,
         pause_spec: &str,
+        required_slot: HotkeyEventKind,
     ) -> Result<Self, PlatformError> {
-        Self::register_inner(toggle_spec, compact_spec, pause_spec, true)
+        Self::register_inner(toggle_spec, compact_spec, pause_spec, Some(required_slot))
     }
 
     /// Returns `true` when at least one `Win+*` slot is currently served via the Windows
@@ -410,7 +412,7 @@ impl HotkeyService {
         toggle_spec: &str,
         compact_spec: &str,
         pause_spec: &str,
-        strict_all: bool,
+        required_slot: Option<HotkeyEventKind>,
     ) -> Result<Self, PlatformError> {
         let toggle_parsed = parse_hotkey_spec(toggle_spec)?;
         let compact_parsed = parse_hotkey_spec(compact_spec)?;
@@ -446,25 +448,23 @@ impl HotkeyService {
                 toggle_parsed,
                 toggle_hk,
                 HotkeyEventKind::TogglePanelPressed,
-                true,
             ),
             (
                 compact_spec,
                 compact_parsed,
                 compact_hk,
                 HotkeyEventKind::ToggleCompactPressed,
-                strict_all,
             ),
             (
                 pause_spec,
                 pause_parsed,
                 pause_hk,
                 HotkeyEventKind::TogglePausePressed,
-                strict_all,
             ),
         ];
 
-        for (spec, parsed, hk, event, required) in slots {
+        for (spec, parsed, hk, event) in slots {
+            let required = required_slot == Some(event);
             match manager.register(hk) {
                 Ok(()) => registered.push(hk),
                 Err(err) => {
@@ -485,6 +485,11 @@ impl HotkeyService {
                             "register {spec} failed: {err}"
                         )));
                     }
+                    tracing::warn!(
+                        shortcut = spec,
+                        error = %err,
+                        "secondary global hotkey already claimed by another app; skipping slot"
+                    );
                 }
             }
         }
