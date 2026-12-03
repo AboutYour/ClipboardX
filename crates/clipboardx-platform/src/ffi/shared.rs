@@ -452,12 +452,14 @@ pub(super) fn parse_wm_class_bytes(bytes: &[u8]) -> (Option<String>, Option<Stri
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 pub(super) fn parse_net_workarea_quads(values: &[u64]) -> Vec<(i32, i32, i32, i32)> {
     values
-        .chunks_exact(4)
-        .filter_map(|q| {
-            let x = i32::try_from(q[0]).ok()?;
-            let y = i32::try_from(q[1]).ok()?;
-            let w = i32::try_from(q[2]).ok()?;
-            let h = i32::try_from(q[3]).ok()?;
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter_map(|&[raw_x, raw_y, raw_w, raw_h]| {
+            let x = i32::try_from(raw_x).ok()?;
+            let y = i32::try_from(raw_y).ok()?;
+            let w = i32::try_from(raw_w).ok()?;
+            let h = i32::try_from(raw_h).ok()?;
             if w > 0 && h > 0 {
                 Some((x, y, x.saturating_add(w), y.saturating_add(h)))
             } else {
