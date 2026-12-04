@@ -13,7 +13,6 @@ pub(crate) const K_CG_HID_EVENT_TAP: u32 = 0;
 pub(crate) const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
 pub(crate) const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 pub(crate) const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
-pub(crate) const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 pub(crate) const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 pub(crate) const K_AX_VALUE_TYPE_CGRECT: u32 = 3;
 pub(crate) const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
@@ -22,13 +21,9 @@ pub(crate) const ERR_SEC_SUCCESS: i32 = 0;
 
 pub(crate) const NS_NORMAL_WINDOW_LEVEL: isize = 0;
 pub(crate) const NS_FLOATING_WINDOW_LEVEL: isize = 3;
-pub(crate) const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
-pub(crate) const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
 pub(crate) const NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
 pub(crate) const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
 pub(crate) const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: isize = 1;
-pub(crate) const NS_WINDOW_SHARING_NONE: usize = 0;
-pub(crate) const NS_WINDOW_SHARING_READ_ONLY: usize = 1;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -144,6 +139,12 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub(crate) fn CGEventCreate(source: *const c_void) -> *mut c_void;
     pub(crate) fn CGEventGetLocation(event: *const c_void) -> CgPoint;
+    pub(crate) fn CGEventSourceCreate(state_id: i32) -> *const c_void;
+    pub(crate) fn CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+        source: *const c_void,
+        filter: u32,
+        state: u32,
+    );
     pub(crate) fn CGEventSourceFlagsState(state_id: i32) -> u64;
     pub(crate) fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     pub(crate) fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
