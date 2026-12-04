@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use clipboardx_model::{SecretStore, StorageError};
 use keyring::Entry;
 use rand::Rng;
@@ -6,42 +8,57 @@ use zeroize::Zeroizing;
 const KEYRING_SERVICE: &str = "io.clipboardx.app";
 const MASTER_KEY_ACCOUNT: &str = "master_key_v1";
 const VAULT_DEK_ACCOUNT: &str = "vault_trusted_dek_v1";
+const MASTER_KEY_LEN: usize = 32;
 
 /// Production `SecretStore` backed by the OS credential store
 /// (Windows Credential Manager, macOS Keychain, or Linux Secret Service).
+///
+/// On macOS, when configured with a local data directory via [`Self::with_data_dir`],
+/// [`SecretStore::get_or_create_master_key`] persists the master key in a `0o600` file
+/// (`<data_dir>/.master.key`) after a one-time automatic migration from the legacy macOS
+/// Keychain item (`io.clipboardx.app / master_key_v1`). This eliminates repeated Keychain
+/// re-authorization dialogs across ad-hoc signed upgrades whose `cdhash` changes.
 #[derive(Debug, Default)]
-pub struct OsSecretStore;
+pub struct OsSecretStore {
+    data_dir: Option<PathBuf>,
+}
 
 impl OsSecretStore {
+    /// Creates an OS credential-store backed `SecretStore` without a local data directory.
     pub const fn new() -> Self {
-        Self
+        Self { data_dir: None }
+    }
+
+    /// Creates an OS secret store bound to the application's local data directory.
+    ///
+    /// On macOS, the database master key is stored in `<data_dir>/.master.key` (`0o600`)
+    /// after a one-time migration from legacy macOS Keychain. Windows and Linux continue
+    /// using the native OS credential store.
+    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: Some(data_dir.into()),
+        }
+    }
+
+    /// Returns the configured local data directory, if any.
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
     }
 
     fn entry(account: &str) -> Result<Entry, StorageError> {
         Entry::new(KEYRING_SERVICE, account)
             .map_err(|err| StorageError::Keyring(format!("create keyring entry failed: {err}")))
     }
-}
 
-impl SecretStore for OsSecretStore {
-    fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    fn get_or_create_os_keyring_master_key() -> Result<Zeroizing<Vec<u8>>, StorageError> {
         let entry = Self::entry(MASTER_KEY_ACCOUNT)?;
         match entry.get_secret() {
-            Ok(secret) if secret.len() == 32 => Ok(Zeroizing::new(secret)),
-            Ok(secret) if !secret.is_empty() => {
-                // Decode hex-encoded keys stored by legacy or string-only keyring backends.
-                if let Ok(decoded) = hex::decode(&secret)
-                    && decoded.len() == 32
-                {
-                    return Ok(Zeroizing::new(decoded));
-                }
-                Err(StorageError::Keyring(
-                    "stored master key has unexpected length".to_owned(),
-                ))
-            }
+            Ok(secret) if !secret.is_empty() => decode_master_key_bytes(Zeroizing::new(secret))
+                .ok_or_else(|| {
+                    StorageError::Keyring("stored master key has unexpected length".to_owned())
+                }),
             Ok(_) | Err(keyring::Error::NoEntry) => {
-                let mut key = Zeroizing::new(vec![0u8; 32]);
-                rand::rng().fill_bytes(&mut key);
+                let key = generate_random_master_key();
                 entry.set_secret(&key).map_err(|err| {
                     StorageError::Keyring(format!("persist master key failed: {err}"))
                 })?;
@@ -52,6 +69,18 @@ impl SecretStore for OsSecretStore {
             ))),
         }
     }
+}
+
+impl SecretStore for OsSecretStore {
+    fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+        #[cfg(target_os = "macos")]
+        if let Some(data_dir) = self.data_dir.as_deref() {
+            return file_migration::FileMasterKeyMigration::new(data_dir)
+                .resolve(read_legacy_keychain_master_key);
+        }
+
+        Self::get_or_create_os_keyring_master_key()
+    }
 
     fn save_vault_trusted_dek(&self, dek: &[u8]) -> Result<(), StorageError> {
         let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
@@ -60,14 +89,20 @@ impl SecretStore for OsSecretStore {
             .map_err(|err| StorageError::Keyring(format!("save trusted vault DEK failed: {err}")))
     }
 
+    /// Loads the optional cached trusted-device vault DEK from the OS credential store.
+    ///
+    /// - Returns `Ok(None)` when no cached DEK exists (`keyring::Error::NoEntry`).
+    /// - Returns `Err(StorageError::Keyring(_))` when credential-store access fails (for example,
+    ///   when a macOS upgrade invalidates the Keychain ACL and the user denies authorization).
+    ///   This error is intentionally surfaced instead of silently downgraded to `Ok(None)` so
+    ///   storage callers never overwrite an existing vault; startup callers treat it as non-fatal,
+    ///   keeping the vault locked until the user unlocks it with their passphrase.
     fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
         let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
         match entry.get_secret() {
             Ok(secret) => Ok(Some(Zeroizing::new(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(StorageError::Keyring(format!(
-                "load trusted vault DEK failed: {err}"
-            ))),
+            Err(err) => Err(format_trusted_dek_load_error(&err.to_string())),
         }
     }
 
@@ -79,5 +114,445 @@ impl SecretStore for OsSecretStore {
                 "clear trusted vault DEK failed: {err}"
             ))),
         }
+    }
+}
+
+fn generate_random_master_key() -> Zeroizing<Vec<u8>> {
+    let mut key = Zeroizing::new(vec![0u8; MASTER_KEY_LEN]);
+    rand::rng().fill_bytes(&mut key);
+    key
+}
+
+fn decode_master_key_bytes(raw: Zeroizing<Vec<u8>>) -> Option<Zeroizing<Vec<u8>>> {
+    if raw.len() == MASTER_KEY_LEN {
+        return Some(raw);
+    }
+    let trimmed = raw.trim_ascii();
+    if trimmed.len() == MASTER_KEY_LEN * 2
+        && let Ok(decoded) = hex::decode(trimmed)
+        && decoded.len() == MASTER_KEY_LEN
+    {
+        return Some(Zeroizing::new(decoded));
+    }
+    None
+}
+
+fn format_trusted_dek_load_error(err_msg: &str) -> StorageError {
+    #[cfg(target_os = "macos")]
+    {
+        StorageError::Keyring(format!(
+            "load trusted vault DEK from macOS Keychain failed ({err_msg}); \
+             trusted passwordless unlock is unavailable until you unlock the vault \
+             with your master passphrase"
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        StorageError::Keyring(format!("load trusted vault DEK failed: {err_msg}"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_legacy_keychain_master_key() -> file_migration::LegacyKeyLookup {
+    let entry = match OsSecretStore::entry(MASTER_KEY_ACCOUNT) {
+        Ok(entry) => entry,
+        Err(err) => return file_migration::LegacyKeyLookup::Error(err.to_string()),
+    };
+    match entry.get_secret() {
+        Ok(secret) if secret.is_empty() => file_migration::LegacyKeyLookup::NotFound,
+        Ok(secret) => file_migration::LegacyKeyLookup::Found(Zeroizing::new(secret)),
+        Err(keyring::Error::NoEntry) => file_migration::LegacyKeyLookup::NotFound,
+        Err(err) => file_migration::LegacyKeyLookup::Error(err.to_string()),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+mod file_migration {
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+
+    use clipboardx_model::StorageError;
+    use zeroize::Zeroizing;
+
+    use super::{decode_master_key_bytes, generate_random_master_key};
+
+    pub(super) const MASTER_KEY_FILE_NAME: &str = ".master.key";
+
+    #[derive(Debug)]
+    pub(super) enum LegacyKeyLookup {
+        Found(Zeroizing<Vec<u8>>),
+        NotFound,
+        Error(String),
+    }
+
+    pub(super) struct FileMasterKeyMigration<'a> {
+        data_dir: &'a Path,
+    }
+
+    impl<'a> FileMasterKeyMigration<'a> {
+        pub(super) fn new(data_dir: &'a Path) -> Self {
+            Self { data_dir }
+        }
+
+        pub(super) fn key_path(&self) -> PathBuf {
+            self.data_dir.join(MASTER_KEY_FILE_NAME)
+        }
+
+        pub(super) fn resolve<F>(
+            &self,
+            read_legacy_keychain: F,
+        ) -> Result<Zeroizing<Vec<u8>>, StorageError>
+        where
+            F: FnOnce() -> LegacyKeyLookup,
+        {
+            let key_path = self.key_path();
+            if let Some(existing) = read_master_key_file(&key_path)? {
+                return Ok(existing);
+            }
+
+            let key = match read_legacy_keychain() {
+                LegacyKeyLookup::Found(raw) => match decode_master_key_bytes(raw) {
+                    Some(decoded) => {
+                        tracing::info!(
+                            "migrated legacy macOS Keychain master key to local protected key file"
+                        );
+                        decoded
+                    }
+                    None => {
+                        return Err(StorageError::Keyring(
+                            "legacy Keychain master key has unexpected length or encoding"
+                                .to_owned(),
+                        ));
+                    }
+                },
+                LegacyKeyLookup::NotFound => generate_random_master_key(),
+                LegacyKeyLookup::Error(err) => {
+                    return Err(StorageError::Keyring(format!(
+                        "read legacy macOS Keychain master key failed ({err}). \
+                         Please allow one-time Keychain access for ClipboardX so your existing \
+                         encryption key can be automatically migrated to the local protected key \
+                         file ({MASTER_KEY_FILE_NAME}) without data loss."
+                    )));
+                }
+            };
+
+            write_master_key_file_atomic(&key_path, &key)?;
+            Ok(key)
+        }
+    }
+
+    fn read_master_key_file(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(StorageError::Keyring(format!(
+                    "read local master key file failed: {err}"
+                )));
+            }
+        };
+
+        let key = decode_master_key_bytes(bytes).ok_or_else(|| {
+            StorageError::Keyring(format!(
+                "local master key file ({MASTER_KEY_FILE_NAME}) is corrupted or has unexpected length"
+            ))
+        })?;
+        enforce_owner_only_permissions(path)?;
+        Ok(Some(key))
+    }
+
+    fn write_master_key_file_atomic(target_path: &Path, key: &[u8]) -> Result<(), StorageError> {
+        let parent = target_path.parent().ok_or_else(|| {
+            StorageError::Keyring("local master key path has no parent directory".to_owned())
+        })?;
+        fs::create_dir_all(parent).map_err(|err| {
+            StorageError::Keyring(format!("create master key directory failed: {err}"))
+        })?;
+
+        let tmp_name = format!(
+            "{MASTER_KEY_FILE_NAME}.tmp.{}.{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        );
+        let tmp_path = parent.join(tmp_name);
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        let mut file = options.open(&tmp_path).map_err(|err| {
+            StorageError::Keyring(format!("create temporary master key file failed: {err}"))
+        })?;
+
+        let commit_result = (|| -> Result<(), StorageError> {
+            file.write_all(key).map_err(|err| {
+                StorageError::Keyring(format!("write temporary master key file failed: {err}"))
+            })?;
+            file.sync_all().map_err(|err| {
+                StorageError::Keyring(format!("sync temporary master key file failed: {err}"))
+            })?;
+            drop(file);
+            enforce_owner_only_permissions(&tmp_path)?;
+            fs::rename(&tmp_path, target_path).map_err(|err| {
+                StorageError::Keyring(format!("commit local master key file failed: {err}"))
+            })?;
+            Ok(())
+        })();
+
+        if let Err(err) = commit_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn enforce_owner_only_permissions(path: &Path) -> Result<(), StorageError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let metadata = fs::metadata(path).map_err(|err| {
+            StorageError::Keyring(format!("inspect master key file permissions failed: {err}"))
+        })?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+                StorageError::Keyring(format!("tighten master key file permissions failed: {err}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn enforce_owner_only_permissions(_path: &Path) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::file_migration::{FileMasterKeyMigration, LegacyKeyLookup, MASTER_KEY_FILE_NAME};
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!(
+                "clipboardx_keyring_{label}_{}_{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn os_secret_store_constructors_preserve_default_and_data_dir() {
+        assert!(OsSecretStore::new().data_dir().is_none());
+        assert!(OsSecretStore::default().data_dir().is_none());
+
+        let store = OsSecretStore::with_data_dir(PathBuf::from("custom-data"));
+        assert_eq!(store.data_dir(), Some(Path::new("custom-data")));
+    }
+
+    #[test]
+    fn fresh_install_generates_persists_and_reuses_master_key_without_keychain() -> TestResult {
+        let dir = TempDirGuard::new("fresh")?;
+        let migration = FileMasterKeyMigration::new(dir.path());
+        let legacy_calls = AtomicUsize::new(0);
+
+        let created = migration.resolve(|| {
+            legacy_calls.fetch_add(1, Ordering::SeqCst);
+            LegacyKeyLookup::NotFound
+        })?;
+        assert_eq!(created.len(), MASTER_KEY_LEN);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
+
+        let key_path = dir.path().join(MASTER_KEY_FILE_NAME);
+        assert!(key_path.exists());
+        assert_eq!(fs::read(&key_path)?, *created);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<_> = fs::read_dir(dir.path())?.collect::<Result<_, _>>()?;
+        assert_eq!(entries.len(), 1);
+
+        let loaded = migration.resolve(|| {
+            legacy_calls.fetch_add(1, Ordering::SeqCst);
+            LegacyKeyLookup::Error("keychain must not be touched after file creation".to_owned())
+        })?;
+        assert_eq!(*loaded, *created);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_hex_master_key_file_is_loaded_and_tightened_without_keychain() -> TestResult {
+        let dir = TempDirGuard::new("hex_file")?;
+        let key_path = dir.path().join(MASTER_KEY_FILE_NAME);
+        let expected: Vec<u8> = (0u8..32u8).collect();
+        fs::write(&key_path, hex::encode(&expected))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))?;
+        }
+
+        let legacy_calls = AtomicUsize::new(0);
+        let loaded = FileMasterKeyMigration::new(dir.path()).resolve(|| {
+            legacy_calls.fetch_add(1, Ordering::SeqCst);
+            LegacyKeyLookup::Error("should not consult keychain".to_owned())
+        })?;
+        assert_eq!(*loaded, expected);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 0);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_keychain_key_once_then_uses_local_file_only() -> TestResult {
+        let dir = TempDirGuard::new("migrate_raw")?;
+        let migration = FileMasterKeyMigration::new(dir.path());
+        let legacy_key = vec![0x5Au8; MASTER_KEY_LEN];
+        let legacy_calls = AtomicUsize::new(0);
+
+        let migrated = migration.resolve(|| {
+            legacy_calls.fetch_add(1, Ordering::SeqCst);
+            LegacyKeyLookup::Found(Zeroizing::new(legacy_key.clone()))
+        })?;
+        assert_eq!(*migrated, legacy_key);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
+
+        let key_path = dir.path().join(MASTER_KEY_FILE_NAME);
+        assert_eq!(fs::read(&key_path)?, legacy_key);
+
+        let reloaded = migration.resolve(|| {
+            legacy_calls.fetch_add(1, Ordering::SeqCst);
+            LegacyKeyLookup::Error("legacy keychain must never be queried again".to_owned())
+        })?;
+        assert_eq!(*reloaded, legacy_key);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_hex_encoded_keychain_key_to_raw_file() -> TestResult {
+        let dir = TempDirGuard::new("migrate_hex")?;
+        let migration = FileMasterKeyMigration::new(dir.path());
+        let expected: Vec<u8> = (100u8..132u8).collect();
+        let legacy_hex = hex::encode(&expected).into_bytes();
+        let legacy_calls = AtomicUsize::new(0);
+
+        let migrated = migration.resolve(|| {
+            legacy_calls.fetch_add(1, Ordering::SeqCst);
+            LegacyKeyLookup::Found(Zeroizing::new(legacy_hex))
+        })?;
+        assert_eq!(*migrated, expected);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
+
+        let key_path = dir.path().join(MASTER_KEY_FILE_NAME);
+        assert_eq!(fs::read(&key_path)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_keychain_error_fails_strictly_without_creating_key_file() -> TestResult {
+        let dir = TempDirGuard::new("legacy_err")?;
+        let migration = FileMasterKeyMigration::new(dir.path());
+
+        let result = migration.resolve(|| {
+            LegacyKeyLookup::Error("errSecAuthFailed: user canceled authorization".to_owned())
+        });
+        assert!(matches!(result, Err(StorageError::Keyring(_))));
+        if let Err(StorageError::Keyring(msg)) = result {
+            assert!(msg.contains("errSecAuthFailed"));
+            assert!(msg.contains(MASTER_KEY_FILE_NAME));
+            assert!(msg.contains("one-time Keychain access"));
+        }
+
+        let key_path = dir.path().join(MASTER_KEY_FILE_NAME);
+        assert!(!key_path.exists());
+        let entries: Vec<_> = fs::read_dir(dir.path())?.collect::<Result<_, _>>()?;
+        assert!(entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_keychain_corrupted_payload_is_rejected_without_creating_file() -> TestResult {
+        let dir = TempDirGuard::new("legacy_corrupt")?;
+        let migration = FileMasterKeyMigration::new(dir.path());
+
+        let result = migration.resolve(|| LegacyKeyLookup::Found(Zeroizing::new(vec![0xFF; 12])));
+        assert!(matches!(result, Err(StorageError::Keyring(_))));
+        assert!(!dir.path().join(MASTER_KEY_FILE_NAME).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_master_key_file_is_rejected_without_touching_keychain() -> TestResult {
+        for (label, payload) in [
+            ("empty", Vec::new()),
+            ("short", vec![0xAA; 16]),
+            ("bad_hex", vec![b'z'; 64]),
+            ("oversized", vec![0xBB; 48]),
+        ] {
+            let dir = TempDirGuard::new(label)?;
+            let key_path = dir.path().join(MASTER_KEY_FILE_NAME);
+            fs::write(&key_path, &payload)?;
+
+            let legacy_calls = AtomicUsize::new(0);
+            let result = FileMasterKeyMigration::new(dir.path()).resolve(|| {
+                legacy_calls.fetch_add(1, Ordering::SeqCst);
+                LegacyKeyLookup::NotFound
+            });
+            assert!(matches!(result, Err(StorageError::Keyring(_))));
+            assert_eq!(legacy_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(fs::read(&key_path)?, payload);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_dek_load_error_preserves_keyring_error_variant() {
+        let err = format_trusted_dek_load_error("errSecAuthFailed");
+        assert!(matches!(err, StorageError::Keyring(_)));
+        assert!(err.to_string().contains("errSecAuthFailed"));
     }
 }

@@ -752,4 +752,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn trusted_dek_keyring_failure_keeps_vault_locked_without_clobbering_db() {
+        struct DeniedTrustedDekStore;
+
+        impl SecretStore for DeniedTrustedDekStore {
+            fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+                Ok(Zeroizing::new(vec![0xCD; 32]))
+            }
+
+            fn save_vault_trusted_dek(&self, _dek: &[u8]) -> Result<(), StorageError> {
+                Err(StorageError::Keyring(
+                    "unexpected write during denied load".to_owned(),
+                ))
+            }
+
+            fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+                Err(StorageError::Keyring(
+                    "load trusted vault DEK from macOS Keychain failed (errSecAuthFailed)"
+                        .to_owned(),
+                ))
+            }
+
+            fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_vault_dir("trusted_dek_denied");
+        let store = VaultStore::new(dir.join("vault.db"));
+        let denied = DeniedTrustedDekStore;
+
+        // Fresh vault directory: Keychain denial must not create a new DB or silently downgrade.
+        assert!(matches!(
+            store.init_or_unlock_trusted(&denied),
+            Err(StorageError::Keyring(_))
+        ));
+        assert!(!store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
+        assert!(!store.exists());
+
+        // Existing passphrase-sealed vault: Keychain denial keeps the vault locked and intact.
+        store.init_with_passphrase(b"1234", None).unwrap();
+        store.lock();
+        assert!(matches!(
+            store.init_or_unlock_trusted(&denied),
+            Err(StorageError::Keyring(_))
+        ));
+        assert!(!store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
+        store.unlock_with_passphrase(b"1234").unwrap();
+        assert!(store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }
