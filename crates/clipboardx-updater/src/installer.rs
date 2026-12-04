@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use clipboardx_model::{UpdateReleaseInfo, UpdaterError};
@@ -11,10 +12,87 @@ use crate::http::send_get_with_fallback;
 use crate::manifest::{canonical_asset_signing_bytes, verify_ed25519_hex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StagedUpdate {
+enum StagedPayload {
     Executable(PathBuf),
     #[cfg(target_os = "macos")]
-    MacAppBundle(std::sync::Arc<crate::macos::StagedBundle>),
+    MacAppBundle(std::sync::Arc<crate::macos_bundle::StagedBundle>),
+}
+
+/// Opaque, platform-neutral handle representing a downloaded and cryptographically verified
+/// update payload ready to be applied via [`crate::apply_staged_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedUpdate {
+    version: String,
+    release_url: String,
+    locale: Option<String>,
+    payload: StagedPayload,
+}
+
+impl StagedUpdate {
+    /// Returns the verified target version advertised by the signed manifest.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Returns the official release webpage URL associated with this staged update.
+    pub fn release_url(&self) -> &str {
+        &self.release_url
+    }
+
+    /// Returns the on-disk path of the staged artifact (executable, AppImage, or `.app` bundle).
+    pub fn staged_path(&self) -> &Path {
+        match &self.payload {
+            StagedPayload::Executable(path) => path.as_path(),
+            #[cfg(target_os = "macos")]
+            StagedPayload::MacAppBundle(bundle) => bundle.path(),
+        }
+    }
+
+    /// Attaches an optional UI locale code (e.g. `"zh-CN"` / `"en-US"`) for native recovery prompts.
+    pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
+        let loc = locale.into();
+        self.locale = if loc.trim().is_empty() {
+            None
+        } else {
+            Some(loc)
+        };
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
+    }
+
+    pub(crate) fn executable_path(&self) -> Option<&Path> {
+        match &self.payload {
+            StagedPayload::Executable(path) => Some(path.as_path()),
+            #[cfg(target_os = "macos")]
+            StagedPayload::MacAppBundle(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_bundle(&self) -> Option<std::sync::Arc<crate::macos_bundle::StagedBundle>> {
+        match &self.payload {
+            StagedPayload::MacAppBundle(bundle) => Some(std::sync::Arc::clone(bundle)),
+            StagedPayload::Executable(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_executable_for_test(
+        version: impl Into<String>,
+        release_url: impl Into<String>,
+        path: PathBuf,
+    ) -> Self {
+        Self {
+            version: version.into(),
+            release_url: release_url.into(),
+            locale: None,
+            payload: StagedPayload::Executable(path),
+        }
+    }
 }
 
 /// Downloads a release artifact over HTTPS, verifies SHA-256 and Ed25519 signature,
@@ -124,8 +202,13 @@ pub fn verify_staged_file(
 
     #[cfg(target_os = "macos")]
     if matches!(platform_key, "macos-aarch64" | "macos-x86_64") {
-        return crate::macos::stage_bundle(artifact_path, current_exe, &info.version)
-            .map(StagedUpdate::MacAppBundle);
+        let bundle = crate::macos_bundle::stage_bundle(artifact_path, current_exe, &info.version)?;
+        return Ok(StagedUpdate {
+            version: info.version.clone(),
+            release_url: info.release_url.clone(),
+            locale: None,
+            payload: StagedPayload::MacAppBundle(bundle),
+        });
     }
 
     let executable_name = current_exe
@@ -146,12 +229,17 @@ pub fn verify_staged_file(
             .map_err(|err| UpdaterError::Install(err.to_string()))?;
     }
 
-    ensure_executable_permissions(&staged_binary)?;
-    Ok(StagedUpdate::Executable(staged_binary))
+    ensure_executable_permissions(&staged_binary, None)?;
+    Ok(StagedUpdate {
+        version: info.version.clone(),
+        release_url: info.release_url.clone(),
+        locale: None,
+        payload: StagedPayload::Executable(staged_binary),
+    })
 }
 
-/// Atomically replaces `target_binary` with `staged_binary`, preserving a `.old` backup
-/// and rolling back automatically if the replacement write fails.
+/// Atomically replaces `target_binary` with `staged_binary`, preserving a `.old` backup,
+/// preserving Unix executable permission bits, and rolling back automatically on write failure.
 pub fn apply_atomic_binary_replacement(
     staged_binary: &Path,
     target_binary: &Path,
@@ -162,6 +250,7 @@ pub fn apply_atomic_binary_replacement(
         return Err(UpdaterError::Install("staged binary is empty".to_owned()));
     }
 
+    let original_mode = existing_unix_mode(target_binary);
     let backup_path = backup_path_for(target_binary);
     let _ = fs::remove_file(&backup_path);
 
@@ -174,10 +263,11 @@ pub fn apply_atomic_binary_replacement(
         })?;
     }
 
-    // Attempt atomic rename first (succeeds on same volume); fall back to copy + sync.
+    // Attempt same-volume atomic rename first; fall back to copying into a sibling temporary file
+    // followed by sync and same-volume atomic rename so cross-filesystem swaps never tear.
     let write_res = match fs::rename(staged_binary, target_binary) {
         Ok(()) => Ok(()),
-        Err(_) => fs::copy(staged_binary, target_binary).map(|_| ()),
+        Err(_) => copy_then_atomic_rename(staged_binary, target_binary),
     };
 
     if let Err(err) = write_res {
@@ -189,7 +279,7 @@ pub fn apply_atomic_binary_replacement(
         )));
     }
 
-    ensure_executable_permissions(target_binary)?;
+    ensure_executable_permissions(target_binary, original_mode)?;
     Ok(backup_path)
 }
 
@@ -201,20 +291,22 @@ pub fn cleanup_stale_backup(current_exe: &Path) {
     }
 }
 
-/// Checks whether the installation directory permits staging and replacement.
+/// Checks whether the installation directory permits in-app self-update.
 pub fn can_self_update_directory(exe_path: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    let Ok(target) = crate::macos::installed_bundle(exe_path) else {
-        return false;
-    };
-    #[cfg(not(target_os = "macos"))]
-    let target = exe_path;
-    let Some(parent) = target.parent() else {
-        return false;
-    };
-    let probe = parent.join(".clipboardx-update-probe");
+    crate::lifecycle::detect_self_update_strategy_for(exe_path).supports_in_app_update()
+}
+
+/// Probes whether `dir` currently accepts file creation by the running user.
+pub(crate) fn is_directory_writable(dir: &Path) -> bool {
+    static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".clipboardx-update-probe-{}-{seq}",
+        std::process::id()
+    ));
     match File::create_new(&probe) {
-        Ok(_) => {
+        Ok(file) => {
+            drop(file);
             let _ = fs::remove_file(probe);
             true
         }
@@ -222,12 +314,57 @@ pub fn can_self_update_directory(exe_path: &Path) -> bool {
     }
 }
 
-fn backup_path_for(target: &Path) -> PathBuf {
+pub(crate) fn backup_path_for(target: &Path) -> PathBuf {
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("clipboardx-app");
     target.with_file_name(format!("{name}.old"))
+}
+
+fn copy_then_atomic_rename(staged_binary: &Path, target_binary: &Path) -> std::io::Result<()> {
+    let name = target_binary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clipboardx-app");
+    let temp_target = target_binary.with_file_name(format!(".{name}.new-{}", std::process::id()));
+    let _ = fs::remove_file(&temp_target);
+
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut src = File::open(staged_binary)?;
+        let mut dst = File::create(&temp_target)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&temp_target);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&temp_target, target_binary) {
+        let _ = fs::remove_file(&temp_target);
+        return Err(err);
+    }
+
+    let _ = fs::remove_file(staged_binary);
+    Ok(())
+}
+
+fn existing_unix_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .ok()
+            .map(|meta| meta.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 fn compute_file_sha256(path: &Path) -> Result<String, UpdaterError> {
@@ -313,16 +450,23 @@ fn extract_binary_from_zip(
     )))
 }
 
-fn ensure_executable_permissions(path: &Path) -> Result<(), UpdaterError> {
+fn ensure_executable_permissions(
+    path: &Path,
+    preserved_mode: Option<u32>,
+) -> Result<(), UpdaterError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o755);
+        // Preserve original file mode when available while guaranteeing owner read/write/exec.
+        let mode = preserved_mode
+            .map(|m| (m & 0o7777) | 0o700)
+            .unwrap_or(0o755);
+        let perms = fs::Permissions::from_mode(mode);
         fs::set_permissions(path, perms).map_err(|err| UpdaterError::Install(err.to_string()))?;
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (path, preserved_mode);
     }
     Ok(())
 }
@@ -397,8 +541,13 @@ mod tests {
         );
         assert!(staged.is_ok());
 
-        assert!(matches!(&staged, Ok(StagedUpdate::Executable(_))));
-        if let Ok(StagedUpdate::Executable(staged_bin)) = staged {
+        if let Ok(staged_update) = staged {
+            assert_eq!(staged_update.version(), "0.2.0");
+            assert_eq!(
+                staged_update.release_url(),
+                "https://github.com/GXSZone/ClipboardX/releases/tag/v0.2.0"
+            );
+            let staged_bin = staged_update.staged_path().to_path_buf();
             let target_bin = root.join("clipboardx-app.exe");
             let _ = fs::write(&target_bin, b"OLD-BINARY-V1");
 
@@ -434,6 +583,57 @@ mod tests {
         );
         assert!(matches!(bad_res, Err(UpdaterError::VerificationFailed)));
         assert!(!bad_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opaque_staged_update_handles_raw_appimage_payload_and_locale() {
+        let root = std::env::temp_dir().join(format!(
+            "clipboardx-updater-appimage-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).ok();
+
+        let appimage = root.join("ClipboardX-0.7.0.AppImage");
+        let _ = fs::write(&appimage, b"ELF-APPIMAGE-PAYLOAD-V7");
+        let sha = compute_file_sha256(&appimage).unwrap_or_default();
+        let signing_key = SigningKey::from_bytes(&[41u8; 32]);
+        let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let msg = canonical_asset_signing_bytes("0.7.0", "linux-x86_64", &sha);
+        let sig_hex = hex::encode(signing_key.sign(&msg).to_bytes());
+
+        let info = UpdateReleaseInfo {
+            version: "0.7.0".to_owned(),
+            published_at: "2026-12-04T00:00:00Z".to_owned(),
+            release_url: "https://github.com/GXSZone/ClipboardX/releases/tag/v0.7.0".to_owned(),
+            notes: "AppImage release".to_owned(),
+            download_url: "https://example.com/ClipboardX.AppImage".to_owned(),
+            sha256_hex: sha,
+            signature_hex: sig_hex,
+        };
+
+        let staged = verify_staged_file(
+            &appimage,
+            &info,
+            &root.join("staging"),
+            &pub_hex,
+            "linux-x86_64",
+            Path::new("clipboardx-app"),
+        );
+        assert!(staged.is_ok());
+        if let Ok(staged) = staged {
+            let localized = staged.with_locale("zh-CN");
+            assert_eq!(localized.version(), "0.7.0");
+            assert_eq!(
+                fs::read(localized.staged_path()).ok().as_deref(),
+                Some(b"ELF-APPIMAGE-PAYLOAD-V7".as_slice())
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
