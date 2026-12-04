@@ -17,11 +17,19 @@ use clipboardx_model::{
 use image::ImageFormat;
 use sha2::{Digest, Sha256};
 
-use crate::ffi;
 use crate::privacy::{CaptureGate, SelfWriteSuppressor};
 
 const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;
 const CLIPBOARD_LOCK_RETRY_DELAY: Duration = Duration::from_millis(15);
+const SEQUENCE_SUPPRESS_TTL: Duration = Duration::from_secs(5);
+const FALLBACK_FINGERPRINT_TTL: Duration = Duration::from_millis(900);
+
+/// Byte length threshold above which Wayland change probing hashes head/mid/tail slices
+/// instead of hashing multi-megabyte raw image payloads in full.
+#[cfg(any(target_os = "linux", test))]
+const WAYLAND_SAMPLE_THRESHOLD: usize = 16 * 1024;
+#[cfg(any(target_os = "linux", test))]
+const WAYLAND_SAMPLE_SLICE: usize = 4 * 1024;
 
 fn retry_clipboard_op<T, E, F>(mut op: F) -> Result<T, E>
 where
@@ -116,7 +124,14 @@ struct HandlerAdapter {
 
 impl ClipboardHandler for HandlerAdapter {
     fn on_clipboard_change(&mut self) {
-        let win_info = ffi::query_active_window_info();
+        // Fast-path: check exact OS clipboard sequence number before opening the clipboard or
+        // decoding any large image payload so self-writes cost zero I/O or PNG work.
+        let entry_seq = crate::clipboard_sequence_number();
+        if self.suppressor.should_ignore_sequence(entry_seq) {
+            return;
+        }
+
+        let win_info = crate::foreground_window_info();
         let captured = retry_clipboard_op(|| {
             let ctx = ClipboardContext::new().map_err(|err| err.to_string())?;
             let formats = ctx.available_formats().unwrap_or_default();
@@ -142,7 +157,20 @@ impl ClipboardHandler for HandlerAdapter {
             return;
         };
 
-        if self.suppressor.should_ignore(&hash) {
+        // Re-check sequence after reading in case a self-write completed concurrently, and check
+        // content fingerprints for platforms without OS sequence counters (Linux).
+        if self
+            .suppressor
+            .should_ignore_sequence(crate::clipboard_sequence_number())
+        {
+            return;
+        }
+        let secondary_fp = secondary_payload_fingerprint(&payload);
+        let ignored = match secondary_fp.as_deref() {
+            Some(sec) => self.suppressor.should_ignore_any(&[hash.as_str(), sec]),
+            None => self.suppressor.should_ignore(&hash),
+        };
+        if ignored {
             return;
         }
 
@@ -182,7 +210,7 @@ pub fn start_clipboard_watcher(
     on_event: ClipboardEventHandler,
 ) -> Result<ClipboardWatcherHandle, PlatformError> {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+    if clipboardx_platform_shared::is_wayland_env_from_process()
         && let Ok(initial_ctx) = ClipboardContext::new()
     {
         return start_wayland_polling_watcher(initial_ctx, gate, suppressor, on_event);
@@ -277,10 +305,60 @@ pub fn start_clipboard_watcher(
     })
 }
 
+/// Adaptive throttle state for Wayland pure-image clipboard polling so stationary multi-megabyte
+/// screenshots do not repeatedly haul raw `image/png` bytes over Wayland IPC every 350ms.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WaylandImagePollThrottle {
+    unchanged_image_probes: u32,
+    ticks_since_image_probe: u32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl WaylandImagePollThrottle {
+    /// Returns the number of base ticks to wait between consecutive `image/png` buffer probes
+    /// while the clipboard MIME list remains unchanged.
+    const fn current_stride(&self) -> u32 {
+        match self.unchanged_image_probes {
+            0..=1 => 1, // 350ms right after a change so rapid back-to-back screenshots catch fast
+            2..=5 => 3, // 1050ms once stationary
+            _ => 6,     // 2100ms while idle on the same image
+        }
+    }
+
+    fn should_probe_image_now(&mut self) -> bool {
+        self.ticks_since_image_probe = self.ticks_since_image_probe.saturating_add(1);
+        if self.ticks_since_image_probe >= self.current_stride() {
+            self.ticks_since_image_probe = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_image_unchanged(&mut self) {
+        self.unchanged_image_probes = self.unchanged_image_probes.saturating_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.unchanged_image_probes = 0;
+        self.ticks_since_image_probe = 0;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaylandProbeSnapshot {
+    formats_hash: [u8; 32],
+    light_fingerprint: Option<[u8; 32]>,
+    image_fingerprint: Option<[u8; 32]>,
+}
+
 /// On Linux Wayland (`wlr-data-control` / `ext-data-control`), `clipboard-rs`'s built-in watcher
 /// only compares MIME type lists and plain text, which misses consecutive copies of different
-/// `image/png` images or `text/uri-list` file selections. This watcher hashes the raw bytes of
-/// offered payload formats (without decoding PNG pixels) to reliably detect every change.
+/// `image/png` images or `text/uri-list` file selections. This lightweight watcher probes MIME
+/// lists and text-class payloads first, and throttles/samples pure-image `image/png` probes
+/// without ever decoding PNG pixels when idle.
 #[cfg(target_os = "linux")]
 fn start_wayland_polling_watcher(
     initial_ctx: ClipboardContext,
@@ -300,28 +378,26 @@ fn start_wayland_polling_watcher(
         .name("clipboardx-wayland-watcher".to_owned())
         .spawn(move || {
             const POLL_INTERVAL_MS: u64 = 350;
-            const SLEEP_SLICE_MS: u64 = 50;
 
-            let mut last_fp = probe_wayland_fingerprint(&initial_ctx);
+            let mut throttle = WaylandImagePollThrottle::default();
+            let mut last_snapshot = probe_wayland_snapshot(&initial_ctx, None, &mut throttle);
             drop(initial_ctx);
 
             while !stop_worker.load(Ordering::Acquire) {
-                let mut slept = 0u64;
-                while slept < POLL_INTERVAL_MS {
-                    if stop_worker.load(Ordering::Acquire) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(SLEEP_SLICE_MS));
-                    slept += SLEEP_SLICE_MS;
+                if !sleep_interruptible(&stop_worker, POLL_INTERVAL_MS) {
+                    return;
                 }
 
                 let Ok(ctx) = ClipboardContext::new() else {
                     continue;
                 };
-                let next_fp = probe_wayland_fingerprint(&ctx);
-                if next_fp != last_fp {
-                    last_fp = next_fp;
-                    if last_fp.is_some() {
+                let next_snapshot =
+                    probe_wayland_snapshot(&ctx, last_snapshot.as_ref(), &mut throttle);
+                if next_snapshot != last_snapshot {
+                    let has_content = next_snapshot.is_some();
+                    last_snapshot = next_snapshot;
+                    throttle.reset();
+                    if has_content {
                         handler.on_clipboard_change();
                     }
                 }
@@ -337,30 +413,81 @@ fn start_wayland_polling_watcher(
 }
 
 #[cfg(target_os = "linux")]
-fn probe_wayland_fingerprint(ctx: &ClipboardContext) -> Option<[u8; 32]> {
+fn probe_wayland_snapshot(
+    ctx: &ClipboardContext,
+    previous: Option<&WaylandProbeSnapshot>,
+    throttle: &mut WaylandImagePollThrottle,
+) -> Option<WaylandProbeSnapshot> {
     let formats = ctx.available_formats().ok()?;
-    if formats.is_empty() {
-        return None;
-    }
-
+    let formats_hash = compute_formats_hash(&formats)?;
     let probe_mimes = collect_probe_mimes(&formats);
-    let mut owned_buffers: Vec<(&'static str, Vec<u8>)> = Vec::with_capacity(probe_mimes.len());
+
+    let mut light_buffers: Vec<(&'static str, Vec<u8>)> = Vec::with_capacity(probe_mimes.len());
+    let mut has_image_png = false;
+
     for mime in probe_mimes {
+        if mime == "image/png" {
+            has_image_png = true;
+            continue;
+        }
         let bytes = if mime == "text/plain" {
             ctx.get_text().ok().map(String::into_bytes)
         } else {
             ctx.get_buffer(mime).ok()
         };
         if let Some(data) = bytes {
-            owned_buffers.push((mime, data));
+            light_buffers.push((mime, data));
         }
     }
 
-    let borrowed: Vec<(&str, &[u8])> = owned_buffers
+    let borrowed_light: Vec<(&str, &[u8])> = light_buffers
         .iter()
         .map(|(mime, data)| (*mime, data.as_slice()))
         .collect();
-    compute_probe_fingerprint(&formats, &borrowed)
+    let light_fingerprint = if borrowed_light.is_empty() {
+        None
+    } else {
+        compute_probe_fingerprint(&formats, &borrowed_light)
+    };
+
+    let same_formats_and_light = previous.is_some_and(|prev| {
+        prev.formats_hash == formats_hash && prev.light_fingerprint == light_fingerprint
+    });
+
+    // Only pull raw `image/png` bytes when `image/png` is advertised AND either:
+    // - the MIME set / light payloads changed, OR
+    // - no text/HTML/URI-list payload exists and the adaptive image throttle permits a probe.
+    let image_fingerprint = if !has_image_png {
+        None
+    } else if !same_formats_and_light {
+        throttle.reset();
+        ctx.get_buffer("image/png")
+            .ok()
+            .and_then(|raw| compute_probe_fingerprint(&formats, &[("image/png", raw.as_slice())]))
+    } else if !light_buffers.is_empty() {
+        // Rich text / HTML / URI-list alongside an auxiliary bitmap: avoid pulling multi-MB PNGs
+        // on every idle tick when the text/HTML representation is completely unchanged.
+        previous.and_then(|prev| prev.image_fingerprint)
+    } else if throttle.should_probe_image_now() {
+        let next_img_fp = ctx
+            .get_buffer("image/png")
+            .ok()
+            .and_then(|raw| compute_probe_fingerprint(&formats, &[("image/png", raw.as_slice())]));
+        if previous.is_some_and(|prev| prev.image_fingerprint == next_img_fp) {
+            throttle.record_image_unchanged();
+        } else {
+            throttle.reset();
+        }
+        next_img_fp
+    } else {
+        previous.and_then(|prev| prev.image_fingerprint)
+    };
+
+    Some(WaylandProbeSnapshot {
+        formats_hash,
+        light_fingerprint,
+        image_fingerprint,
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -385,7 +512,7 @@ fn collect_probe_mimes(formats: &[String]) -> Vec<&'static str> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn compute_probe_fingerprint(formats: &[String], buffers: &[(&str, &[u8])]) -> Option<[u8; 32]> {
+fn compute_formats_hash(formats: &[String]) -> Option<[u8; 32]> {
     if formats.is_empty() {
         return None;
     }
@@ -399,12 +526,35 @@ fn compute_probe_fingerprint(formats: &[String], buffers: &[(&str, &[u8])]) -> O
         hasher.update((fmt.len() as u64).to_le_bytes());
         hasher.update(fmt.as_bytes());
     }
+    Some(hasher.finalize().into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn update_sampled_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    if bytes.len() <= WAYLAND_SAMPLE_THRESHOLD {
+        hasher.update(bytes);
+        return;
+    }
+    let mid_start = bytes.len() / 2 - WAYLAND_SAMPLE_SLICE / 2;
+    let tail_start = bytes.len() - WAYLAND_SAMPLE_SLICE;
+    hasher.update(&bytes[..WAYLAND_SAMPLE_SLICE]);
+    hasher.update(&bytes[mid_start..mid_start + WAYLAND_SAMPLE_SLICE]);
+    hasher.update(&bytes[tail_start..]);
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_probe_fingerprint(formats: &[String], buffers: &[(&str, &[u8])]) -> Option<[u8; 32]> {
+    let formats_hash = compute_formats_hash(formats)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"formats_digest:");
+    hasher.update(formats_hash);
     hasher.update(b"payloads:");
     for (mime, bytes) in buffers {
         hasher.update((mime.len() as u64).to_le_bytes());
         hasher.update(mime.as_bytes());
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
+        update_sampled_bytes(&mut hasher, bytes);
     }
     Some(hasher.finalize().into())
 }
@@ -426,23 +576,40 @@ pub fn clear_clipboard() -> Result<(), PlatformError> {
     })
 }
 
+pub(crate) fn clear_clipboard_with_suppressor(
+    suppressor: &SelfWriteSuppressor,
+) -> Result<(), PlatformError> {
+    let pre_seq = crate::clipboard_sequence_number();
+    let _write_guard = pre_seq.map(|_| suppressor.begin_write());
+    let result = clear_clipboard();
+    if result.is_ok() && pre_seq.is_some() {
+        let post_seq = crate::clipboard_sequence_number();
+        suppressor.suppress_sequence_range(pre_seq, post_seq, SEQUENCE_SUPPRESS_TTL);
+    }
+    result
+}
+
 pub fn write_clipboard_payload(
     payload: &ClipboardPayload,
     suppressor: &SelfWriteSuppressor,
 ) -> Result<(), PlatformError> {
-    let uses_wildcard_suppression = matches!(
-        payload,
-        ClipboardPayload::Image { .. } | ClipboardPayload::RichText { .. }
-    );
-    if uses_wildcard_suppression {
-        // OS clipboard bitmap (`CF_DIB`/TIFF) and HTML/RTF headers get re-encoded by the OS on
-        // readback, changing raw PNG/HTML bytes and their SHA-256. Use a brief wildcard window so
-        // ClipboardX never re-captures its own paste as a duplicate entry.
-        suppressor.suppress_all_for(Duration::from_millis(1200));
+    let pre_seq = crate::clipboard_sequence_number();
+    let _write_guard = pre_seq.map(|_| suppressor.begin_write());
+
+    // On platforms without an OS clipboard sequence counter (Linux), arm precise content
+    // fingerprints (never a blanket wildcard) before writing so self-capture is skipped without
+    // swallowing unrelated user copies that follow immediately.
+    let fallback_fingerprints = if pre_seq.is_none() {
+        let primary = payload_hash(payload);
+        let secondary = secondary_payload_fingerprint(payload);
+        suppressor.suppress_for(primary.clone(), FALLBACK_FINGERPRINT_TTL);
+        if let Some(ref sec) = secondary {
+            suppressor.suppress_for(sec.clone(), FALLBACK_FINGERPRINT_TTL);
+        }
+        Some((primary, secondary))
     } else {
-        let hash = payload_hash(payload);
-        suppressor.suppress_for(hash, Duration::from_millis(900));
-    }
+        None
+    };
 
     let result = retry_clipboard_op(|| {
         let ctx = ClipboardContext::new()
@@ -479,8 +646,16 @@ pub fn write_clipboard_payload(
         Ok(())
     });
 
-    if uses_wildcard_suppression && result.is_ok() {
-        suppressor.suppress_all_for(Duration::from_millis(1200));
+    if result.is_ok() {
+        if pre_seq.is_some() {
+            let post_seq = crate::clipboard_sequence_number();
+            suppressor.suppress_sequence_range(pre_seq, post_seq, SEQUENCE_SUPPRESS_TTL);
+        } else if let Some((primary, secondary)) = fallback_fingerprints {
+            suppressor.suppress_for(primary, FALLBACK_FINGERPRINT_TTL);
+            if let Some(sec) = secondary {
+                suppressor.suppress_for(sec, FALLBACK_FINGERPRINT_TTL);
+            }
+        }
     }
     result
 }
@@ -524,10 +699,6 @@ fn read_clipboard_payload(
             }
         }
         if is_file_manager_app(source_app_name, source_app_id) {
-            // Skip file copy/move operations originating from OS file managers (Explorer/Finder)
-            // so bulk file transfers never pollute clipboard history. Text copies inside a file
-            // manager (e.g. copying a filename during rename) do not advertise `ContentFormat::Files`
-            // and continue to be captured normally.
             return None;
         }
         let payload = ClipboardPayload::Files { paths: files };
@@ -600,6 +771,14 @@ fn read_clipboard_image_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayl
     let dyn_img = img.get_dynamic_image().ok()?;
     let width = dyn_img.width();
     let height = dyn_img.height();
+    if !dimensions_within_decode_budget(width, height) {
+        tracing::warn!(
+            width,
+            height,
+            "skipping oversized clipboard image payload to prevent OOM"
+        );
+        return None;
+    }
     let mut cursor = Cursor::new(Vec::new());
     dyn_img.write_to(&mut cursor, ImageFormat::Png).ok()?;
     let png_bytes = cursor.into_inner();
@@ -747,7 +926,6 @@ fn normalize_local_file_path(raw: &str) -> Option<std::path::PathBuf> {
     }
     let decoded;
     let cleaned = if let Some(rest) = trimmed.strip_prefix("file:///") {
-        // On Windows `file:///C:/...` maps to `C:/...`; on Unix keep leading `/`.
         let raw_slice = if rest.as_bytes().get(1) == Some(&b':') {
             rest
         } else {
@@ -875,10 +1053,27 @@ pub fn load_image_file_as_png_with_dims(path: &std::path::Path) -> Option<(Vec<u
     Some((cursor.into_inner(), width, height))
 }
 
-/// Reads a local image file (`<= 20 MiB`) and returns PNG-encoded bytes suitable for OCR.
+/// Reads a local image file (`<= 16 MiB`) and returns PNG-encoded bytes suitable for OCR.
 /// Valid PNG files are returned zero-copy without re-encoding.
 pub fn load_image_file_as_png_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
     load_image_file_as_png_with_dims(path).map(|(bytes, _, _)| bytes)
+}
+
+/// Secondary re-encode-resilient fingerprint used only on platforms without OS clipboard
+/// sequence counters (Linux) so self-written images/rich text never require a blanket wildcard.
+fn secondary_payload_fingerprint(payload: &ClipboardPayload) -> Option<String> {
+    match payload {
+        ClipboardPayload::RichText { plain, .. } if !plain.is_empty() => {
+            let mut hasher = Sha256::new();
+            hasher.update(b"rich_plain:");
+            hasher.update(plain.as_bytes());
+            Some(format!("rich_plain:{}", hex::encode(hasher.finalize())))
+        }
+        ClipboardPayload::Image { width, height, .. } if *width > 0 && *height > 0 => {
+            Some(format!("img_dims:{width}x{height}"))
+        }
+        _ => None,
+    }
 }
 
 fn payload_hash(payload: &ClipboardPayload) -> String {
@@ -998,7 +1193,6 @@ mod tests {
             explorer_path
         ));
         assert!(should_promote_image_file_to_image(None, None, im_path));
-        // Explorer file copies stay skipped as file-manager operations.
         assert!(!should_promote_image_file_to_image(
             Some("explorer"),
             None,
@@ -1010,7 +1204,6 @@ mod tests {
         assert!(!is_file_manager_app(Some("Weixin"), None));
         assert!(!is_file_manager_app(Some("Code"), None));
 
-        // Anti-OOM pixel budget checks.
         assert!(dimensions_within_decode_budget(3840, 2160));
         assert!(!dimensions_within_decode_budget(10_000, 10_000));
         assert!(!dimensions_within_decode_budget(15_000, 100));
@@ -1018,13 +1211,11 @@ mod tests {
 
     #[test]
     fn prefers_rich_text_for_spreadsheet_cells_while_preserving_pure_screenshots() {
-        // Excel/WPS copies TSV plain text + HTML table + preview bitmap -> RichText wins
         assert!(prefer_rich_text_over_image(
             Some("A1\tB1\n10\t20"),
             Some("<table><tr><td>A1</td><td>B1</td></tr></table>"),
             None
         ));
-        // Pure screenshot or "Copy Image" has no structured HTML+plain combo -> Image wins
         assert!(!prefer_rich_text_over_image(None, None, None));
         assert!(!prefer_rich_text_over_image(
             Some(""),
@@ -1034,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn wayland_fingerprint_detects_consecutive_different_png_images() {
+    fn wayland_fingerprint_detects_consecutive_different_png_images_including_large_buffers() {
         let formats = vec!["image/png".to_owned()];
         assert_eq!(collect_probe_mimes(&formats), vec!["image/png"]);
 
@@ -1048,6 +1239,43 @@ mod tests {
         assert!(fp_a1.is_some());
         assert_eq!(fp_a1, fp_a2);
         assert_ne!(fp_a1, fp_b);
+
+        // Oversized (>16KiB) buffers sample length + head + mid + tail without full-buffer hashing.
+        let mut big_a = vec![0x42u8; 64 * 1024];
+        let mut big_b = big_a.clone();
+        big_b[32 * 1024] = 0x99;
+        let big_fp_a = compute_probe_fingerprint(&formats, &[("image/png", &big_a)]);
+        let big_fp_b = compute_probe_fingerprint(&formats, &[("image/png", &big_b)]);
+        assert_ne!(big_fp_a, big_fp_b);
+
+        big_a.push(0x00);
+        let big_fp_len_changed = compute_probe_fingerprint(&formats, &[("image/png", &big_a)]);
+        assert_ne!(big_fp_a, big_fp_len_changed);
+    }
+
+    #[test]
+    fn wayland_image_poll_throttle_backs_off_when_stationary_and_resets_on_change() {
+        let mut throttle = WaylandImagePollThrottle::default();
+        assert_eq!(throttle.current_stride(), 1);
+        assert!(throttle.should_probe_image_now());
+        throttle.record_image_unchanged();
+        assert!(throttle.should_probe_image_now());
+        throttle.record_image_unchanged();
+
+        // Now stationary: stride expands to 3 ticks.
+        assert_eq!(throttle.current_stride(), 3);
+        assert!(!throttle.should_probe_image_now());
+        assert!(!throttle.should_probe_image_now());
+        assert!(throttle.should_probe_image_now());
+
+        for _ in 0..5 {
+            throttle.record_image_unchanged();
+        }
+        assert_eq!(throttle.current_stride(), 6);
+
+        throttle.reset();
+        assert_eq!(throttle.current_stride(), 1);
+        assert!(throttle.should_probe_image_now());
     }
 
     #[test]
@@ -1081,7 +1309,6 @@ mod tests {
 
     #[test]
     fn wayland_fingerprint_is_format_order_invariant_and_detects_single_byte_png_change() {
-        // Same MIME set reported in different orders or with duplicates must hash identically.
         let formats_a = vec![
             "text/html".to_owned(),
             "image/png".to_owned(),
@@ -1106,17 +1333,44 @@ mod tests {
         );
         assert_eq!(fp_order_a, fp_order_b);
 
-        // Changing a single trailing byte in the raw PNG must yield a distinct SHA-256 fingerprint.
         let fp_changed_png = compute_probe_fingerprint(
             &formats_a,
             &[("text/plain", b"cap"), ("image/png", png_two)],
         );
         assert_ne!(fp_order_a, fp_changed_png);
 
-        // Length-prefixed framing prevents boundary concatenation collisions.
         let collision_a = compute_probe_fingerprint(&formats_a, &[("a", b"bc")]);
         let collision_b = compute_probe_fingerprint(&formats_a, &[("ab", b"c")]);
         assert_ne!(collision_a, collision_b);
+    }
+
+    #[test]
+    fn secondary_fingerprints_cover_reencoded_rich_text_and_images() {
+        let img = ClipboardPayload::Image {
+            png_bytes: vec![1, 2, 3],
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            secondary_payload_fingerprint(&img).as_deref(),
+            Some("img_dims:1920x1080")
+        );
+
+        let rich = ClipboardPayload::RichText {
+            plain: "hello".to_owned(),
+            html: Some("<b>hello</b>".to_owned()),
+            rtf: None,
+        };
+        assert!(
+            secondary_payload_fingerprint(&rich)
+                .as_deref()
+                .is_some_and(|s| s.starts_with("rich_plain:"))
+        );
+
+        let text = ClipboardPayload::Text {
+            plain: "plain".to_owned(),
+        };
+        assert_eq!(secondary_payload_fingerprint(&text), None);
     }
 
     #[test]

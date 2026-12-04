@@ -4,11 +4,16 @@ use std::thread;
 use std::time::Duration;
 
 use clipboardx_model::{
-    ClipboardPayload, ClipboardXError, ForegroundWindowToken, PlatformBridge, SimulatedKey,
-    VaultEntry,
+    ClipboardPayload, ClipboardXError, ForegroundWindowToken, PlatformBridge, PlatformError,
+    SimulatedKey, VaultEntry,
 };
 
+use crate::bridge::restore_and_verify_foreground;
 use crate::privacy::SelfWriteSuppressor;
+
+const AUTOFILL_FOCUS_WAIT: Duration = Duration::from_millis(180);
+const AUTOFILL_FOCUS_POLL: Duration = Duration::from_millis(15);
+const AUTOFILL_FOCUS_SETTLE: Duration = Duration::from_millis(35);
 
 /// Credential injection mode triggered from the vault UI or shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +47,9 @@ impl<'a> ClipboardRestoreGuard<'a> {
         } else {
             None
         };
-        suppressor.suppress_all_for(Duration::from_millis(1200));
+        // Hold blanket suppression only during the active autofill sequence so intermediate
+        // credential clipboard writes can never leak into clipboard history on any OS.
+        suppressor.suppress_all_for(Duration::from_millis(1500));
         Self {
             platform,
             suppressor,
@@ -73,6 +80,27 @@ impl Drop for ClipboardRestoreGuard<'_> {
     }
 }
 
+fn verify_target_still_focused(
+    platform: &dyn PlatformBridge,
+    foreground: Option<ForegroundWindowToken>,
+    can_verify: bool,
+) -> Result<(), ClipboardXError> {
+    if can_verify
+        && let Some(target) = foreground
+        && !platform.is_foreground_window(target)
+    {
+        tracing::warn!(
+            target_token = target.0,
+            "foreground window changed mid-autofill; aborting remaining keystrokes"
+        );
+        return Err(PlatformError::Window(
+            "target foreground window changed during autofill".to_owned(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Executes credential autofill against the previously active external window under
 /// `ClipboardRestoreGuard` protection.
 pub fn execute_account_autofill(
@@ -83,7 +111,8 @@ pub fn execute_account_autofill(
     action: AutofillAction,
     restore_clipboard: bool,
 ) -> Result<(), ClipboardXError> {
-    if platform.is_restricted_wayland() {
+    let caps = platform.capabilities();
+    if !caps.auto_paste {
         let text = match action {
             AutofillAction::UsernameOnly => entry.username.clone(),
             AutofillAction::FullSequence | AutofillAction::PasswordOnly => entry.password.clone(),
@@ -96,9 +125,16 @@ pub fn execute_account_autofill(
     let _guard = ClipboardRestoreGuard::enter(platform, suppressor, restore_clipboard);
 
     if let Some(target) = foreground {
-        let _ = platform.restore_foreground_window(target);
-        thread::sleep(Duration::from_millis(75));
+        restore_and_verify_foreground(
+            platform,
+            target,
+            AUTOFILL_FOCUS_WAIT,
+            AUTOFILL_FOCUS_POLL,
+            AUTOFILL_FOCUS_SETTLE,
+        )?;
     }
+
+    let can_verify = caps.foreground_window_capture;
 
     match action {
         AutofillAction::UsernameOnly => {
@@ -106,6 +142,7 @@ pub fn execute_account_autofill(
                 plain: entry.username.clone(),
             })?;
             thread::sleep(Duration::from_millis(35));
+            verify_target_still_focused(platform, foreground, can_verify)?;
             platform.simulate_paste()?;
         }
         AutofillAction::PasswordOnly => {
@@ -113,6 +150,7 @@ pub fn execute_account_autofill(
                 plain: entry.password.clone(),
             })?;
             thread::sleep(Duration::from_millis(35));
+            verify_target_still_focused(platform, foreground, can_verify)?;
             platform.simulate_paste()?;
         }
         AutofillAction::FullSequence => {
@@ -120,9 +158,11 @@ pub fn execute_account_autofill(
                 plain: entry.username.clone(),
             })?;
             thread::sleep(Duration::from_millis(35));
+            verify_target_still_focused(platform, foreground, can_verify)?;
             platform.simulate_paste()?;
 
             thread::sleep(Duration::from_millis(85));
+            verify_target_still_focused(platform, foreground, can_verify)?;
             platform.simulate_key_tap(SimulatedKey::Tab)?;
             thread::sleep(Duration::from_millis(65));
 
@@ -130,10 +170,12 @@ pub fn execute_account_autofill(
                 plain: entry.password.clone(),
             })?;
             thread::sleep(Duration::from_millis(35));
+            verify_target_still_focused(platform, foreground, can_verify)?;
             platform.simulate_paste()?;
 
             if entry.auto_submit {
                 thread::sleep(Duration::from_millis(80));
+                verify_target_still_focused(platform, foreground, can_verify)?;
                 platform.simulate_key_tap(SimulatedKey::Enter)?;
             }
         }
@@ -144,15 +186,19 @@ pub fn execute_account_autofill(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    use clipboardx_model::PlatformError;
+    use clipboardx_model::{ClipboardWatchMode, PlatformCapabilities, PlatformError};
 
     use super::*;
 
     struct FakeBridge {
         clipboard: Mutex<Option<ClipboardPayload>>,
         ops: Mutex<Vec<String>>,
+        caps: PlatformCapabilities,
+        foreground_checks: Mutex<VecDeque<bool>>,
+        default_foreground_match: bool,
     }
 
     impl FakeBridge {
@@ -160,7 +206,25 @@ mod tests {
             Self {
                 clipboard: Mutex::new(initial),
                 ops: Mutex::new(Vec::new()),
+                caps: PlatformCapabilities::windows_desktop(),
+                foreground_checks: Mutex::new(VecDeque::new()),
+                default_foreground_match: true,
             }
+        }
+
+        fn with_caps(mut self, caps: PlatformCapabilities) -> Self {
+            self.caps = caps;
+            self
+        }
+
+        fn with_foreground_sequence(
+            mut self,
+            checks: impl IntoIterator<Item = bool>,
+            default_after: bool,
+        ) -> Self {
+            self.foreground_checks = Mutex::new(checks.into_iter().collect());
+            self.default_foreground_match = default_after;
+            self
         }
     }
 
@@ -211,6 +275,14 @@ mod tests {
             Ok(())
         }
 
+        fn is_foreground_window(&self, _: ForegroundWindowToken) -> bool {
+            self.foreground_checks
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(self.default_foreground_match)
+        }
+
         fn simulate_paste(&self) -> Result<(), PlatformError> {
             if let Ok(mut ops) = self.ops.lock() {
                 ops.push("paste".to_owned());
@@ -229,8 +301,21 @@ mod tests {
             false
         }
 
-        fn is_restricted_wayland(&self) -> bool {
-            false
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.caps.clone()
+        }
+    }
+
+    fn sample_entry(auto_submit: bool) -> VaultEntry {
+        VaultEntry {
+            id: clipboardx_model::VaultEntryId(1),
+            title: "GitHub".to_owned(),
+            username: "dev@clipboardx.io".to_owned(),
+            password: "s3cr3t-password".to_owned(),
+            note: String::new(),
+            auto_submit,
+            pinyin_index: String::new(),
+            updated_at_ms: 0,
         }
     }
 
@@ -240,16 +325,7 @@ mod tests {
             plain: "original clipboard text".to_owned(),
         }));
         let suppressor = SelfWriteSuppressor::new();
-        let entry = VaultEntry {
-            id: clipboardx_model::VaultEntryId(1),
-            title: "GitHub".to_owned(),
-            username: "dev@clipboardx.io".to_owned(),
-            password: "s3cr3t-password".to_owned(),
-            note: String::new(),
-            auto_submit: true,
-            pinyin_index: String::new(),
-            updated_at_ms: 0,
-        };
+        let entry = sample_entry(true);
 
         let res = execute_account_autofill(
             &bridge,
@@ -268,7 +344,6 @@ mod tests {
                 plain: "original clipboard text".to_owned()
             })
         );
-        // Any self-write must remain suppressed right after drop.
         assert!(suppressor.should_ignore("arbitrary-hash"));
 
         let ops = bridge.ops.lock().map(|g| g.clone()).unwrap_or_default();
@@ -285,6 +360,91 @@ mod tests {
                 "write:original clipboard text",
             ]
         );
+    }
+
+    #[test]
+    fn autofill_aborts_paste_when_user_switches_away_and_restores_clipboard() {
+        let bridge = FakeBridge::new(Some(ClipboardPayload::Text {
+            plain: "prior text".to_owned(),
+        }))
+        .with_foreground_sequence([false], false);
+        let suppressor = SelfWriteSuppressor::new();
+        let entry = sample_entry(true);
+
+        let res = execute_account_autofill(
+            &bridge,
+            &suppressor,
+            Some(ForegroundWindowToken(99)),
+            &entry,
+            AutofillAction::FullSequence,
+            true,
+        );
+        assert!(res.is_err());
+
+        // Must restore prior clipboard and emit zero paste or keystroke events.
+        assert_eq!(
+            bridge.read_clipboard_snapshot().ok().flatten(),
+            Some(ClipboardPayload::Text {
+                plain: "prior text".to_owned()
+            })
+        );
+        let ops = bridge.ops.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(ops, vec!["focus", "write:prior text"]);
+    }
+
+    #[test]
+    fn autofill_aborts_password_when_focus_changes_after_username_paste() {
+        // restore_and_verify checks: [true, true]; username check: true; Tab check: false.
+        let bridge = FakeBridge::new(Some(ClipboardPayload::Text {
+            plain: "safe-prior".to_owned(),
+        }))
+        .with_foreground_sequence([true, true, true, false], false);
+        let suppressor = SelfWriteSuppressor::new();
+        let entry = sample_entry(true);
+
+        let res = execute_account_autofill(
+            &bridge,
+            &suppressor,
+            Some(ForegroundWindowToken(99)),
+            &entry,
+            AutofillAction::FullSequence,
+            true,
+        );
+        assert!(res.is_err());
+
+        let ops = bridge.ops.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            ops,
+            vec![
+                "focus",
+                "write:dev@clipboardx.io",
+                "paste",
+                "write:safe-prior",
+            ]
+        );
+    }
+
+    #[test]
+    fn autofill_degrades_to_copy_only_when_auto_paste_is_unavailable() {
+        let bridge = FakeBridge::new(None).with_caps(PlatformCapabilities::linux_wayland(
+            false,
+            ClipboardWatchMode::WaylandDataControlPolling,
+        ));
+        let suppressor = SelfWriteSuppressor::new();
+        let entry = sample_entry(true);
+
+        let res = execute_account_autofill(
+            &bridge,
+            &suppressor,
+            Some(ForegroundWindowToken(99)),
+            &entry,
+            AutofillAction::FullSequence,
+            true,
+        );
+        assert!(res.is_ok());
+
+        let ops = bridge.ops.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(ops, vec!["write:s3cr3t-password"]);
     }
 
     #[test]

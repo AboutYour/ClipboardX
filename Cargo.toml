@@ -83,7 +83,6 @@ keyring = "4.2.0"
 clipboard-rs = { version = "0.3.5", features = ["wayland"] }
 global-hotkey = "0.10.0"
 tray-icon = "0.26.1"
-enigo = "0.6.1"
 auto-launch = "0.6.0"
 windows = { version = "0.62.2", features = [
     "Foundation",

@@ -1,62 +1,120 @@
 #![forbid(unsafe_code)]
 
-#[cfg(all(unix, not(target_os = "macos")))]
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use clipboardx_model::{
-    ClipboardPayload, ForegroundWindowToken, PlatformBridge, PlatformError, SimulatedKey,
+    ClipboardPayload, ForegroundWindowToken, PlatformBridge, PlatformCapabilities, PlatformError,
+    SimulatedKey,
 };
-#[cfg(all(unix, not(target_os = "macos")))]
-use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
-use crate::clipboard::{clear_clipboard, read_payload_snapshot, write_clipboard_payload};
-use crate::ffi;
+use crate::clipboard::{
+    clear_clipboard_with_suppressor, read_payload_snapshot, write_clipboard_payload,
+};
 use crate::privacy::SelfWriteSuppressor;
 
+const FOCUS_VERIFY_MAX_WAIT: Duration = Duration::from_millis(180);
+const FOCUS_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(15);
+const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(25);
+
 /// Production desktop implementation of `clipboardx_model::PlatformBridge`.
+///
+/// Pure-safe facade backed by the target-gated OS backend crate (`WindowsBackend`, `MacOsBackend`,
+/// or `LinuxBackend`) with zero `enigo` dependency.
 #[derive(Clone)]
 pub struct DesktopPlatformBridge {
     suppressor: SelfWriteSuppressor,
-    #[cfg(all(unix, not(target_os = "macos")))]
-    enigo: Arc<Mutex<Option<Enigo>>>,
 }
 
 impl DesktopPlatformBridge {
     pub fn new(suppressor: SelfWriteSuppressor) -> Self {
-        Self {
-            suppressor,
-            #[cfg(all(unix, not(target_os = "macos")))]
-            enigo: Arc::new(Mutex::new(None)),
-        }
+        Self { suppressor }
     }
 
     pub fn suppressor(&self) -> &SelfWriteSuppressor {
         &self.suppressor
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn with_enigo<F>(&self, f: F) -> Result<(), PlatformError>
-    where
-        F: FnOnce(&mut Enigo) -> Result<(), PlatformError>,
-    {
-        let mut guard = self
-            .enigo
-            .lock()
-            .map_err(|_| PlatformError::InputSimulation("enigo mutex poisoned".to_owned()))?;
-        if guard.is_none() {
-            let instance = Enigo::new(&Settings::default()).map_err(|err| {
-                PlatformError::InputSimulation(format!("init enigo failed: {err}"))
-            })?;
-            *guard = Some(instance);
+    /// Restores focus to `target`, verifies that `target` genuinely became the active foreground
+    /// window (when supported by `capabilities().foreground_window_capture`), and only then
+    /// dispatches the native paste shortcut. Aborts safely with a warning if the user switched to
+    /// a different window mid-flight so clipboard contents never land in the wrong target.
+    pub fn restore_and_paste(&self, target: ForegroundWindowToken) -> Result<(), PlatformError> {
+        let caps = self.capabilities();
+        if !caps.auto_paste {
+            return Err(auto_paste_unavailable_error(&caps));
         }
-        let Some(enigo) = guard.as_mut() else {
-            return Err(PlatformError::InputSimulation(
-                "enigo unavailable".to_owned(),
+        restore_and_verify_foreground(
+            self,
+            target,
+            FOCUS_VERIFY_MAX_WAIT,
+            FOCUS_VERIFY_POLL_INTERVAL,
+            FOCUS_SETTLE_DELAY,
+        )?;
+        self.simulate_paste()
+    }
+}
+
+/// Restores focus to `target` and verifies that `target` is genuinely the active OS foreground
+/// window before allowing synthetic keystrokes to be emitted.
+pub fn restore_and_verify_foreground(
+    platform: &dyn PlatformBridge,
+    target: ForegroundWindowToken,
+    max_wait: Duration,
+    poll_interval: Duration,
+    settle_delay: Duration,
+) -> Result<(), PlatformError> {
+    platform.restore_foreground_window(target)?;
+
+    let caps = platform.capabilities();
+    if caps.foreground_window_capture {
+        let deadline = Instant::now() + max_wait;
+        let mut active = platform.is_foreground_window(target);
+        while !active && Instant::now() < deadline {
+            if !poll_interval.is_zero() {
+                thread::sleep(poll_interval);
+            }
+            active = platform.is_foreground_window(target);
+        }
+        if !active {
+            tracing::warn!(
+                target_token = target.0,
+                "target foreground window did not become active after restore; aborting simulated input"
+            );
+            return Err(PlatformError::Window(
+                "target foreground window did not become active".to_owned(),
             ));
-        };
-        f(enigo)
+        }
+
+        if !settle_delay.is_zero() {
+            thread::sleep(settle_delay);
+        }
+
+        if !platform.is_foreground_window(target) {
+            tracing::warn!(
+                target_token = target.0,
+                "foreground window changed before synthetic input; aborting paste"
+            );
+            return Err(PlatformError::Window(
+                "target foreground window changed before paste".to_owned(),
+            ));
+        }
+    } else if !settle_delay.is_zero() {
+        thread::sleep(settle_delay);
+    }
+
+    Ok(())
+}
+
+fn auto_paste_unavailable_error(caps: &PlatformCapabilities) -> PlatformError {
+    if caps.is_restricted_wayland() {
+        PlatformError::Unsupported("Wayland session blocks synthetic input".to_owned())
+    } else if caps.requires_accessibility_permission() {
+        PlatformError::Unsupported(
+            "macOS Accessibility permission required for synthetic input".to_owned(),
+        )
+    } else {
+        PlatformError::Unsupported("synthetic input unavailable in current session".to_owned())
     }
 }
 
@@ -70,101 +128,181 @@ impl PlatformBridge for DesktopPlatformBridge {
     }
 
     fn clear_clipboard(&self) -> Result<(), PlatformError> {
-        clear_clipboard()
+        clear_clipboard_with_suppressor(&self.suppressor)
     }
 
     fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
-        ffi::capture_foreground_window()
+        crate::capture_foreground_window()
     }
 
     fn restore_foreground_window(&self, token: ForegroundWindowToken) -> Result<(), PlatformError> {
-        ffi::restore_foreground_window(token)
+        crate::restore_foreground_window(token)
+    }
+
+    fn is_foreground_window(&self, token: ForegroundWindowToken) -> bool {
+        crate::is_foreground_window(token)
     }
 
     fn simulate_paste(&self) -> Result<(), PlatformError> {
-        if self.is_restricted_wayland() {
-            return Err(PlatformError::Unsupported(
-                "Wayland session blocks synthetic paste".to_owned(),
-            ));
+        let caps = self.capabilities();
+        if !caps.auto_paste {
+            return Err(auto_paste_unavailable_error(&caps));
         }
 
-        // Wait up to 220ms for any held physical shortcut modifiers (Alt / Shift / Win) to
-        // release so synthetic Ctrl+V never collides into Ctrl+Alt+V or Ctrl+Shift+V.
+        // Wait up to 220ms for any held physical shortcut modifiers (Alt / Shift / Win / Cmd)
+        // to release so synthetic Ctrl+V / Cmd+V never collides into an unintended chord.
         let deadline = Instant::now() + Duration::from_millis(220);
-        while ffi::are_any_modifiers_held() && Instant::now() < deadline {
+        while crate::are_any_modifiers_held() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(8));
         }
 
-        // Prefer OS-native atomic virtual-key injection on Windows (`SendInput`) and macOS
-        // (`CGEventCreateKeyboardEvent`) so active IME composition cannot swallow `v`, modifier
-        // keys cannot get stuck, and background threads never trip macOS HIToolbox queue asserts.
-        if let Some(native_res) = ffi::send_native_paste() {
-            return native_res;
-        }
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            self.with_enigo(|enigo| {
-                let modifier = Key::Control;
-
-                enigo
-                    .key(modifier, Direction::Press)
-                    .map_err(|e| PlatformError::InputSimulation(e.to_string()))?;
-                let click_res = enigo
-                    .key(Key::Unicode('v'), Direction::Click)
-                    .map_err(|e| PlatformError::InputSimulation(e.to_string()));
-                let release_res = enigo
-                    .key(modifier, Direction::Release)
-                    .map_err(|e| PlatformError::InputSimulation(e.to_string()));
-                click_res?;
-                release_res
-            })
-        }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        {
-            Err(PlatformError::Unsupported(
+        match crate::send_native_paste() {
+            Some(res) => res,
+            None => Err(PlatformError::Unsupported(
                 "native OS paste backend unavailable".to_owned(),
-            ))
+            )),
         }
     }
 
     fn simulate_key_tap(&self, key: SimulatedKey) -> Result<(), PlatformError> {
-        if self.is_restricted_wayland() {
-            return Err(PlatformError::Unsupported(
-                "Wayland session blocks synthetic key taps".to_owned(),
-            ));
+        let caps = self.capabilities();
+        if !caps.auto_paste {
+            return Err(auto_paste_unavailable_error(&caps));
         }
 
-        if let Some(native_res) = ffi::send_native_key_tap(key) {
-            return native_res;
-        }
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let target = match key {
-                SimulatedKey::Tab => Key::Tab,
-                SimulatedKey::Enter => Key::Return,
-            };
-
-            self.with_enigo(|enigo| {
-                enigo
-                    .key(target, Direction::Click)
-                    .map_err(|e| PlatformError::InputSimulation(e.to_string()))
-            })
-        }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        {
-            Err(PlatformError::Unsupported(
+        match crate::send_native_key_tap(key) {
+            Some(res) => res,
+            None => Err(PlatformError::Unsupported(
                 "native OS key-tap backend unavailable".to_owned(),
-            ))
+            )),
         }
     }
 
     fn is_hotkey_modifier_held(&self, hotkey_spec: &str) -> bool {
-        ffi::is_hotkey_modifier_held(hotkey_spec)
+        crate::is_hotkey_modifier_held(hotkey_spec)
     }
 
-    fn is_restricted_wayland(&self) -> bool {
-        ffi::is_restricted_wayland()
+    fn capabilities(&self) -> PlatformCapabilities {
+        crate::detect_capabilities()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use clipboardx_model::ClipboardWatchMode;
+
+    use super::*;
+
+    struct MockBridge {
+        caps: PlatformCapabilities,
+        foreground_checks: Mutex<VecDeque<bool>>,
+    }
+
+    impl MockBridge {
+        fn new(caps: PlatformCapabilities, checks: impl IntoIterator<Item = bool>) -> Self {
+            Self {
+                caps,
+                foreground_checks: Mutex::new(checks.into_iter().collect()),
+            }
+        }
+    }
+
+    impl PlatformBridge for MockBridge {
+        fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
+            Ok(None)
+        }
+        fn write_clipboard(&self, _: &ClipboardPayload) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn clear_clipboard(&self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
+            None
+        }
+        fn restore_foreground_window(&self, _: ForegroundWindowToken) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn is_foreground_window(&self, _: ForegroundWindowToken) -> bool {
+            self.foreground_checks
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(false)
+        }
+        fn simulate_paste(&self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn simulate_key_tap(&self, _: SimulatedKey) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn is_hotkey_modifier_held(&self, _: &str) -> bool {
+            false
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.caps.clone()
+        }
+    }
+
+    #[test]
+    fn restore_and_verify_succeeds_after_brief_poll_and_final_check() {
+        let bridge = MockBridge::new(
+            PlatformCapabilities::windows_desktop(),
+            [false, false, true, true],
+        );
+        let res = restore_and_verify_foreground(
+            &bridge,
+            ForegroundWindowToken(42),
+            Duration::from_millis(80),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn restore_and_verify_aborts_if_user_switches_window_before_paste() {
+        // First check activates, second (post-settle) check detects user switched away.
+        let switched_late = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, false]);
+        let res = restore_and_verify_foreground(
+            &switched_late,
+            ForegroundWindowToken(42),
+            Duration::from_millis(30),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        assert!(matches!(res, Err(PlatformError::Window(_))));
+
+        // Never activates within timeout -> also aborts cleanly.
+        let never_active = MockBridge::new(PlatformCapabilities::windows_desktop(), [false, false]);
+        let res2 = restore_and_verify_foreground(
+            &never_active,
+            ForegroundWindowToken(42),
+            Duration::from_millis(10),
+            Duration::from_millis(1),
+            Duration::from_millis(0),
+        );
+        assert!(matches!(res2, Err(PlatformError::Window(_))));
+    }
+
+    #[test]
+    fn restore_and_verify_skips_token_polling_when_session_lacks_foreground_capture() {
+        let mut caps = PlatformCapabilities::linux_wayland(
+            false,
+            ClipboardWatchMode::WaylandDataControlPolling,
+        );
+        caps.auto_paste = true;
+        let bridge = MockBridge::new(caps, []);
+        let res = restore_and_verify_foreground(
+            &bridge,
+            ForegroundWindowToken(42),
+            Duration::from_millis(10),
+            Duration::from_millis(1),
+            Duration::from_millis(0),
+        );
+        assert!(res.is_ok());
     }
 }

@@ -1,7 +1,8 @@
 use zeroize::Zeroizing;
 
 use crate::{
-    CapturedClipboardEvent, ClipboardPayload, OcrError, PlatformError, StorageError, UpdaterError,
+    CapturedClipboardEvent, ClipboardPayload, OcrError, PlatformCapabilities, PlatformError,
+    StorageError, UpdaterError,
 };
 
 /// Opaque handle representing the previously focused OS window.
@@ -34,6 +35,9 @@ pub trait PlatformBridge: Send + Sync {
     /// Restores focus back to the recorded external window.
     fn restore_foreground_window(&self, token: ForegroundWindowToken) -> Result<(), PlatformError>;
 
+    /// Verifies whether `token` is genuinely the currently focused external OS window.
+    fn is_foreground_window(&self, token: ForegroundWindowToken) -> bool;
+
     /// Simulates the platform paste shortcut (Ctrl+V / Cmd+V).
     fn simulate_paste(&self) -> Result<(), PlatformError>;
 
@@ -43,8 +47,8 @@ pub trait PlatformBridge: Send + Sync {
     /// Polls whether the toggle hotkey's modifier key is still held down.
     fn is_hotkey_modifier_held(&self, hotkey_spec: &str) -> bool;
 
-    /// Returns true on restricted Wayland compositors requiring copy-only fallback.
-    fn is_restricted_wayland(&self) -> bool;
+    /// Returns the live desktop capability matrix for the active OS session.
+    fn capabilities(&self) -> PlatformCapabilities;
 }
 
 /// Control keys used by the account autofill sequence.
