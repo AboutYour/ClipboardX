@@ -4,6 +4,7 @@ members = [
     "crates/clipboardx-model",
     "crates/clipboardx-storage",
     "crates/clipboardx-core",
+    "crates/clipboardx-platform-shared",
     "crates/clipboardx-platform",
     "crates/clipboardx-ocr",
     "crates/clipboardx-updater",
@@ -36,6 +37,7 @@ dbg_macro = "deny"
 clipboardx-model = { path = "crates/clipboardx-model" }
 clipboardx-storage = { path = "crates/clipboardx-storage" }
 clipboardx-core = { path = "crates/clipboardx-core" }
+clipboardx-platform-shared = { path = "crates/clipboardx-platform-shared" }
 clipboardx-platform = { path = "crates/clipboardx-platform" }
 clipboardx-ocr = { path = "crates/clipboardx-ocr" }
 clipboardx-updater = { path = "crates/clipboardx-updater" }
