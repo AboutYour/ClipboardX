@@ -18,7 +18,7 @@ use std::sync::Arc;
 use clipboardx_model::{OcrError, OcrOutput, OcrProvider};
 
 pub use installer::{InstalledOcrPlugin, OcrPluginManager};
-pub use plugin::{JsonRpcOcrProvider, OcrPluginManifest};
+pub use plugin::{JsonRpcOcrProvider, OcrPluginManifest, validate_plugin_executable};
 
 /// Fallback no-op native provider on platforms without built-in OS OCR APIs (e.g. Linux),
 /// guiding users toward downloadable JSON-RPC plugins in Settings.

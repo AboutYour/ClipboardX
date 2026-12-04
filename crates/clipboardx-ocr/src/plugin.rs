@@ -1,17 +1,27 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clipboardx_model::{OcrError, OcrOutput, OcrProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const DEFAULT_IDLE_RECLAIM: Duration = Duration::from_secs(60);
+const DEFAULT_RAPIDOCR_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_RAPIDOCR_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKER_STDOUT_CHANNEL_BOUND: usize = 64;
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static TEMP_PNG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Wire protocol used to communicate with an external OCR child process over stdio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -39,10 +49,100 @@ pub struct OcrPluginManifest {
     pub protocol: OcrPluginProtocol,
 }
 
+/// Validates that `manifest.executable` is a strict relative path strictly confined inside
+/// `install_dir` (blocking empty paths, absolute paths, drive prefixes, `..` / `.` traversal,
+/// control characters, and symlink escapes).
+pub fn validate_plugin_executable(
+    install_dir: &Path,
+    executable: &str,
+) -> Result<PathBuf, OcrError> {
+    let trimmed = executable.trim();
+    if trimmed.is_empty() || trimmed != executable || executable.contains('\0') {
+        return Err(OcrError::PluginInvalid(
+            "plugin executable path must be a non-empty relative path".to_owned(),
+        ));
+    }
+
+    let bytes = executable.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if Path::new(executable).is_absolute()
+        || executable.starts_with('/')
+        || executable.starts_with('\\')
+        || has_drive_prefix
+        || executable.contains(':')
+    {
+        return Err(OcrError::PluginInvalid(format!(
+            "plugin executable must not be absolute or include a drive prefix: {executable}"
+        )));
+    }
+
+    let mut normalized = PathBuf::new();
+    let mut segment_count = 0usize;
+    for segment in executable.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(OcrError::PluginInvalid(format!(
+                "plugin executable contains forbidden path segment: {executable}"
+            )));
+        }
+        normalized.push(segment);
+        segment_count += 1;
+    }
+
+    if segment_count == 0 {
+        return Err(OcrError::PluginInvalid(
+            "plugin executable path must not be empty".to_owned(),
+        ));
+    }
+
+    let mut component_count = 0usize;
+    for component in normalized.components() {
+        match component {
+            Component::Normal(_) => component_count += 1,
+            _ => {
+                return Err(OcrError::PluginInvalid(format!(
+                    "plugin executable contains non-normal path component: {executable}"
+                )));
+            }
+        }
+    }
+
+    if component_count == 0 {
+        return Err(OcrError::PluginInvalid(
+            "plugin executable path contains no normal components".to_owned(),
+        ));
+    }
+
+    let resolved = install_dir.join(&normalized);
+    if !resolved.starts_with(install_dir) {
+        return Err(OcrError::PluginInvalid(format!(
+            "plugin executable escapes install directory: {executable}"
+        )));
+    }
+
+    if install_dir.exists()
+        && resolved.exists()
+        && let (Ok(canon_dir), Ok(canon_exe)) =
+            (fs::canonicalize(install_dir), fs::canonicalize(&resolved))
+        && !canon_exe.starts_with(&canon_dir)
+    {
+        return Err(OcrError::PluginInvalid(format!(
+            "plugin executable symlink escapes install directory: {executable}"
+        )));
+    }
+
+    Ok(resolved)
+}
+
+enum WorkerLineEvent {
+    Line(String),
+    Eof,
+    IoError(String),
+}
+
 struct WarmWorker {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: Receiver<WorkerLineEvent>,
     last_used: Instant,
     next_id: u64,
 }
@@ -54,20 +154,75 @@ impl Drop for WarmWorker {
     }
 }
 
+fn spawn_stdout_reader(stdout: ChildStdout) -> Result<Receiver<WorkerLineEvent>, OcrError> {
+    let (tx, rx) = mpsc::sync_channel::<WorkerLineEvent>(WORKER_STDOUT_CHANNEL_BOUND);
+    thread::Builder::new()
+        .name("clipboardx-ocr-stdout".to_owned())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(WorkerLineEvent::Eof);
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(WorkerLineEvent::Line(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(WorkerLineEvent::IoError(err.to_string()));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|err| OcrError::Unavailable(format!("spawn OCR stdout reader failed: {err}")))?;
+    Ok(rx)
+}
+
+fn recv_line_before(
+    rx: &Receiver<WorkerLineEvent>,
+    deadline: Instant,
+) -> Result<WorkerLineEvent, OcrError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(event) => Ok(event),
+        Err(RecvTimeoutError::Timeout) => {
+            Err(OcrError::Inference("OCR worker timed out".to_owned()))
+        }
+        Err(RecvTimeoutError::Disconnected) => Ok(WorkerLineEvent::Eof),
+    }
+}
+
 struct TempPngGuard {
     path: PathBuf,
 }
 
 impl TempPngGuard {
     fn write_bytes(bytes: &[u8]) -> Result<Self, OcrError> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let seq = TEMP_PNG_SEQ.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("clipboardx_ocr_{}_{nonce}.png", std::process::id()));
-        fs::write(&path, bytes)
-            .map_err(|err| OcrError::Inference(format!("write temp OCR image failed: {err}")))?;
+            std::env::temp_dir().join(format!("clipboardx_ocr_{}_{seq}.png", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&path)
+            .map_err(|err| OcrError::Inference(format!("create temp OCR image failed: {err}")))?;
+        if let Err(err) = file.write_all(bytes) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(OcrError::Inference(format!(
+                "write temp OCR image failed: {err}"
+            )));
+        }
         Ok(Self { path })
     }
 }
@@ -82,20 +237,31 @@ impl Drop for TempPngGuard {
 /// with a warm worker pool and automatic 60-second idle reclamation.
 pub struct JsonRpcOcrProvider {
     manifest: OcrPluginManifest,
-    executable_path: PathBuf,
     working_dir: PathBuf,
     worker: Mutex<Option<WarmWorker>>,
+    ready_timeout: Duration,
+    rpc_timeout: Duration,
+    rapidocr_timeout: Duration,
 }
 
 impl JsonRpcOcrProvider {
     pub fn new(manifest: OcrPluginManifest, install_dir: PathBuf) -> Self {
-        let executable_path = install_dir.join(&manifest.executable);
         Self {
             manifest,
-            executable_path,
             working_dir: install_dir,
             worker: Mutex::new(None),
+            ready_timeout: DEFAULT_RAPIDOCR_READY_TIMEOUT,
+            rpc_timeout: DEFAULT_RPC_REQUEST_TIMEOUT,
+            rapidocr_timeout: DEFAULT_RAPIDOCR_REQUEST_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(mut self, ready_timeout: Duration, request_timeout: Duration) -> Self {
+        self.ready_timeout = ready_timeout;
+        self.rpc_timeout = request_timeout;
+        self.rapidocr_timeout = request_timeout;
+        self
     }
 
     /// Reaps the warm worker subprocess if it has been idle longer than `max_idle`.
@@ -109,14 +275,16 @@ impl JsonRpcOcrProvider {
     }
 
     fn spawn_worker(&self) -> Result<WarmWorker, OcrError> {
-        if !self.executable_path.exists() {
+        let executable_path =
+            validate_plugin_executable(&self.working_dir, &self.manifest.executable)?;
+        if !executable_path.exists() {
             return Err(OcrError::Unavailable(format!(
                 "OCR plugin binary not found: {}",
-                self.executable_path.display()
+                executable_path.display()
             )));
         }
 
-        let mut cmd = Command::new(&self.executable_path);
+        let mut cmd = Command::new(&executable_path);
         cmd.args(&self.manifest.args)
             .current_dir(&self.working_dir)
             .stdin(Stdio::piped())
@@ -141,18 +309,28 @@ impl JsonRpcOcrProvider {
             .take()
             .ok_or_else(|| OcrError::Unavailable("plugin stdout pipe missing".to_owned()))?;
 
-        let mut reader = BufReader::new(stdout);
-        if self.manifest.protocol == OcrPluginProtocol::RapidOcrJson {
-            wait_for_rapidocr_ready(&mut reader)?;
-        }
+        let stdout_rx = match spawn_stdout_reader(stdout) {
+            Ok(rx) => rx,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
 
-        Ok(WarmWorker {
+        let worker = WarmWorker {
             child,
             stdin: BufWriter::new(stdin),
-            stdout: reader,
+            stdout_rx,
             last_used: Instant::now(),
             next_id: 1,
-        })
+        };
+
+        if self.manifest.protocol == OcrPluginProtocol::RapidOcrJson {
+            wait_for_rapidocr_ready(&worker.stdout_rx, self.ready_timeout)?;
+        }
+
+        Ok(worker)
     }
 }
 
@@ -166,7 +344,8 @@ impl OcrProvider for JsonRpcOcrProvider {
     }
 
     fn is_available(&self) -> bool {
-        self.executable_path.exists()
+        validate_plugin_executable(&self.working_dir, &self.manifest.executable)
+            .is_ok_and(|path| path.exists())
     }
 
     fn recognize_png(
@@ -212,16 +391,25 @@ impl OcrProvider for JsonRpcOcrProvider {
             match self.manifest.protocol {
                 OcrPluginProtocol::JsonRpc => {
                     let temp_png = TempPngGuard::write_bytes(png_bytes)?;
-                    send_rpc_request(worker, &self.manifest.id, &temp_png.path, &langs)
+                    send_rpc_request(
+                        worker,
+                        &self.manifest.id,
+                        &temp_png.path,
+                        &langs,
+                        self.rpc_timeout,
+                    )
                 }
-                OcrPluginProtocol::RapidOcrJson => {
-                    send_rapidocr_json_request(worker, &self.manifest.id, png_bytes)
-                }
+                OcrPluginProtocol::RapidOcrJson => send_rapidocr_json_request(
+                    worker,
+                    &self.manifest.id,
+                    png_bytes,
+                    self.rapidocr_timeout,
+                ),
             }
         };
 
         if rpc_res.is_err() {
-            // Drop potentially wedged worker so the next request spawns a fresh subprocess.
+            // Drop potentially wedged worker so `Drop` kills/waits it and next call starts fresh.
             *guard = None;
         }
         rpc_res
@@ -231,8 +419,9 @@ impl OcrProvider for JsonRpcOcrProvider {
 fn send_rpc_request(
     worker: &mut WarmWorker,
     plugin_id: &str,
-    image_path: &std::path::Path,
+    image_path: &Path,
     langs: &[&str],
+    timeout: Duration,
 ) -> Result<OcrOutput, OcrError> {
     let req_id = worker.next_id;
     worker.next_id = req_id.saturating_add(1);
@@ -256,11 +445,19 @@ fn send_rpc_request(
         .and_then(|()| worker.stdin.flush())
         .map_err(|err| OcrError::Inference(format!("write RPC request failed: {err}")))?;
 
-    let mut resp_line = String::new();
-    worker
-        .stdout
-        .read_line(&mut resp_line)
-        .map_err(|err| OcrError::Inference(format!("read RPC response failed: {err}")))?;
+    let deadline = Instant::now() + timeout;
+    let resp_line = match recv_line_before(&worker.stdout_rx, deadline)? {
+        WorkerLineEvent::Line(text) => text,
+        WorkerLineEvent::Eof => {
+            return Err(OcrError::Inference("OCR worker returned EOF".to_owned()));
+        }
+        WorkerLineEvent::IoError(err) => {
+            return Err(OcrError::Inference(format!(
+                "read RPC response failed: {err}"
+            )));
+        }
+    };
+
     if resp_line.trim().is_empty() {
         return Err(OcrError::Inference("OCR worker returned EOF".to_owned()));
     }
@@ -293,20 +490,29 @@ fn send_rpc_request(
     })
 }
 
-/// Drains startup banner lines from `RapidOCR-json` until the engine signals readiness.
-fn wait_for_rapidocr_ready(stdout: &mut BufReader<ChildStdout>) -> Result<(), OcrError> {
+/// Drains startup banner lines from `RapidOCR-json` until the engine signals readiness
+/// or the bounded startup timeout expires.
+fn wait_for_rapidocr_ready(
+    stdout_rx: &Receiver<WorkerLineEvent>,
+    timeout: Duration,
+) -> Result<(), OcrError> {
+    let deadline = Instant::now() + timeout;
     let mut banner_lines = Vec::new();
     for _ in 0..64 {
-        let mut line = String::new();
-        let n = stdout
-            .read_line(&mut line)
-            .map_err(|err| OcrError::Unavailable(format!("read RapidOCR init failed: {err}")))?;
-        if n == 0 {
-            let detail = banner_lines.join(" | ");
-            return Err(OcrError::Unavailable(format!(
-                "RapidOCR exited before ready: {detail}"
-            )));
-        }
+        let line = match recv_line_before(stdout_rx, deadline)? {
+            WorkerLineEvent::Line(text) => text,
+            WorkerLineEvent::Eof => {
+                let detail = banner_lines.join(" | ");
+                return Err(OcrError::Unavailable(format!(
+                    "RapidOCR exited before ready: {detail}"
+                )));
+            }
+            WorkerLineEvent::IoError(err) => {
+                return Err(OcrError::Unavailable(format!(
+                    "read RapidOCR init failed: {err}"
+                )));
+            }
+        };
         let trimmed = line.trim();
         if trimmed.contains("OCR init completed") {
             return Ok(());
@@ -326,6 +532,7 @@ fn send_rapidocr_json_request(
     worker: &mut WarmWorker,
     plugin_id: &str,
     png_bytes: &[u8],
+    timeout: Duration,
 ) -> Result<OcrOutput, OcrError> {
     let b64 = encode_base64_standard(png_bytes);
     let payload = json!({ "image_base64": b64 });
@@ -339,18 +546,22 @@ fn send_rapidocr_json_request(
         .and_then(|()| worker.stdin.flush())
         .map_err(|err| OcrError::Inference(format!("write RapidOCR request failed: {err}")))?;
 
+    let deadline = Instant::now() + timeout;
     let mut resp_line = String::new();
     for _ in 0..16 {
-        resp_line.clear();
-        let n = worker
-            .stdout
-            .read_line(&mut resp_line)
-            .map_err(|err| OcrError::Inference(format!("read RapidOCR response failed: {err}")))?;
-        if n == 0 {
-            return Err(OcrError::Inference(
-                "RapidOCR worker returned EOF".to_owned(),
-            ));
-        }
+        resp_line = match recv_line_before(&worker.stdout_rx, deadline)? {
+            WorkerLineEvent::Line(text) => text,
+            WorkerLineEvent::Eof => {
+                return Err(OcrError::Inference(
+                    "RapidOCR worker returned EOF".to_owned(),
+                ));
+            }
+            WorkerLineEvent::IoError(err) => {
+                return Err(OcrError::Inference(format!(
+                    "read RapidOCR response failed: {err}"
+                )));
+            }
+        };
         if resp_line.trim_start().starts_with('{') {
             break;
         }
@@ -436,11 +647,102 @@ fn encode_base64_standard(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn json_rpc_provider_reuses_warm_worker_and_reclaims_idle() {
-        let dir = std::env::temp_dir().join(format!("clipboardx_rpc_test_{}", std::process::id()));
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn make_test_dir(prefix: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         assert!(fs::create_dir_all(&dir).is_ok());
+        dir
+    }
+
+    #[cfg(unix)]
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(fs::set_permissions(path, fs::Permissions::from_mode(0o755)).is_ok());
+    }
+
+    #[test]
+    fn validate_plugin_executable_blocks_absolute_and_traversal_paths() {
+        let base = make_test_dir("clipboardx_validate_exe");
+        assert!(validate_plugin_executable(&base, "RapidOCR-json.exe").is_ok());
+        assert!(validate_plugin_executable(&base, "bin/runner.exe").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            " runner.exe ",
+            "/bin/sh",
+            "\\Windows\\System32\\cmd.exe",
+            "C:\\Windows\\System32\\cmd.exe",
+            "C:cmd.exe",
+            "../escape.exe",
+            "..\\escape.exe",
+            "bin/../../escape.exe",
+            "./runner.exe",
+            "bin/./runner.exe",
+            "runner\0.exe",
+            "bin//runner.exe",
+        ] {
+            assert!(
+                validate_plugin_executable(&base, bad).is_err(),
+                "expected invalid executable path to be rejected: {bad:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn json_rpc_provider_rejects_escaped_executable_path() {
+        let dir = make_test_dir("clipboardx_rpc_escape");
+        let manifest = OcrPluginManifest {
+            id: "evil.rpc".to_owned(),
+            name: "Evil".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: "Escape test".to_owned(),
+            executable: "../outside.exe".to_owned(),
+            args: Vec::new(),
+            languages: vec!["en".to_owned()],
+            protocol: OcrPluginProtocol::JsonRpc,
+        };
+        let provider = JsonRpcOcrProvider::new(manifest, dir.clone());
+        assert!(!provider.is_available());
+        let err = provider.recognize_png(b"fake-png", None);
+        assert!(matches!(err, Err(OcrError::PluginInvalid(_))));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_png_guard_generates_unique_paths_and_cleans_up() {
+        let g1 = TempPngGuard::write_bytes(b"png-1");
+        let g2 = TempPngGuard::write_bytes(b"png-2");
+        assert!(g1.is_ok());
+        assert!(g2.is_ok());
+        if let (Ok(g1), Ok(g2)) = (g1, g2) {
+            assert_ne!(g1.path, g2.path);
+            let p1 = g1.path.clone();
+            let p2 = g2.path.clone();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&p1)
+                    .ok()
+                    .map(|m| m.permissions().mode() & 0o777);
+                assert_eq!(mode, Some(0o600));
+            }
+            drop(g1);
+            drop(g2);
+            assert!(!p1.exists());
+            assert!(!p2.exists());
+        }
+    }
+
+    #[test]
+    fn json_rpc_provider_reuses_warm_worker_and_reclaims_idle() {
+        let dir = make_test_dir("clipboardx_rpc_test");
 
         #[cfg(target_os = "windows")]
         let (exe_name, args) = {
@@ -455,7 +757,8 @@ mod tests {
             let script = dir.join("mock_ocr.sh");
             let code = "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(echo \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  echo \"{\\\"id\\\":$id,\\\"result\\\":{\\\"text\\\":\\\"hello-ocr-$id\\\"}}\"\ndone\n";
             assert!(fs::write(&script, code).is_ok());
-            ("/bin/sh".to_owned(), vec!["mock_ocr.sh".to_owned()])
+            make_executable(&script);
+            ("mock_ocr.sh".to_owned(), Vec::new())
         };
 
         let manifest = OcrPluginManifest {
@@ -470,7 +773,6 @@ mod tests {
         };
 
         let provider = JsonRpcOcrProvider::new(manifest, dir.clone());
-        #[cfg(target_os = "windows")]
         assert!(provider.is_available());
 
         let first = provider.recognize_png(b"fake-png", Some("en"));
@@ -499,10 +801,7 @@ mod tests {
 
     #[test]
     fn rapidocr_json_provider_parses_init_banner_and_codes() {
-        let dir =
-            std::env::temp_dir().join(format!("clipboardx_rapid_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        assert!(fs::create_dir_all(&dir).is_ok());
+        let dir = make_test_dir("clipboardx_rapid_test");
 
         #[cfg(target_os = "windows")]
         let (exe_name, args) = {
@@ -517,7 +816,8 @@ mod tests {
             let script = dir.join("mock_rapid.sh");
             let code = "#!/bin/sh\necho 'OCR init completed.'\nn=0\nwhile IFS= read -r line; do\n  n=$((n+1))\n  if [ \"$n\" -eq 1 ]; then\n    echo '{\"code\":100,\"data\":[{\"text\":\"line-one\"},{\"text\":\"line-two\"}]}'\n  else\n    echo '{\"code\":101,\"data\":\"No text found\"}'\n  fi\ndone\n";
             assert!(fs::write(&script, code).is_ok());
-            ("/bin/sh".to_owned(), vec!["mock_rapid.sh".to_owned()])
+            make_executable(&script);
+            ("mock_rapid.sh".to_owned(), Vec::new())
         };
 
         let manifest = OcrPluginManifest {
@@ -540,6 +840,165 @@ mod tests {
 
         let empty = provider.recognize_png(b"fake-png", None);
         assert_eq!(empty.as_ref().ok().map(|o| o.full_text.as_str()), Some(""));
+
+        drop(provider);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_rpc_worker_timeout_reaps_wedged_child_and_releases_lock() {
+        let dir = make_test_dir("clipboardx_rpc_timeout");
+
+        #[cfg(target_os = "windows")]
+        let exe_name = {
+            let script = dir.join("hang_ocr.cmd");
+            let code = "@echo off\r\nset /p _first=\r\nset /p _second=\r\n";
+            assert!(fs::write(&script, code).is_ok());
+            "hang_ocr.cmd".to_owned()
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let exe_name = {
+            let script = dir.join("hang_ocr.sh");
+            let code = "#!/bin/sh\nsleep 30\n";
+            assert!(fs::write(&script, code).is_ok());
+            make_executable(&script);
+            "hang_ocr.sh".to_owned()
+        };
+
+        let manifest = OcrPluginManifest {
+            id: "hang.rpc.ocr".to_owned(),
+            name: "Hang RPC".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: "Timeout test".to_owned(),
+            executable: exe_name,
+            args: Vec::new(),
+            languages: vec!["en".to_owned()],
+            protocol: OcrPluginProtocol::JsonRpc,
+        };
+
+        let provider = JsonRpcOcrProvider::new(manifest, dir.clone())
+            .with_timeouts(Duration::from_millis(300), Duration::from_millis(300));
+
+        let started = Instant::now();
+        let res = provider.recognize_png(b"fake-png", None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed-out worker blocked longer than expected: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(res, Err(OcrError::Inference(ref msg)) if msg == "OCR worker timed out"),
+            "unexpected timeout result: {res:?}"
+        );
+        // Mutex must be unlocked and wedged worker cleared.
+        let cleared = provider.worker.lock().ok().is_some_and(|g| g.is_none());
+        assert!(cleared);
+
+        drop(provider);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rapidocr_init_timeout_reaps_child_without_deadlock() {
+        let dir = make_test_dir("clipboardx_rapid_timeout");
+
+        #[cfg(target_os = "windows")]
+        let exe_name = {
+            let script = dir.join("hang_rapid.cmd");
+            let code = "@echo off\r\nset /p _wait=\r\n";
+            assert!(fs::write(&script, code).is_ok());
+            "hang_rapid.cmd".to_owned()
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let exe_name = {
+            let script = dir.join("hang_rapid.sh");
+            let code = "#!/bin/sh\nsleep 30\n";
+            assert!(fs::write(&script, code).is_ok());
+            make_executable(&script);
+            "hang_rapid.sh".to_owned()
+        };
+
+        let manifest = OcrPluginManifest {
+            id: "hang.rapid.ocr".to_owned(),
+            name: "Hang Rapid".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: "Init timeout test".to_owned(),
+            executable: exe_name,
+            args: Vec::new(),
+            languages: vec!["zh".to_owned()],
+            protocol: OcrPluginProtocol::RapidOcrJson,
+        };
+
+        let provider = JsonRpcOcrProvider::new(manifest, dir.clone())
+            .with_timeouts(Duration::from_millis(300), Duration::from_millis(300));
+
+        let started = Instant::now();
+        let res = provider.recognize_png(b"fake-png", None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "RapidOCR init timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(res, Err(OcrError::Inference(ref msg)) if msg == "OCR worker timed out"),
+            "unexpected init timeout result: {res:?}"
+        );
+
+        drop(provider);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rapidocr_request_timeout_reaps_wedged_child_after_ready() {
+        let dir = make_test_dir("clipboardx_rapid_req_timeout");
+
+        #[cfg(target_os = "windows")]
+        let exe_name = {
+            let script = dir.join("hang_rapid_req.cmd");
+            let code =
+                "@echo off\r\necho OCR init completed.\r\nset /p _req=\r\nset /p _stall=\r\n";
+            assert!(fs::write(&script, code).is_ok());
+            "hang_rapid_req.cmd".to_owned()
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let exe_name = {
+            let script = dir.join("hang_rapid_req.sh");
+            let code = "#!/bin/sh\necho 'OCR init completed.'\nIFS= read -r _req\nsleep 30\n";
+            assert!(fs::write(&script, code).is_ok());
+            make_executable(&script);
+            "hang_rapid_req.sh".to_owned()
+        };
+
+        let manifest = OcrPluginManifest {
+            id: "hang.rapid.req".to_owned(),
+            name: "Hang Rapid Req".to_owned(),
+            version: "0.2.0".to_owned(),
+            description: "Request timeout test".to_owned(),
+            executable: exe_name,
+            args: Vec::new(),
+            languages: vec!["zh".to_owned()],
+            protocol: OcrPluginProtocol::RapidOcrJson,
+        };
+
+        let provider = JsonRpcOcrProvider::new(manifest, dir.clone())
+            .with_timeouts(Duration::from_secs(3), Duration::from_millis(300));
+
+        let started = Instant::now();
+        let res = provider.recognize_png(b"fake-png", None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "RapidOCR request timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(res, Err(OcrError::Inference(ref msg)) if msg == "OCR worker timed out"),
+            "unexpected request timeout result: {res:?}"
+        );
+        let cleared = provider.worker.lock().ok().is_some_and(|g| g.is_none());
+        assert!(cleared);
 
         drop(provider);
         let _ = fs::remove_dir_all(&dir);
