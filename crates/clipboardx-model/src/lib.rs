@@ -6,6 +6,7 @@
 //! pixel layout constants, shortcut actions, application settings, standardized
 //! domain errors, and multi-backend port traits.
 
+pub mod capabilities;
 pub mod clip;
 pub mod error;
 pub mod interaction;
@@ -14,6 +15,7 @@ pub mod settings;
 pub mod shortcuts;
 pub mod theme;
 
+pub use capabilities::*;
 pub use clip::*;
 pub use error::*;
 pub use interaction::*;
