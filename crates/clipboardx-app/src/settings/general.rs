@@ -180,11 +180,10 @@ impl SettingsView {
                         .line_height(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_secondary)
-                        .child(if cfg!(target_os = "macos") {
-                            "Cmd + T"
-                        } else {
-                            "Ctrl + T"
-                        })
+                        .child(format!(
+                            "{} + T",
+                            crate::shell::policy::primary_shortcut_modifier_label()
+                        ))
                         .into_any_element(),
                 ),
                 palette,
@@ -280,6 +279,18 @@ impl SettingsView {
                         .child(t!("settings.general.hotkey_system_hook_active").to_string()),
                 )
             })
+            .when(
+                self.cached_capabilities.requires_wayland_toggle_binding(),
+                |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.0))
+                            .line_height(px(13.5))
+                            .text_color(palette.accent_amber)
+                            .child(t!("settings.general.wayland_toggle_hint").to_string()),
+                    )
+                },
+            )
             .into_any_element()
     }
 

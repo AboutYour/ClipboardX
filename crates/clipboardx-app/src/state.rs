@@ -14,26 +14,24 @@ use clipboardx_core::{
 };
 use clipboardx_model::{
     AppConfig, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardXError,
-    ForegroundWindowToken, HotkeyEventKind, PasteActionMode, PlatformBridge, SecretStore,
-    UpdateClient, UpdateReleaseInfo, VaultEntry,
+    ForegroundWindowToken, HotkeyEventKind, PasteActionMode, PlatformBridge, PlatformCapabilities,
+    SecretStore, SelfUpdateStrategy, UpdateClient, UpdateReleaseInfo, VaultEntry,
 };
 use clipboardx_ocr::{
     InstalledOcrPlugin, OcrPluginManager, native_provider, resolve_active_provider,
 };
 use clipboardx_platform::clipboard::ClipboardWatcherHandle;
-use clipboardx_platform::ffi::query_active_window_info;
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
-    AutofillAction, CaptureGate, DesktopPlatformBridge, DesktopSessionDiagnostics, HotkeyService,
-    HotkeyTriggerStateMachine, SelfWriteSuppressor, TrayAction, TrayService,
-    cleanup_stale_temp_drag_pngs, collect_session_diagnostics, execute_account_autofill,
-    load_image_file_as_png_bytes, single_image_file_path_from_payload, start_clipboard_watcher,
-    sync_launch_at_startup,
+    AutofillAction, CaptureGate, DesktopPlatformBridge, HotkeyService, HotkeyTriggerStateMachine,
+    SelfWriteSuppressor, TrayAction, TrayService, cleanup_stale_temp_drag_pngs,
+    execute_account_autofill, load_image_file_as_png_bytes, query_active_window_info,
+    single_image_file_path_from_payload, start_clipboard_watcher, sync_launch_at_startup,
 };
 use clipboardx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore, crypto::CryptoKeys};
 use clipboardx_updater::{
-    GitHubUpdateClient, StagedUpdate, apply_atomic_binary_replacement, can_self_update_directory,
-    cleanup_stale_backup, current_platform_key, download_and_verify_release,
+    GitHubUpdateClient, StagedUpdate, UpdateApplyOutcome, current_platform_key,
+    detect_self_update_strategy, download_and_verify_release,
 };
 use gpui_kit::{Image, ImageFormat};
 use rust_i18n::t;
@@ -45,6 +43,7 @@ pub enum UiEvent {
     ConfigUpdated,
     UpdateStateChanged,
     ActivateExistingInstance,
+    TogglePanelFromCli,
 }
 
 /// Identifies one of the three configurable global shortcut bindings.
@@ -124,6 +123,10 @@ impl StorageBreakdown {
 const MAX_SHARED_IMAGE_CACHE: usize = 24;
 /// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`16 MiB`).
 pub const MAX_SHARED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Strict entry cap for the dedicated full-resolution main preview image cache.
+pub const MAX_FULL_IMAGE_CACHE: usize = 3;
+/// Upper bound on decoded RGBA texture + encoded byte budget for full-resolution preview images (`24 MiB`).
+pub const MAX_FULL_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 
 /// Reads width & height directly from a PNG IHDR chunk header with zero external dependencies.
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -313,6 +316,7 @@ pub struct AppRuntime {
     pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
     pub last_foreground_app: Mutex<Option<String>>,
     image_cache: RefCell<BoundedImageLruCache>,
+    full_image_cache: RefCell<BoundedImageLruCache>,
     evicted_gpu_images: RefCell<Vec<Arc<Image>>>,
     _watcher: Mutex<Option<ClipboardWatcherHandle>>,
     ui_rx: Mutex<Receiver<UiEvent>>,
@@ -329,9 +333,6 @@ impl AppRuntime {
         let paths = AppPaths::resolve_default()?;
         ensure_runtime_dirs(&paths)?;
 
-        if let Ok(current_exe) = std::env::current_exe() {
-            cleanup_stale_backup(&current_exe);
-        }
         let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
 
         let config_store = ConfigStore::new(paths.config_path.clone());
@@ -488,6 +489,10 @@ impl AppRuntime {
                 MAX_SHARED_IMAGE_CACHE,
                 MAX_SHARED_IMAGE_BYTES,
             )),
+            full_image_cache: RefCell::new(BoundedImageLruCache::new(
+                MAX_FULL_IMAGE_CACHE,
+                MAX_FULL_IMAGE_BYTES,
+            )),
             evicted_gpu_images: RefCell::new(Vec::new()),
             _watcher: Mutex::new(watcher),
             ui_rx: Mutex::new(ui_rx),
@@ -554,8 +559,20 @@ impl AppRuntime {
         self.image_cache.borrow_mut().get(id)
     }
 
+    /// Returns an already loaded full-resolution preview image from the dedicated preview LRU.
+    pub fn cached_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
+        self.full_image_cache.borrow_mut().get(id)
+    }
+
     fn insert_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
         let evicted = self.image_cache.borrow_mut().insert(id, entry);
+        if !evicted.is_empty() {
+            self.evicted_gpu_images.borrow_mut().extend(evicted);
+        }
+    }
+
+    fn insert_full_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
+        let evicted = self.full_image_cache.borrow_mut().insert(id, entry);
         if !evicted.is_empty() {
             self.evicted_gpu_images.borrow_mut().extend(evicted);
         }
@@ -579,10 +596,17 @@ impl AppRuntime {
         }
     }
 
-    /// Evicts all cached thumbnail handles (plus any pending evicted handles) during idle standby
-    /// and shrinks backing storage.
+    /// Evicts all cached full-resolution preview handles (e.g. when hiding the panel or entering
+    /// standby) so large decoded bitmaps never stay resident in RAM/VRAM.
+    pub fn drain_full_image_cache(&self) -> Vec<Arc<Image>> {
+        self.full_image_cache.borrow_mut().drain()
+    }
+
+    /// Evicts all cached thumbnail & full-preview handles (plus any pending evicted handles)
+    /// during idle standby and shrinks backing storage.
     pub fn drain_image_cache(&self) -> Vec<Arc<Image>> {
         let mut drained = self.image_cache.borrow_mut().drain();
+        drained.extend(self.full_image_cache.borrow_mut().drain());
         let mut pending = self.evicted_gpu_images.borrow_mut();
         drained.append(&mut pending);
         pending.shrink_to_fit();
@@ -664,6 +688,45 @@ impl AppRuntime {
             estimated_bytes,
         };
         self.insert_image_cache(id, entry.clone());
+        Some(entry)
+    }
+
+    /// Resolves a cached or freshly decrypted full-resolution `CachedImageThumb` for the main
+    /// preview canvas and desktop stickers, preferring the original encrypted `blob_ref` payload
+    /// and falling back to `thumb_ref` only when the full blob is unavailable.
+    pub fn get_or_load_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
+        if let Some(hit) = self.cached_image_full(id) {
+            return Some(hit);
+        }
+        let item = self.service.get_item(id).ok()?;
+        if item.summary.kind != ClipKind::Image {
+            return None;
+        }
+        let meta: serde_json::Value =
+            serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
+        let mut orig_w = meta["width"].as_u64().unwrap_or(0) as u32;
+        let mut orig_h = meta["height"].as_u64().unwrap_or(0) as u32;
+
+        let blobs = self.service.store().blobs();
+        let bytes = resolve_full_image_bytes(
+            item.blob_ref.as_deref(),
+            item.summary.thumb_ref.as_deref(),
+            |hash| blobs.get_image_png_bytes(hash).ok(),
+        )?;
+        if (orig_w == 0 || orig_h == 0)
+            && let Some((pw, ph)) = png_dimensions(&bytes)
+        {
+            orig_w = pw;
+            orig_h = ph;
+        }
+        let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
+        let entry = CachedImageThumb {
+            image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+            orig_w,
+            orig_h,
+            estimated_bytes,
+        };
+        self.insert_full_image_cache(id, entry.clone());
         Some(entry)
     }
 
@@ -939,7 +1002,7 @@ impl AppRuntime {
 
         let should_auto_paste = !copy_only
             && cfg.paste_mode == PasteActionMode::AutoPaste
-            && !self.platform.is_restricted_wayland();
+            && self.capabilities().auto_paste;
 
         if should_auto_paste {
             // Copy rather than `.take()` so pinned windows can auto-paste multiple items in a row
@@ -961,7 +1024,7 @@ impl AppRuntime {
         }
         let cfg = self.snapshot_config();
         let should_auto_paste =
-            cfg.paste_mode == PasteActionMode::AutoPaste && !self.platform.is_restricted_wayland();
+            cfg.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste;
         if should_auto_paste {
             let token = self.current_foreground_target();
             spawn_restore_and_paste(Arc::clone(&self.platform), token, "raw text auto-paste");
@@ -1232,7 +1295,7 @@ impl AppRuntime {
 
     /// Returns whether one-click RapidOCR download is supported on this platform/environment.
     pub fn supports_automatic_rapidocr_download(&self) -> bool {
-        cfg!(target_os = "windows")
+        self.capabilities().os_kind().is_windows()
             || std::env::var("CLIPBOARDX_RAPIDOCR_MANIFEST_URL")
                 .is_ok_and(|url| !url.trim().is_empty())
     }
@@ -1355,14 +1418,14 @@ impl AppRuntime {
             .ok();
     }
 
-    pub fn session_diagnostics(&self) -> DesktopSessionDiagnostics {
-        collect_session_diagnostics()
+    /// Probes the live desktop capability matrix for the active OS session.
+    pub fn capabilities(&self) -> PlatformCapabilities {
+        self.platform.capabilities()
     }
 
-    pub fn can_self_update(&self) -> bool {
-        std::env::current_exe()
-            .map(|p| can_self_update_directory(&p))
-            .unwrap_or(false)
+    /// Detects the active cross-platform self-update strategy for the running executable.
+    pub fn self_update_strategy(&self) -> SelfUpdateStrategy {
+        detect_self_update_strategy()
     }
 
     pub fn update_status(&self) -> UpdateStatus {
@@ -1465,34 +1528,23 @@ impl AppRuntime {
             .ok();
     }
 
-    pub fn apply_staged_update(&self) -> Result<bool, ClipboardXError> {
+    pub fn apply_staged_update(&self) -> Result<UpdateApplyOutcome, ClipboardXError> {
         let (version, staged) = match self.update_status() {
             UpdateStatus::ReadyToRestart { info, staged } => (info.version, staged),
-            _ => return Ok(false),
+            _ => return Ok(UpdateApplyOutcome::AppliedManualRestartRequired),
         };
 
-        let target = std::env::current_exe().map_err(|err| {
-            ClipboardXError::Updater(clipboardx_model::UpdaterError::Install(err.to_string()))
-        })?;
-        let result = match staged {
-            StagedUpdate::Executable(binary) => apply_atomic_binary_replacement(&binary, &target)
-                .map(|_| std::process::Command::new(&target).spawn().is_ok()),
-            #[cfg(target_os = "macos")]
-            StagedUpdate::MacAppBundle(bundle) => crate::macos_update::handoff(
-                &target,
-                bundle.path(),
-                &version,
-                self.snapshot_config().locale.code(),
-            )
-            .map(|()| true),
-        };
-        match result {
-            Ok(relaunched) => {
-                if let Ok(mut s) = self.update_status.lock() {
+        let locale = self.snapshot_config().locale.code().to_owned();
+        let staged = staged.with_locale(locale);
+        match clipboardx_updater::apply_staged_update(staged, &self.data_dir) {
+            Ok(outcome) => {
+                if !matches!(outcome, UpdateApplyOutcome::OpenedExternalDownload { .. })
+                    && let Ok(mut s) = self.update_status.lock()
+                {
                     *s = UpdateStatus::AppliedPendingRelaunch(version);
                 }
                 self.notify_ui(UiEvent::UpdateStateChanged);
-                Ok(relaunched)
+                Ok(outcome)
             }
             Err(err) => {
                 if let Ok(mut s) = self.update_status.lock() {
@@ -1693,8 +1745,14 @@ fn spawn_background_maintenance(
                 thread::sleep(Duration::from_millis(280));
                 ticks = ticks.wrapping_add(1);
                 if wakeup_signal_path.exists() {
+                    let signal = std::fs::read_to_string(&wakeup_signal_path).unwrap_or_default();
                     let _ = std::fs::remove_file(&wakeup_signal_path);
-                    let _ = ui_tx.send(UiEvent::ActivateExistingInstance);
+                    let ev = if signal.trim().eq_ignore_ascii_case("toggle") {
+                        UiEvent::TogglePanelFromCli
+                    } else {
+                        UiEvent::ActivateExistingInstance
+                    };
+                    let _ = ui_tx.send(ev);
                     trigger_ui_wakeup(&ui_wakeup);
                 }
                 // Periodically auto-burn expired OTP codes every ~5s when enabled (`ttl > 0`).
@@ -1752,7 +1810,9 @@ fn spawn_background_ocr_worker(
                     let recognized = if let Some(png_bytes) = ocr_png_bytes {
                         let active_plugin =
                             config.lock().ok().and_then(|c| c.active_ocr_plugin.clone());
-                        if active_plugin.is_none() && cfg!(target_os = "windows") {
+                        if active_plugin.is_none()
+                            && clipboardx_platform::capabilities().os_kind().is_windows()
+                        {
                             run_isolated_native_ocr(&png_bytes)
                         } else {
                             let provider =
@@ -1815,12 +1875,7 @@ fn run_isolated_native_ocr(png_bytes: &[u8]) -> Option<String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::shell::policy::configure_background_child_command(&mut cmd);
 
     let Ok(mut child) = cmd.spawn() else {
         return fallback_in_process(png_bytes);
@@ -1878,8 +1933,8 @@ fn sync_trigger_visibility(sm: &mut HotkeyTriggerStateMachine, panel_actually_vi
     }
 }
 
-/// Restores focus to the previous external foreground window and verifies our process has yielded
-/// foreground before emitting `Ctrl+V`; degrades safely to clipboard-only copy on focus refusal.
+/// Restores focus to the previous external foreground window and verifies target ownership
+/// before emitting the native paste shortcut; degrades safely to clipboard-only copy on refusal.
 fn spawn_restore_and_paste(
     platform: Arc<DesktopPlatformBridge>,
     token: Option<ForegroundWindowToken>,
@@ -1893,36 +1948,26 @@ fn spawn_restore_and_paste(
         return;
     };
     thread::spawn(move || {
-        if let Err(err) = platform.restore_foreground_window(target) {
+        if let Err(err) = platform.restore_and_paste(target) {
             tracing::warn!(
                 action = label,
                 error = %err,
-                "foreground restore failed; degrading to clipboard-only copy"
+                "auto-paste restore/verify failed; degrading to clipboard-only copy"
             );
-            return;
-        }
-        // Poll briefly until OS foreground focus genuinely leaves ClipboardX (up to ~150ms)
-        // so Ctrl+V can never land back inside our own search box.
-        let mut yielded = false;
-        for _ in 0..10 {
-            thread::sleep(Duration::from_millis(15));
-            if !clipboardx_platform::is_own_process_foreground() {
-                yielded = true;
-                break;
-            }
-        }
-        if !yielded {
-            tracing::warn!(
-                action = label,
-                "foreground remained on ClipboardX after restore; skipping simulated paste"
-            );
-            return;
-        }
-        thread::sleep(Duration::from_millis(25));
-        if let Err(err) = platform.simulate_paste() {
-            tracing::warn!(action = label, error = %err, "auto-paste simulation failed");
         }
     });
+}
+
+/// Resolves full-resolution image bytes for the main preview canvas, prioritizing `blob_ref`
+/// and falling back to `thumb_ref` only when the full blob is absent or unreadable.
+fn resolve_full_image_bytes(
+    blob_ref: Option<&str>,
+    thumb_ref: Option<&str>,
+    mut load_blob: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    blob_ref
+        .and_then(&mut load_blob)
+        .or_else(|| thumb_ref.and_then(load_blob))
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -2080,5 +2125,75 @@ mod tests {
         );
         // Falls back to original dimensions when payload is not PNG.
         assert_eq!(estimate_image_memory_bytes(b"raw", 10, 20), 10 * 20 * 4 + 3);
+    }
+
+    #[test]
+    fn resolve_full_image_bytes_prefers_blob_ref_and_falls_back_to_thumb_ref() {
+        let mut requested = Vec::new();
+        let bytes = resolve_full_image_bytes(Some("full_hash"), Some("thumb_hash"), |hash| {
+            requested.push(hash.to_owned());
+            match hash {
+                "full_hash" => Some(b"FULL-PNG".to_vec()),
+                "thumb_hash" => Some(b"THUMB-PNG".to_vec()),
+                _ => None,
+            }
+        });
+        assert_eq!(bytes.as_deref(), Some(b"FULL-PNG".as_slice()));
+        assert_eq!(requested, vec!["full_hash".to_owned()]);
+
+        // When blob_ref read fails, seamlessly falls back to thumb_ref.
+        let mut fallback_requested = Vec::new();
+        let fallback = resolve_full_image_bytes(Some("missing_full"), Some("thumb_hash"), |hash| {
+            fallback_requested.push(hash.to_owned());
+            (hash == "thumb_hash").then(|| b"THUMB-PNG".to_vec())
+        });
+        assert_eq!(fallback.as_deref(), Some(b"THUMB-PNG".as_slice()));
+        assert_eq!(
+            fallback_requested,
+            vec!["missing_full".to_owned(), "thumb_hash".to_owned()]
+        );
+
+        // When blob_ref is absent, loads thumb_ref directly.
+        let thumb_only = resolve_full_image_bytes(None, Some("thumb_hash"), |hash| {
+            (hash == "thumb_hash").then(|| b"THUMB-ONLY".to_vec())
+        });
+        assert_eq!(thumb_only.as_deref(), Some(b"THUMB-ONLY".as_slice()));
+    }
+
+    #[test]
+    fn full_image_cache_enforces_strict_entry_and_byte_budget() {
+        let mut cache = BoundedImageLruCache::new(MAX_FULL_IMAGE_CACHE, MAX_FULL_IMAGE_BYTES);
+        // Three 7 MiB full-resolution previews fit inside the 3-entry / 24 MiB budget.
+        assert!(
+            cache
+                .insert(ClipItemId(1), dummy_thumb(7 * 1024 * 1024))
+                .is_empty()
+        );
+        assert!(
+            cache
+                .insert(ClipItemId(2), dummy_thumb(7 * 1024 * 1024))
+                .is_empty()
+        );
+        assert!(
+            cache
+                .insert(ClipItemId(3), dummy_thumb(7 * 1024 * 1024))
+                .is_empty()
+        );
+        assert_eq!(cache.len(), MAX_FULL_IMAGE_CACHE);
+
+        // Fourth entry evicts oldest entry to honor strict entry cap.
+        let evicted = cache.insert(ClipItemId(4), dummy_thumb(7 * 1024 * 1024));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(cache.len(), MAX_FULL_IMAGE_CACHE);
+
+        // A single 32 MiB 4K screenshot evicts all prior entries so only 1 huge image stays resident.
+        let evicted_for_4k = cache.insert(ClipItemId(5), dummy_thumb(32 * 1024 * 1024));
+        assert_eq!(evicted_for_4k.len(), 3);
+        assert_eq!(cache.len(), 1);
+
+        // Hiding/standby drain releases everything immediately.
+        assert_eq!(cache.drain().len(), 1);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
     }
 }

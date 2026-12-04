@@ -259,6 +259,7 @@ settings:
     hotkey_err_reserved: "%{hotkey} is reserved by Windows security and cannot be overridden"
     hotkey_err_conflict: "Shortcut conflict or already claimed by another app (%{reason})"
     hotkey_system_hook_active: "System-level Win hotkey override active (subject to Windows UIPI on elevated apps)"
+    wayland_toggle_hint: "Wayland restricts global hotkeys; bind a compositor shortcut to `clipboardx-app --toggle`"
   appearance:
     title: "Appearance & Curated Themes"
     subtitle: "GPUI hardware rendering ensures pixel-exact parity across all OSes."

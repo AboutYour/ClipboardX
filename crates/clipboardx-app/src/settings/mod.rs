@@ -11,11 +11,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use clipboardx_core::detect_default_ditto_db_path;
-use clipboardx_model::{LayoutSpec, Locale, SettingsTab};
+use clipboardx_model::{LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab};
 use clipboardx_ocr::InstalledOcrPlugin;
 use clipboardx_platform::{
-    CapturedHotkeyEvent, DesktopSessionDiagnostics, HotkeyCaptureGuard, is_own_process_foreground,
-    is_reserved_system_hotkey, start_hotkey_capture,
+    CapturedHotkeyEvent, HotkeyCaptureGuard, is_own_process_foreground, is_reserved_system_hotkey,
+    start_hotkey_capture,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -62,8 +62,8 @@ pub struct SettingsView {
     pub(super) cached_ditto_path: Option<PathBuf>,
     pub(super) ditto_importing: bool,
     pub(super) cached_ocr_plugins: Vec<InstalledOcrPlugin>,
-    pub(super) cached_session_diag: DesktopSessionDiagnostics,
-    pub(super) cached_writable_dir: bool,
+    pub(super) cached_capabilities: PlatformCapabilities,
+    pub(super) cached_update_strategy: SelfUpdateStrategy,
     pub(super) surface_hex_input: Entity<InputState>,
     pub(super) accent_hex_input: Entity<InputState>,
     pub(super) custom_color_error: Option<String>,
@@ -160,8 +160,8 @@ impl SettingsView {
                 }
             });
 
-        let cached_session_diag = runtime.session_diagnostics();
-        let cached_writable_dir = runtime.can_self_update();
+        let cached_capabilities = runtime.capabilities();
+        let cached_update_strategy = runtime.self_update_strategy();
 
         Self {
             runtime,
@@ -189,8 +189,8 @@ impl SettingsView {
             cached_ditto_path: detect_default_ditto_db_path(),
             ditto_importing: false,
             cached_ocr_plugins: Vec::new(),
-            cached_session_diag,
-            cached_writable_dir,
+            cached_capabilities,
+            cached_update_strategy,
             surface_hex_input,
             accent_hex_input,
             custom_color_error: None,
@@ -232,7 +232,8 @@ impl SettingsView {
                 self.cached_ocr_plugins = self.runtime.list_ocr_plugins();
             }
             SettingsTab::AboutUpdates => {
-                self.cached_session_diag = self.runtime.session_diagnostics();
+                self.cached_capabilities = self.runtime.capabilities();
+                self.cached_update_strategy = self.runtime.self_update_strategy();
             }
             _ => {}
         }
@@ -800,11 +801,7 @@ fn format_recorded_hotkey(ks: &gpui_kit::Keystroke) -> RecordedHotkeyOutcome {
         parts.push("Shift".to_owned());
     }
     if ks.modifiers.platform {
-        parts.push(if cfg!(target_os = "macos") {
-            "Cmd".to_owned()
-        } else {
-            "Win".to_owned()
-        });
+        parts.push(crate::shell::policy::platform_meta_key_label().to_owned());
     }
     parts.push(canonical_key);
 

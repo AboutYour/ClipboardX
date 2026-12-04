@@ -259,6 +259,7 @@ settings:
     hotkey_err_reserved: "%{hotkey} 为 Windows 系统安全保留键，不可替换"
     hotkey_err_conflict: "快捷键冲突或已被其他软件占用（%{reason}）"
     hotkey_system_hook_active: "已按需启用系统级 Win 热键接管（前台为管理员窗口时受系统权限限制）"
+    wayland_toggle_hint: "Wayland 会话不支持全局热键，请在桌面快捷键设置中绑定 `clipboardx-app --toggle`"
   appearance:
     title: "外观与精选主题"
     subtitle: "GPUI 自绘保证 Win / macOS / Linux 三端像素级视觉一致。"

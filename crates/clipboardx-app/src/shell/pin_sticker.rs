@@ -533,14 +533,8 @@ impl PinStickerView {
             cx.stop_propagation();
             return;
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            window.start_window_move();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = (window, cx);
-        }
+        let _ = cx;
+        crate::shell::policy::start_sticker_window_drag(window);
     }
 
     /// Builds the compact zero-border interactive action bar shared by note and color stickers.

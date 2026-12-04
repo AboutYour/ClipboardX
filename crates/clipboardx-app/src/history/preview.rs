@@ -444,7 +444,15 @@ pub fn render_preview_card(
         .gap(px(10.0))
         .child(top_meta)
         .when_some(semantic_strip, |el, strip| el.child(strip))
-        .child(div().flex_1().min_h_0().overflow_hidden().child(main_body))
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(main_body),
+        )
         .child(bottom_actions)
         .into_any_element()
 }
@@ -806,27 +814,11 @@ fn render_main_section(
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
-    let image_preview = props.image_preview.clone();
-    let image_actual_size = props.image_actual_size;
     let copied_badge = props.copied_badge;
-    let native_ocr_tag = props.native_ocr_tag;
-    let ocr_engine_available = props.ocr_engine_available;
-    let ocr_running = props.ocr_running;
     let ui_scale = props.ui_scale;
     let selectable_textarea = props.selectable_textarea;
     match item.summary.kind {
-        ClipKind::Image => render_image_main(
-            item,
-            prep,
-            image_preview,
-            image_actual_size,
-            copied_badge,
-            native_ocr_tag,
-            ocr_engine_available,
-            ocr_running,
-            palette,
-            callbacks,
-        ),
+        ClipKind::Image => render_image_main(item, prep, props, palette, callbacks),
         ClipKind::Files => render_files_main(
             prep,
             copied_badge,
@@ -858,7 +850,7 @@ fn render_main_section(
             ),
             SmartSubtype::Base64 => render_base64_main(
                 prep,
-                image_preview,
+                props.image_preview.clone(),
                 copied_badge,
                 palette,
                 &callbacks.on_copy_snippet,
@@ -1271,20 +1263,50 @@ fn render_jwt_main(
         .into_any_element()
 }
 
+/// Returns the logical pixel upper bound `(max_w, max_h)` for "Fit" image preview mode so
+/// small images/icons are never upscaled past their native logical dimensions, while returning
+/// `None` when image dimensions are unavailable so the canvas falls back to unconstrained contain.
+pub(crate) fn image_fit_logical_cap(orig_w: u64, orig_h: u64) -> Option<(f32, f32)> {
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    Some(((orig_w as f32).max(1.0), (orig_h as f32).max(1.0)))
+}
+
+/// Computes the exact rendered logical dimensions of an image inside an available preview canvas
+/// `(avail_w, avail_h)` under `ObjectFit::Contain` with the native-size cap enforced.
+#[cfg(test)]
+fn compute_image_fit_rendered_size(
+    orig_w: u64,
+    orig_h: u64,
+    avail_w: f32,
+    avail_h: f32,
+) -> Option<(f32, f32)> {
+    if avail_w <= 0.0 || avail_h <= 0.0 {
+        return None;
+    }
+    let (cap_w, cap_h) = image_fit_logical_cap(orig_w, orig_h)?;
+    let box_w = avail_w.min(cap_w);
+    let box_h = avail_h.min(cap_h);
+    let scale = (box_w / cap_w).min(box_h / cap_h).min(1.0);
+    Some((cap_w * scale, cap_h * scale))
+}
+
 /// Renders the image preview canvas well and the secondary scrollable OCR card.
-#[allow(clippy::too_many_arguments)]
 fn render_image_main(
     item: &ClipItem,
     prep: &PreparedPreview,
-    image_preview: Option<Arc<Image>>,
-    actual_size: bool,
-    copied_badge: Option<&str>,
-    native_ocr_tag: &str,
-    ocr_engine_available: bool,
-    ocr_running: bool,
+    props: &PreviewRenderProps<'_>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let image_preview = props.image_preview.clone();
+    let actual_size = props.image_actual_size;
+    let copied_badge = props.copied_badge;
+    let native_ocr_tag = props.native_ocr_tag;
+    let ocr_engine_available = props.ocr_engine_available;
+    let ocr_running = props.ocr_running;
+    let ui_scale = props.ui_scale;
     let (w, h) = prep.image_dims;
     let ocr_cb = Rc::clone(&callbacks.on_run_ocr);
     let copy_ocr_cb = Rc::clone(&callbacks.on_copy_snippet);
@@ -1302,47 +1324,43 @@ fn render_image_main(
 
     div()
         .size_full()
+        .min_w_0()
+        .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        // Upper sunken image well (bg/code, r=10, spacious breathing room)
+        .gap(px(spx(ui_scale, 10.0)))
+        // Upper sunken image well (bg/code, r=10, dynamically fills available preview area)
         .child(
             div()
                 .flex_1()
-                .min_h(px(140.0))
+                .min_h(px(spx(ui_scale, 140.0)))
                 .w_full()
+                .min_w_0()
                 .rounded(px(10.0))
                 .bg(palette.bg_code)
-                .pt(px(10.0))
-                .px(px(12.0))
-                .pb(px(8.0))
+                .pt(px(spx(ui_scale, 10.0)))
+                .px(px(spx(ui_scale, 12.0)))
+                .pb(px(spx(ui_scale, 8.0)))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(spx(ui_scale, 6.0)))
                 .child(if let Some(decoded) = image_preview {
                     let mut image_el = img(ImageSource::Image(decoded)).rounded(px(7.0));
                     if !actual_size {
-                        if w > 0 && h > 0 {
-                            let max_w = 340.0_f32;
-                            let max_h = 134.0_f32;
-                            let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
-                            let draw_w = (w as f32 * scale).round().max(16.0);
-                            let draw_h = (h as f32 * scale).round().max(16.0);
-                            image_el = image_el
-                                .w(px(draw_w))
-                                .h(px(draw_h))
-                                .object_fit(ObjectFit::Contain);
-                        } else {
-                            image_el = image_el
-                                .max_w_full()
-                                .max_h(px(134.0))
-                                .object_fit(ObjectFit::Contain);
+                        image_el = image_el
+                            .min_w_0()
+                            .min_h_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Contain);
+                        if let Some((cap_w, cap_h)) = image_fit_logical_cap(w, h) {
+                            image_el = image_el.max_w(px(cap_w)).max_h(px(cap_h));
                         }
                         div()
                             .flex_1()
                             .w_full()
+                            .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
                             .flex()
@@ -1358,6 +1376,7 @@ fn render_image_main(
                             .id("preview-img-actual-scroll")
                             .flex_1()
                             .w_full()
+                            .min_w_0()
                             .min_h_0()
                             .overflow_scroll()
                             .flex()
@@ -1373,16 +1392,17 @@ fn render_image_main(
                         .items_center()
                         .justify_center()
                         .font_family(mono_font_family())
-                        .text_size(px(11.0))
+                        .text_size(px(spx(ui_scale, 11.0)))
                         .text_color(palette.text_muted)
                         .child(format!("PNG {w} × {h}"))
                         .into_any_element()
                 })
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font_family(mono_font_family())
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(px(spx(ui_scale, 10.0)))
+                        .line_height(px(spx(ui_scale, 13.0)))
                         .text_color(palette.text_muted)
                         .child(canvas_caption),
                 ),
@@ -1392,7 +1412,7 @@ fn render_image_main(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .max_h(px(86.0))
+                .max_h(px(spx(ui_scale, 86.0)))
                 .rounded(px(9.0))
                 .bg(palette.bg_code)
                 .px(px(10.0))
@@ -3622,5 +3642,46 @@ mod tests {
             SmartSubtype::Plain,
         ));
         assert!(secret_prep.semantic.sensitive.is_some());
+    }
+
+    #[test]
+    fn image_fit_preview_scales_dynamically_with_container_without_upscaling_small_images() {
+        // Large 1920x1080 screenshot expands dynamically as preview container grows.
+        let compact = compute_image_fit_rendered_size(1920, 1080, 354.0, 150.0);
+        let tiled = compute_image_fit_rendered_size(1920, 1080, 1200.0, 720.0);
+        assert!(compact.is_some() && tiled.is_some());
+        if let (Some((cw, ch)), Some((tw, th))) = (compact, tiled) {
+            assert!((ch - 150.0).abs() < 0.01);
+            assert!((cw / ch - 1920.0 / 1080.0).abs() < 0.01);
+            assert!((tw - 1200.0).abs() < 0.01);
+            assert!((th - 675.0).abs() < 0.01);
+            assert!(tw > 340.0 && th > 134.0);
+        }
+
+        // Ultra-wide container still caps at native logical dimensions (never upscales past 1:1).
+        assert_eq!(
+            compute_image_fit_rendered_size(1920, 1080, 2560.0, 1440.0),
+            Some((1920.0, 1080.0))
+        );
+
+        // Small 48x48 icon never upscales inside a spacious container.
+        assert_eq!(image_fit_logical_cap(48, 48), Some((48.0, 48.0)));
+        assert_eq!(
+            compute_image_fit_rendered_size(48, 48, 900.0, 600.0),
+            Some((48.0, 48.0))
+        );
+
+        // Tall portrait image preserves aspect ratio inside short container.
+        let portrait = compute_image_fit_rendered_size(200, 800, 354.0, 150.0);
+        assert!(portrait.is_some());
+        if let Some((pw, ph)) = portrait {
+            assert!((ph - 150.0).abs() < 0.01);
+            assert!((pw - 37.5).abs() < 0.01);
+        }
+
+        // Missing metadata (0x0) disables fixed cap so container falls back to unconstrained contain.
+        assert_eq!(image_fit_logical_cap(0, 100), None);
+        assert_eq!(image_fit_logical_cap(100, 0), None);
+        assert_eq!(image_fit_logical_cap(0, 0), None);
     }
 }

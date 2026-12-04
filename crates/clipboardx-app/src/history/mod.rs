@@ -729,10 +729,20 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    /// Releases the currently displayed full-resolution preview image handle so hiding the panel
+    /// or collapsing to the mini-capsule never keeps large bitmaps resident in GPU/RAM.
+    pub fn release_full_preview_image(&mut self) -> Option<Arc<Image>> {
+        self.cached_image.take().map(|(_, img)| img)
+    }
+
     /// Tier-1 (10s standby) reclamation: drops `item_cache` parsed previews, active preview
-    /// state, and read-only/editor text buffers while preserving GPU thumbnail handles for instant
-    /// re-open within the 10s–60s window.
-    pub fn reclaim_light_idle_caches(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    /// state, full-resolution preview image, and text buffers while preserving lightweight list
+    /// thumbnails for instant re-open within the 10s–60s window.
+    pub fn reclaim_light_idle_caches(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Arc<Image>> {
         self.item_cache.clear();
         self.item_cache.shrink_to_fit();
         self.prepared_preview = None;
@@ -744,6 +754,7 @@ impl HistoryPanel {
         if self.content_editing_id.is_none() {
             sync_readonly_textarea(&self.content_input, "", window, cx);
         }
+        self.cached_image.take().map(|(_, img)| img)
     }
 
     /// Tier-2 (60s deep standby) reclamation: runs Tier-1 cleanup and also releases any retained
@@ -753,8 +764,8 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<Arc<Image>> {
-        self.reclaim_light_idle_caches(window, cx);
-        self.cached_image.take().map(|(_, img)| img)
+        let light_img = self.reclaim_light_idle_caches(window, cx);
+        self.cached_image.take().map(|(_, img)| img).or(light_img)
     }
 
     /// Updates localized input placeholders after settings/locale changes without disrupting theme fades.
@@ -943,6 +954,11 @@ impl HistoryPanel {
                 if self.revealed_sensitive_id != Some(id) {
                     self.revealed_sensitive_id = None;
                 }
+                let image_ready = summary.kind != ClipKind::Image
+                    || self
+                        .cached_image
+                        .as_ref()
+                        .is_some_and(|(cached_id, _)| *cached_id == id);
                 if self
                     .selected_item
                     .as_ref()
@@ -951,6 +967,7 @@ impl HistoryPanel {
                         .prepared_preview
                         .as_ref()
                         .is_some_and(|p| p.item_id == id)
+                    && image_ready
                 {
                     return;
                 }
@@ -974,16 +991,23 @@ impl HistoryPanel {
                     })
                 };
                 match resolved {
-                    Some((item, prep)) => {
+                    Some((item, mut prep)) => {
                         let same_cached = self
                             .cached_image
                             .as_ref()
                             .is_some_and(|(cached_id, _)| *cached_id == id);
                         if !same_cached {
                             self.cached_image = if item.summary.kind == ClipKind::Image {
-                                self.runtime
-                                    .get_or_load_image_thumb(id)
-                                    .map(|entry| (id, entry.image))
+                                self.runtime.get_or_load_image_full(id).map(|entry| {
+                                    if (prep.image_dims.0 == 0 || prep.image_dims.1 == 0)
+                                        && entry.orig_w > 0
+                                        && entry.orig_h > 0
+                                    {
+                                        prep.image_dims =
+                                            (u64::from(entry.orig_w), u64::from(entry.orig_h));
+                                    }
+                                    (id, entry.image)
+                                })
                             } else if item.summary.subtype == SmartSubtype::Base64 {
                                 load_data_uri_image(item.full_text.trim())
                                     .map(|decoded| (id, decoded))
@@ -2048,6 +2072,20 @@ impl Render for HistoryPanel {
             t!("search.count_items", count = self.total_count).to_string()
         };
 
+        if show_right
+            && (self.selected_item.is_none()
+                || self.selected_item.as_ref().is_some_and(|item| {
+                    item.summary.kind == ClipKind::Image
+                        && !self
+                            .cached_image
+                            .as_ref()
+                            .is_some_and(|(cid, _)| *cid == item.summary.id)
+                }))
+        {
+            self.load_preview_entry();
+        }
+        self.runtime.flush_evicted_gpu_images(Some(window), cx);
+
         let cached_image = self.selected_item.as_ref().and_then(|item| {
             self.cached_image
                 .as_ref()
@@ -2608,8 +2646,10 @@ impl Render for HistoryPanel {
                                                     cx.stop_propagation();
                                                     if !was_blind_drag_consumed() {
                                                         if update_is_ready {
-                                                            if let Ok(true) =
+                                                            if let Ok(outcome) =
                                                                 rt_apply.apply_staged_update()
+                                                                && outcome
+                                                                    .should_exit_current_process()
                                                             {
                                                                 cx.quit();
                                                             }
@@ -3283,7 +3323,7 @@ impl HistoryPanel {
 
         // Convert window-space click coordinates into the visual shell coordinate space
         // by subtracting the outer transparent shadow margin so the menu aligns under the cursor.
-        let shadow_margin = crate::shell::WINDOW_SHADOW_MARGIN;
+        let shadow_margin = crate::shell::window_shadow_margin();
         let raw_x: f32 = f32::from(menu_state.position.x) - shadow_margin;
         let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin;
         let layout = compute_context_menu_layout(&items, raw_x, raw_y, win_w, win_h);

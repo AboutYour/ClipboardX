@@ -10,7 +10,7 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::icons::{AppIcon, app_icon, brand_app_icon};
-use crate::shell::WINDOW_SHADOW_MARGIN;
+use crate::shell::window_shadow_margin;
 use crate::state::AppRuntime;
 use crate::theme::{
     MotionSpec, ThemePalette, ease_out_expo_cubic, lerp_f32, mono_font_family, ui_font_family,
@@ -114,7 +114,7 @@ impl Render for TrayMenuView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
-            .p(px(WINDOW_SHADOW_MARGIN))
+            .p(px(window_shadow_margin()))
             .bg(gpui_kit::transparent_black())
             .child(
                 div()

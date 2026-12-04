@@ -3,8 +3,11 @@ pub mod dock;
 pub mod hover_aim;
 pub mod hover_preview_popup;
 pub mod pin_sticker;
+pub mod policy;
 pub mod spring;
 pub mod tray_menu;
+
+pub use policy::window_shadow_margin;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -21,8 +24,6 @@ use clipboardx_model::{
     AppConfig, CapsuleExpandTrigger, ClipItemId, ClipKind, HotkeyEventKind, LayoutSpec,
     PlatformBridge, SettingsTab, SmartSubtype, WindowBlurBehavior, WindowPopupPosition,
 };
-#[cfg(target_os = "windows")]
-use clipboardx_platform::begin_native_window_resize;
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     HoverPopupPlacement, TrayAction, WindowResizeEdge, all_monitor_work_areas,
@@ -41,8 +42,8 @@ use clipboardx_platform::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, CursorStyle, Entity,
-    Image, ImageFormat, MouseButton, Render, ResizeEdge, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, px, size,
+    Image, MouseButton, Render, ResizeEdge, Task, WeakEntity, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div, point, px, size,
 };
 
 use crate::history::preview::PreparedPreview;
@@ -96,15 +97,6 @@ const IDLE_LIGHT_RECLAIM_SECS: u64 = 10;
 /// Tier-2 deep standby reclamation threshold (`60s` quiet capsule/tray): destroys hidden hover
 /// preview HWND swapchain, releases all GPU thumbnail textures, shrinks SQLite memory & OS working set.
 const IDLE_DEEP_RECLAIM_SECS: u64 = 60;
-
-/// Generous `52px` outer transparent margin around the visual rounded surface on Windows so
-/// multi-layer diffused ambient shadows decay completely to `0.0` alpha well before reaching the
-/// native HWND edge (preventing any square/rectangular shadow cutoff box), paired with
-/// `WM_NCHITTEST -> HTTRANSPARENT` pass-through for all exterior pixels.
-#[cfg(target_os = "windows")]
-pub const WINDOW_SHADOW_MARGIN: f32 = 52.0;
-#[cfg(not(target_os = "windows"))]
-pub const WINDOW_SHADOW_MARGIN: f32 = 0.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
@@ -481,9 +473,9 @@ fn compute_initial_popup_window_bounds(
         1.0
     };
     let (px_x, px_y) = compute_popup_visual_origin(input)?;
-    let pad = WINDOW_SHADOW_MARGIN * 2.0;
-    let origin_x = px_x as f32 / scale - WINDOW_SHADOW_MARGIN;
-    let origin_y = px_y as f32 / scale - WINDOW_SHADOW_MARGIN;
+    let pad = window_shadow_margin() * 2.0;
+    let origin_x = px_x as f32 / scale - window_shadow_margin();
+    let origin_y = px_y as f32 / scale - window_shadow_margin();
     Some(Bounds::new(
         point(px(origin_x), px(origin_y)),
         size(px(visual_w + pad), px(visual_h + pad)),
@@ -535,11 +527,11 @@ fn compute_initial_tray_menu_bounds(
     } else {
         (anchor_y + margin).clamp(min_y, max_y)
     };
-    let pad = WINDOW_SHADOW_MARGIN * 2.0;
+    let pad = window_shadow_margin() * 2.0;
     Some(Bounds::new(
         point(
-            px(vis_x as f32 / scale - WINDOW_SHADOW_MARGIN),
-            px(vis_y as f32 / scale - WINDOW_SHADOW_MARGIN),
+            px(vis_x as f32 / scale - window_shadow_margin()),
+            px(vis_y as f32 / scale - window_shadow_margin()),
         ),
         size(px(TRAY_MENU_WIDTH + pad), px(TRAY_MENU_HEIGHT + pad)),
     ))
@@ -741,20 +733,20 @@ enum ShellAction {
 fn sync_native_shadow_region(window: &Window, visual_radius: f32) {
     let scale = window.scale_factor();
     configure_custom_shadow_window(
-        (WINDOW_SHADOW_MARGIN * scale).round() as i32,
+        (window_shadow_margin() * scale).round() as i32,
         (visual_radius * scale).round() as i32,
     );
 }
 
 fn sync_native_shadow_region_scaled(scale: f32, visual_radius: f32) {
     configure_custom_shadow_window(
-        (WINDOW_SHADOW_MARGIN * scale).round() as i32,
+        (window_shadow_margin() * scale).round() as i32,
         (visual_radius * scale).round() as i32,
     );
 }
 
 fn resize_visual_window(window: &mut Window, visual_w: f32, visual_h: f32) {
-    let pad = WINDOW_SHADOW_MARGIN * 2.0;
+    let pad = window_shadow_margin() * 2.0;
     window.resize(size(px(visual_w + pad), px(visual_h + pad)));
 }
 
@@ -942,7 +934,7 @@ impl AppWorkspaceView {
         }
 
         let observed_h =
-            (f32::from(window.viewport_size().height) - WINDOW_SHADOW_MARGIN * 2.0).round();
+            (f32::from(window.viewport_size().height) - window_shadow_margin() * 2.0).round();
         let pending_h = self.pending_height_persist.take();
         if observed_h >= AppConfig::WINDOW_HEIGHT_MIN {
             let clamped_h = AppConfig::clamp_window_height(observed_h);
@@ -957,7 +949,7 @@ impl AppWorkspaceView {
 
         let cur_is_slim = self.page == ActivePage::History && self.history.read(cx).is_slim();
         let observed_w =
-            (f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0).round();
+            (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
         let pending_w = self.pending_width_persist.take();
         let (configured_w, clamped_w) = if cur_is_slim {
             (self.slim_width(), AppConfig::clamp_slim_width(observed_w))
@@ -996,7 +988,7 @@ impl AppWorkspaceView {
             return (Some((l, t)), phys_w, phys_h, logical_w);
         }
         let actual_w =
-            (f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0).round();
+            (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
         let logical_w = if actual_w >= 80.0 {
             actual_w
         } else {
@@ -2058,7 +2050,8 @@ impl AppWorkspaceView {
     }
 
     fn current_visual_height(&self, window: &Window) -> f32 {
-        let raw_h = (f32::from(window.viewport_size().height) - WINDOW_SHADOW_MARGIN * 2.0).round();
+        let raw_h =
+            (f32::from(window.viewport_size().height) - window_shadow_margin() * 2.0).round();
         if raw_h >= AppConfig::WINDOW_HEIGHT_MIN * 0.5 {
             AppConfig::clamp_window_height(raw_h)
         } else {
@@ -2134,7 +2127,7 @@ impl AppWorkspaceView {
         self.stage = FloatingStage::FullPanel;
 
         let cur_h = self.current_visual_height(window);
-        let cur_visual_w = f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0;
+        let cur_visual_w = f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0;
         let rendered_palette = self.rendered_palette.clone();
         let settings_view = self.ensure_settings_view(window, cx);
         settings_view.update(cx, |s, cx| {
@@ -2425,7 +2418,7 @@ impl AppWorkspaceView {
             self.slim_width()
         };
         let actual_w =
-            (f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0).round();
+            (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
         let cur_w =
             if (AppConfig::SLIM_WIDTH_MIN..=AppConfig::DUAL_WIDTH_MAX + 4.0).contains(&actual_w) {
                 actual_w
@@ -2517,14 +2510,25 @@ impl AppWorkspaceView {
             && self.page_transition.is_none()
     }
 
+    /// Releases any retained full-resolution preview image from `HistoryPanel` for immediate GPU
+    /// memory reclamation when collapsing to capsule standby or hiding.
+    pub fn release_full_preview_image(&mut self, cx: &mut Context<'_, Self>) -> Option<Arc<Image>> {
+        self.history
+            .update(cx, |h, _cx| h.release_full_preview_image())
+    }
+
     /// Tier-1 (10s standby) reclamation: drops lazy `SettingsView`, `HistoryPanel` parsed preview
-    /// `item_cache`, and text editor buffers.
-    pub fn reclaim_light_idle_caches(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    /// `item_cache`, full-resolution preview image, and text editor buffers.
+    pub fn reclaim_light_idle_caches(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Arc<Image>> {
         if self.page == ActivePage::History {
             self.settings = None;
         }
         self.history
-            .update(cx, |h, cx| h.reclaim_light_idle_caches(window, cx));
+            .update(cx, |h, cx| h.reclaim_light_idle_caches(window, cx))
     }
 
     /// Tier-2 (60s deep standby) reclamation: runs Tier-1 cleanup and returns any retained preview
@@ -2961,7 +2965,7 @@ impl Render for AppWorkspaceView {
             && USER_RESIZE_ARMED.load(Ordering::Acquire)
         {
             let observed_h =
-                (f32::from(window.viewport_size().height) - WINDOW_SHADOW_MARGIN * 2.0).round();
+                (f32::from(window.viewport_size().height) - window_shadow_margin() * 2.0).round();
             if observed_h >= AppConfig::WINDOW_HEIGHT_MIN {
                 let clamped_h = AppConfig::clamp_window_height(observed_h);
                 if (clamped_h - self.base_height()).abs() >= 1.0
@@ -2974,7 +2978,7 @@ impl Render for AppWorkspaceView {
 
             let cur_is_slim = self.page == ActivePage::History && self.history.read(cx).is_slim();
             let observed_w =
-                (f32::from(window.viewport_size().width) - WINDOW_SHADOW_MARGIN * 2.0).round();
+                (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
             let (configured_w, clamped_w) = if cur_is_slim {
                 (self.slim_width(), AppConfig::clamp_slim_width(observed_w))
             } else {
@@ -3252,15 +3256,15 @@ impl Render for AppWorkspaceView {
         if let Some((lx, ly, lw, lh)) = locked_rect {
             shell_el = shell_el
                 .absolute()
-                .left(px(snap_to_physical_px(WINDOW_SHADOW_MARGIN + lx, scale)))
-                .top(px(snap_to_physical_px(WINDOW_SHADOW_MARGIN + ly, scale)))
+                .left(px(snap_to_physical_px(window_shadow_margin() + lx, scale)))
+                .top(px(snap_to_physical_px(window_shadow_margin() + ly, scale)))
                 .w(px(snap_to_physical_px(lw, scale)))
                 .h(px(snap_to_physical_px(lh, scale)));
         } else if let Some((_, (mx, my, mw, mh, _, _, _))) = morph_sample {
             shell_el = shell_el
                 .absolute()
-                .left(px(snap_to_physical_px(WINDOW_SHADOW_MARGIN + mx, scale)))
-                .top(px(snap_to_physical_px(WINDOW_SHADOW_MARGIN + my, scale)))
+                .left(px(snap_to_physical_px(window_shadow_margin() + mx, scale)))
+                .top(px(snap_to_physical_px(window_shadow_margin() + my, scale)))
                 .w(px(snap_to_physical_px(mw, scale)))
                 .h(px(snap_to_physical_px(mh, scale)));
         } else {
@@ -3271,7 +3275,7 @@ impl Render for AppWorkspaceView {
             .id("clipboardx-shadow-host")
             .relative()
             .size_full()
-            .p(px(WINDOW_SHADOW_MARGIN))
+            .p(px(window_shadow_margin()))
             .bg(gpui_kit::transparent_black())
             .on_mouse_move(cx.listener(|this, ev, window, cx| {
                 if this.drag.on_mouse_move(ev, window) {
@@ -3371,16 +3375,7 @@ fn resize_handle(
             reset_blind_drag_click_guard();
             USER_RESIZE_ARMED.store(true, Ordering::Release);
             cx.stop_propagation();
-            #[cfg(target_os = "windows")]
-            {
-                let _ = (window, gpui_edge);
-                begin_native_window_resize(native_edge);
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = native_edge;
-                window.start_window_resize(gpui_edge);
-            }
+            policy::start_borderless_window_resize(native_edge, gpui_edge, window);
         })
         .into_any_element()
 }
@@ -3920,12 +3915,12 @@ impl ShellController {
             phys_card_w: (geom.card_w * scale).round() as i32,
             phys_card_h: (geom.card_h * scale).round() as i32,
             phys_card_radius: (HOVER_CARD_RADIUS * scale).round() as i32,
-            phys_shadow_margin: (WINDOW_SHADOW_MARGIN * scale).round() as i32,
+            phys_shadow_margin: (window_shadow_margin() * scale).round() as i32,
             phys_row_center_y: row_center_y,
             gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
         };
 
-        let pad = WINDOW_SHADOW_MARGIN * 2.0;
+        let pad = window_shadow_margin() * 2.0;
         let total_w = HOVER_POPUP_CANVAS_WIDTH + pad;
         let total_h = HOVER_POPUP_CANVAS_HEIGHT + pad;
 
@@ -4001,8 +3996,8 @@ impl ShellController {
                 (
                     WindowBounds::Windowed(Bounds::new(
                         point(
-                            px(vis_x - WINDOW_SHADOW_MARGIN),
-                            px(vis_y - WINDOW_SHADOW_MARGIN),
+                            px(vis_x - window_shadow_margin()),
+                            px(vis_y - window_shadow_margin()),
                         ),
                         size(px(total_w), px(total_h)),
                     )),
@@ -4108,7 +4103,7 @@ impl ShellController {
         self.close_hover_preview(cx);
         self.close_tray_menu(cx);
 
-        let pad = WINDOW_SHADOW_MARGIN * 2.0;
+        let pad = window_shadow_margin() * 2.0;
         let work_area = cursor_monitor_work_area().or_else(own_window_monitor_work_area);
         let scale_est = self.estimated_target_scale(work_area, cx);
         let bounds = compute_initial_tray_menu_bounds(anchor_x, anchor_y, work_area, scale_est)
@@ -4140,7 +4135,7 @@ impl ShellController {
             let scale = window.scale_factor();
             let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
             let phys_h = (TRAY_MENU_HEIGHT * scale).round() as i32;
-            let phys_margin = (WINDOW_SHADOW_MARGIN * scale).round() as i32;
+            let phys_margin = (window_shadow_margin() * scale).round() as i32;
             cx.spawn(async move |_| {
                 configure_transient_popup_window(anchor_x, anchor_y, phys_w, phys_h, phys_margin);
             })
@@ -4181,22 +4176,13 @@ impl ShellController {
 
         let (image, image_dims) = if item.summary.kind == ClipKind::Image {
             let dims = (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32);
-            let full_img = item
-                .blob_ref
-                .as_deref()
-                .and_then(|hash| {
-                    self.runtime
-                        .service
-                        .store()
-                        .blobs()
-                        .get_image_png_bytes(hash)
-                        .ok()
-                })
-                .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
-            if let Some(img) = full_img {
-                (Some(img), dims)
-            } else if let Some(thumb) = self.runtime.get_or_load_image_thumb(item_id) {
-                (Some(thumb.image), (thumb.orig_w, thumb.orig_h))
+            if let Some(full) = self.runtime.get_or_load_image_full(item_id) {
+                let resolved_dims = if dims.0 > 0 && dims.1 > 0 {
+                    dims
+                } else {
+                    (full.orig_w, full.orig_h)
+                };
+                (Some(full.image), resolved_dims)
             } else {
                 (None, dims)
             }
@@ -4346,8 +4332,10 @@ impl ShellController {
                 } else {
                     set_own_window_topmost(keep_topmost);
                 }
-                let focused_now = is_own_process_foreground()
-                    || (!cfg!(target_os = "windows") && own_window_visual_rect().is_none());
+                let focused_now = policy::is_panel_initially_focused(
+                    is_own_process_foreground(),
+                    own_window_visual_rect().is_some(),
+                );
                 self.last_window_focused = focused_now;
                 self.awaiting_initial_focus = !focused_now;
                 self.panel_opened_at = Some(Instant::now());
@@ -4383,7 +4371,7 @@ impl ShellController {
             caret_work.or(cursor_work).or(fallback_work),
             scale_est,
         );
-        let pad = WINDOW_SHADOW_MARGIN * 2.0;
+        let pad = window_shadow_margin() * 2.0;
 
         let est_phys_w = (visual_w * scale_est).round() as i32;
         let est_phys_h = (visual_h * scale_est).round() as i32;
@@ -4489,8 +4477,10 @@ impl ShellController {
                     apply_own_window_visual_bounds(px_x, px_y, phys_w, phys_h, Some(keep_topmost));
                 }
                 bring_own_window_to_front(keep_topmost);
-                let focused_now = is_own_process_foreground()
-                    || (!cfg!(target_os = "windows") && own_window_visual_rect().is_none());
+                let focused_now = policy::is_panel_initially_focused(
+                    is_own_process_foreground(),
+                    own_window_visual_rect().is_some(),
+                );
                 self.active_window = Some((any_handle, view));
                 self.last_window_focused = focused_now;
                 self.awaiting_initial_focus = !focused_now;
@@ -4523,10 +4513,21 @@ impl ShellController {
     fn hide_panel(&mut self, cx: &mut App) {
         reset_window_input_arbiter();
         self.destroy_hover_preview(cx);
-        if let Some((handle, _)) = self.active_window.take() {
-            let _ = handle.update(cx, |_, window, _cx| {
+        let mut full_images = self.runtime.drain_full_image_cache();
+        full_images.extend(self.runtime.take_evicted_gpu_images());
+        if let Some((handle, view)) = self.active_window.take() {
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(extra) = view.update(cx, |ws, cx| ws.release_full_preview_image(cx)) {
+                    full_images.push(extra);
+                }
+                for image in full_images.drain(..) {
+                    release_gpu_image(image, Some(window), cx);
+                }
                 window.remove_window();
             });
+        }
+        for image in full_images {
+            release_gpu_image(image, None, cx);
         }
         clipboardx_platform::reset_own_window_hwnd();
         self.last_window_focused = false;
@@ -4553,11 +4554,24 @@ impl ShellController {
         let cfg = self.runtime.snapshot_config();
         match cfg.blur_behavior {
             WindowBlurBehavior::DockRightCapsule => {
+                let mut full_images = self.runtime.drain_full_image_cache();
+                full_images.extend(self.runtime.take_evicted_gpu_images());
                 if let Some((handle, view)) = &self.active_window {
                     let view = view.clone();
                     let _ = handle.update(cx, |_, window, cx| {
+                        if let Some(extra) =
+                            view.update(cx, |ws, cx| ws.release_full_preview_image(cx))
+                        {
+                            full_images.push(extra);
+                        }
+                        for image in full_images.drain(..) {
+                            release_gpu_image(image, Some(window), cx);
+                        }
                         view.update(cx, |ws, cx| ws.enter_mini_capsule_idle(window, cx));
                     });
+                }
+                for image in full_images {
+                    release_gpu_image(image, None, cx);
                 }
                 self.quiet_idle_since = None;
                 self.idle_reclaim_tier = IdleReclaimTier::Active;
@@ -4569,8 +4583,8 @@ impl ShellController {
     }
 
     /// Tier-1 standby reclamation (`10s` quiet capsule/tray): clears lazy `SettingsView`,
-    /// `HistoryPanel` parsed `item_cache`, and text/editor buffers while retaining warm thumbnails
-    /// and the pooled hover popup HWND for instant re-open.
+    /// `HistoryPanel` parsed `item_cache`, full-resolution preview images, and text/editor buffers
+    /// while retaining warm thumbnails and the pooled hover popup HWND for instant re-open.
     fn perform_light_idle_reclaim(&mut self, cx: &mut App) {
         let can_reclaim = match &self.active_window {
             None => true,
@@ -4579,14 +4593,29 @@ impl ShellController {
         if !can_reclaim {
             return;
         }
+        let mut full_images = self.runtime.drain_full_image_cache();
+        full_images.extend(self.runtime.take_evicted_gpu_images());
         if let Some((handle, view)) = &self.active_window {
             let view = view.clone();
             let _ = handle.update(cx, |_, window, cx| {
-                view.update(cx, |ws, cx| ws.reclaim_light_idle_caches(window, cx));
+                if let Some(extra) =
+                    view.update(cx, |ws, cx| ws.reclaim_light_idle_caches(window, cx))
+                {
+                    full_images.push(extra);
+                }
+                for image in full_images.drain(..) {
+                    release_gpu_image(image, Some(window), cx);
+                }
                 self.runtime.flush_evicted_gpu_images(Some(window), cx);
             });
         } else {
+            for image in full_images.drain(..) {
+                release_gpu_image(image, None, cx);
+            }
             self.runtime.flush_evicted_gpu_images(None, cx);
+        }
+        for image in full_images {
+            release_gpu_image(image, None, cx);
         }
     }
 
@@ -4783,10 +4812,8 @@ impl ShellController {
             remember_own_window_hwnd();
         }
         let now_focused = {
-            let need_window_update = !cfg!(target_os = "windows")
-                || hover_state_changed
-                || capsule_timer_pending
-                || !os_fg;
+            let need_window_update =
+                policy::needs_window_active_poll(hover_state_changed, capsule_timer_pending, os_fg);
             let mut main_active = false;
             if need_window_update {
                 let ok = handle
@@ -4810,19 +4837,16 @@ impl ShellController {
                     return;
                 }
             }
-            if cfg!(target_os = "windows") {
-                os_fg
-            } else {
-                let mut preview_active = false;
-                if self.hover_preview_visible
-                    && let Some((preview_handle, _)) = self.hover_preview_window.as_ref().cloned()
-                {
-                    let _ = preview_handle.update(cx, |_, window, _| {
-                        preview_active = window.is_window_active();
-                    });
-                }
-                os_fg || main_active || preview_active
+            let mut preview_active = false;
+            if !policy::is_windows()
+                && self.hover_preview_visible
+                && let Some((preview_handle, _)) = self.hover_preview_window.as_ref().cloned()
+            {
+                let _ = preview_handle.update(cx, |_, window, _| {
+                    preview_active = window.is_window_active();
+                });
             }
+            policy::resolve_panel_focus(os_fg, main_active, preview_active)
         };
 
         if left_window && self.hover_preview_visible && !over_preview {
@@ -5148,7 +5172,21 @@ impl ShellController {
 
         let updates = self.runtime.drain_ui_events();
         if !updates.is_empty() {
-            if updates.contains(&UiEvent::ActivateExistingInstance) {
+            if updates.contains(&UiEvent::TogglePanelFromCli) {
+                if self.is_full_panel_visible(cx) {
+                    if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
+                        self.hide_panel(cx);
+                    } else {
+                        self.last_window_focused = false;
+                        self.blur_started_at = None;
+                        self.suppress_focus_expand_until =
+                            Some(Instant::now() + Duration::from_millis(360));
+                        self.enter_standby_for_config(cx);
+                    }
+                } else {
+                    self.show_panel(cx);
+                }
+            } else if updates.contains(&UiEvent::ActivateExistingInstance) {
                 self.show_panel(cx);
             }
             let config_changed = updates.contains(&UiEvent::ConfigUpdated);
@@ -5265,10 +5303,10 @@ fn compute_logical_popup_bounds(
     total_w: f32,
     total_h: f32,
 ) -> (Bounds<gpui_kit::Pixels>, bool) {
-    let main_vis_x = f32::from(main_bounds.origin.x) + WINDOW_SHADOW_MARGIN;
-    let main_vis_y = f32::from(main_bounds.origin.y) + WINDOW_SHADOW_MARGIN;
+    let main_vis_x = f32::from(main_bounds.origin.x) + window_shadow_margin();
+    let main_vis_y = f32::from(main_bounds.origin.y) + window_shadow_margin();
     let main_vis_r =
-        f32::from(main_bounds.origin.x + main_bounds.size.width) - WINDOW_SHADOW_MARGIN;
+        f32::from(main_bounds.origin.x + main_bounds.size.width) - window_shadow_margin();
     let fits_left = main_vis_x - HOVER_CARD_GAP - card_w >= 4.0;
     let (vis_x, on_left) = if fits_left {
         (main_vis_x - HOVER_CARD_GAP - HOVER_POPUP_CANVAS_WIDTH, true)
@@ -5280,8 +5318,8 @@ fn compute_logical_popup_bounds(
     (
         Bounds::new(
             point(
-                px(vis_x - WINDOW_SHADOW_MARGIN),
-                px(vis_y - WINDOW_SHADOW_MARGIN),
+                px(vis_x - window_shadow_margin()),
+                px(vis_y - window_shadow_margin()),
             ),
             size(px(total_w), px(total_h)),
         ),
@@ -5624,10 +5662,12 @@ mod tests {
             return;
         };
         let expected_vis_x = (2880 - (680.0 * 1.5) as i32 - (12.0 * 1.5) as i32) as f32 / 1.5;
-        assert!((f32::from(bounds.origin.x) - (expected_vis_x - WINDOW_SHADOW_MARGIN)).abs() < 1.0);
+        assert!(
+            (f32::from(bounds.origin.x) - (expected_vis_x - window_shadow_margin())).abs() < 1.0
+        );
         assert_eq!(
             f32::from(bounds.size.width),
-            680.0 + WINDOW_SHADOW_MARGIN * 2.0
+            680.0 + window_shadow_margin() * 2.0
         );
 
         let tray = compute_initial_tray_menu_bounds(2600, 1700, work, scale);

@@ -32,15 +32,12 @@ pub const fn mono_font_family() -> &'static str {
 }
 
 /// Calibrated bold weight for `Noto Sans SC` UI headings and labels.
-/// On Windows DirectWrite, `NotoSansSC-VF.ttf` applies heavy synthetic bold at weight 700,
-/// so `SEMIBOLD` (600) produces balanced stroke thickness.
-pub const fn ui_weight_bold() -> FontWeight {
-    #[cfg(target_os = "windows")]
-    {
+/// On platforms whose font rasterizer inflates synthetic bold at weight 700 (such as
+/// Windows DirectWrite `NotoSansSC-VF.ttf`), `SEMIBOLD` (600) produces balanced stroke thickness.
+pub fn ui_weight_bold() -> FontWeight {
+    if crate::shell::policy::prefer_semibold_for_ui_bold() {
         FontWeight::SEMIBOLD
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
+    } else {
         FontWeight::BOLD
     }
 }

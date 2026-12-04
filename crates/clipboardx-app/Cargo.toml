@@ -24,10 +24,5 @@ tracing-appender.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-ed25519-dalek.workspace = true
-hex.workspace = true
-sha2.workspace = true
-
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource.workspace = true

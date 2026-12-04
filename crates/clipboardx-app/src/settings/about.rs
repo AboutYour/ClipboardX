@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use clipboardx_model::{AppConfig, UpdateChannel, UpdateReleaseInfo};
-use clipboardx_platform::{DesktopSessionKind, open_external_url};
+use clipboardx_platform::open_external_url;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, FontWeight, Window, div, px};
 use rust_i18n::t;
@@ -31,17 +31,18 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let diag = &self.cached_session_diag;
+        let caps = &self.cached_capabilities;
         let update_state = self.runtime.update_status();
-        let writable_dir = self.cached_writable_dir;
+        let update_strategy = self.cached_update_strategy;
 
-        let env_warning = match diag.kind {
-            DesktopSessionKind::LinuxWayland => Some(t!("settings.about.wayland_hint").to_string()),
-            DesktopSessionKind::MacOs if !diag.accessibility_granted => {
-                Some(t!("settings.about.macos_ax_warn").to_string())
-            }
-            _ if !writable_dir => Some(t!("settings.about.readonly_install_hint").to_string()),
-            _ => None,
+        let env_warning = if caps.is_restricted_wayland() {
+            Some(t!("settings.about.wayland_hint").to_string())
+        } else if caps.requires_accessibility_permission() {
+            Some(t!("settings.about.macos_ax_warn").to_string())
+        } else if !update_strategy.supports_in_app_update() {
+            Some(t!("settings.about.readonly_install_hint").to_string())
+        } else {
+            None
         };
 
         let active_release_info = update_state.release_info().cloned();
@@ -75,7 +76,7 @@ impl SettingsView {
                 &format!(
                     "{} · {}",
                     t!("settings.about.oss_title"),
-                    diag.display_label
+                    caps.display_label()
                 ),
                 Some(
                     div()
@@ -425,7 +426,9 @@ impl SettingsView {
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         if !is_downloading && !was_blind_drag_consumed() {
                                             if is_ready {
-                                                if let Ok(true) = rt_apply.apply_staged_update() {
+                                                if let Ok(outcome) = rt_apply.apply_staged_update()
+                                                    && outcome.should_exit_current_process()
+                                                {
                                                     cx.quit();
                                                 }
                                             } else {

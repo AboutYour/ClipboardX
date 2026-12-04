@@ -25,7 +25,7 @@ use crate::history::preview::{
     format_relative_time, format_unix_timestamp, parse_url_parts, tokens_to_highlights,
 };
 use crate::icons::{render_selectable_text_box, selected_textarea_snippet, sync_readonly_textarea};
-use crate::shell::WINDOW_SHADOW_MARGIN;
+use crate::shell::window_shadow_margin;
 use crate::state::AppRuntime;
 use crate::theme::{
     MotionSpec, ThemePalette, ThemeSignature, contrasting_fg_for_hex, ease_out_expo_cubic,
@@ -440,7 +440,7 @@ impl HoverPreviewPopupView {
             phys_card_w: (geom.card_w * scale).round() as i32,
             phys_card_h: (geom.card_h * scale).round() as i32,
             phys_card_radius: (HOVER_CARD_RADIUS * scale).round() as i32,
-            phys_shadow_margin: (WINDOW_SHADOW_MARGIN * scale).round() as i32,
+            phys_shadow_margin: (window_shadow_margin() * scale).round() as i32,
             phys_row_center_y: self.spec.anchor_row_center_y,
             gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
         };
@@ -1930,7 +1930,7 @@ impl Render for HoverPreviewPopupView {
         div()
             .id("hover-preview-host")
             .size_full()
-            .p(px(WINDOW_SHADOW_MARGIN))
+            .p(px(window_shadow_margin()))
             .bg(gpui_kit::transparent_black())
             .flex()
             .items_center()
