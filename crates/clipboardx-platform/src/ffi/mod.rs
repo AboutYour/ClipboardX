@@ -19,6 +19,8 @@ type ActiveFfi = windows::WindowsFfi;
 mod macos;
 #[cfg(target_os = "macos")]
 type ActiveFfi = macos::MacOsFfi;
+#[cfg(target_os = "macos")]
+pub use macos::{show_update_recovery_alert, swap_app_bundles};
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 mod linux;
