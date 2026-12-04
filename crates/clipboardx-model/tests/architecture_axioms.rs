@@ -8,13 +8,40 @@ const EXPECTED_WORKSPACE_MEMBERS: &[&str] = &[
     "crates/clipboardx-model",
     "crates/clipboardx-storage",
     "crates/clipboardx-core",
+    "crates/clipboardx-platform-shared",
+    "crates/clipboardx-platform-win",
+    "crates/clipboardx-platform-macos",
+    "crates/clipboardx-platform-linux",
     "crates/clipboardx-platform",
     "crates/clipboardx-ocr",
     "crates/clipboardx-updater",
     "crates/clipboardx-app",
 ];
 
-const ALLOWED_UNSAFE_PREFIX: &str = "crates/clipboardx-platform/src/ffi/";
+const ALLOWED_UNSAFE_PREFIXES: &[&str] = &[
+    "crates/clipboardx-platform-win/",
+    "crates/clipboardx-platform-macos/",
+    "crates/clipboardx-platform-linux/",
+];
+
+const PURE_SAFE_CRATE_ROOTS: &[&str] = &[
+    "crates/clipboardx-model/src/lib.rs",
+    "crates/clipboardx-storage/src/lib.rs",
+    "crates/clipboardx-core/src/lib.rs",
+    "crates/clipboardx-platform-shared/src/lib.rs",
+    "crates/clipboardx-platform/src/lib.rs",
+    "crates/clipboardx-ocr/src/lib.rs",
+    "crates/clipboardx-updater/src/lib.rs",
+    "crates/clipboardx-app/src/main.rs",
+];
+
+const PLATFORM_OS_CRATES: &[&str] = &[
+    "clipboardx-platform-win",
+    "clipboardx-platform-macos",
+    "clipboardx-platform-linux",
+];
+
+const APP_TARGET_OS_WHITELIST_FILES: &[&str] = &["crates/clipboardx-app/src/shell/policy.rs"];
 
 /// Pre-existing `#[allow(clippy::too_many_arguments)]` debt outside the active refactoring scope.
 /// Ratchet invariant: no new files, no other clippy lints, and no count increases are ever allowed.
@@ -209,6 +236,7 @@ struct ParsedCrateManifest {
     name: String,
     inherits_workspace_lints: bool,
     internal_deps: BTreeSet<String>,
+    unconditional_internal_deps: BTreeSet<String>,
 }
 
 fn is_dependency_section(section: &str) -> bool {
@@ -219,6 +247,10 @@ fn is_dependency_section(section: &str) -> bool {
             && (section.ends_with(".dependencies")
                 || section.ends_with(".dev-dependencies")
                 || section.ends_with(".build-dependencies")))
+}
+
+fn is_unconditional_dependency_section(section: &str) -> bool {
+    section == "dependencies" || section == "dev-dependencies" || section == "build-dependencies"
 }
 
 fn parse_crate_manifest(toml_src: &str) -> ParsedCrateManifest {
@@ -238,6 +270,7 @@ fn parse_crate_manifest(toml_src: &str) -> ParsedCrateManifest {
                     let dep_name = dep_name.trim_matches('"').trim();
                     if dep_name.starts_with("clipboardx-") {
                         out.internal_deps.insert(dep_name.to_owned());
+                        out.unconditional_internal_deps.insert(dep_name.to_owned());
                     }
                 }
             }
@@ -268,6 +301,9 @@ fn parse_crate_manifest(toml_src: &str) -> ParsedCrateManifest {
             let dep_name = key.split('.').next().unwrap_or("").trim().trim_matches('"');
             if dep_name.starts_with("clipboardx-") {
                 out.internal_deps.insert(dep_name.to_owned());
+                if is_unconditional_dependency_section(&section) {
+                    out.unconditional_internal_deps.insert(dep_name.to_owned());
+                }
             }
         }
     }
@@ -562,26 +598,68 @@ fn skip_cfg_test_item_end(bytes: &[u8], start: usize) -> usize {
     len
 }
 
-fn find_unsafe_keyword_lines(stripped: &str) -> Vec<usize> {
-    let mut lines = Vec::new();
-    for (idx, line) in stripped.lines().enumerate() {
-        let mut token = String::new();
-        for ch in line.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                token.push(ch);
-            } else {
-                if token == "unsafe" {
-                    lines.push(idx + 1);
-                    break;
-                }
-                token.clear();
+fn line_contains_ident_token(line: &str, target: &str) -> bool {
+    let mut token = String::new();
+    for ch in line.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            token.push(ch);
+        } else {
+            if token == target {
+                return true;
             }
-        }
-        if token == "unsafe" && lines.last().copied() != Some(idx + 1) {
-            lines.push(idx + 1);
+            token.clear();
         }
     }
-    lines
+    token == target
+}
+
+fn find_ident_token_lines(stripped: &str, target: &str) -> Vec<usize> {
+    stripped
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| line_contains_ident_token(line, target).then_some(idx + 1))
+        .collect()
+}
+
+fn find_unsafe_keyword_lines(stripped: &str) -> Vec<usize> {
+    find_ident_token_lines(stripped, "unsafe")
+}
+
+fn is_allowed_unsafe_path(rel: &str) -> bool {
+    ALLOWED_UNSAFE_PREFIXES
+        .iter()
+        .any(|prefix| rel.starts_with(prefix))
+}
+
+fn has_crate_forbid_unsafe_code(stripped: &str) -> bool {
+    let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("#![forbid(unsafe_code)]")
+}
+
+fn is_allowed_windows_subsystem_attr(raw_line: &str) -> bool {
+    let without_line_comment = raw_line.split("//").next().unwrap_or("");
+    let compact: String = without_line_comment
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    compact.starts_with("#![cfg_attr(")
+        && compact.contains("target_os=\"windows\"")
+        && compact.ends_with(",windows_subsystem=\"windows\")]")
+}
+
+fn toml_line_contains_word_ci(line: &str, target: &str) -> bool {
+    let mut token = String::new();
+    for ch in line.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            token.push(ch.to_ascii_lowercase());
+        } else {
+            if token == target {
+                return true;
+            }
+            token.clear();
+        }
+    }
+    token == target
 }
 
 fn find_allow_attributes(code: &str) -> Vec<(usize, bool, String)> {
@@ -631,7 +709,7 @@ fn find_allow_attributes(code: &str) -> Vec<(usize, bool, String)> {
 }
 
 #[test]
-fn axiom_seven_crate_dag_dependencies_and_workspace_lints() -> TestResult {
+fn axiom_eleven_crate_dag_dependencies_and_workspace_lints() -> TestResult {
     let root = workspace_root()?;
     let root_toml = fs::read_to_string(root.join("Cargo.toml"))?;
     let actual_members = parse_workspace_members(&root_toml);
@@ -641,15 +719,43 @@ fn axiom_seven_crate_dag_dependencies_and_workspace_lints() -> TestResult {
         .collect();
     assert_eq!(
         actual_members, expected_members,
-        "workspace members must strictly match the 7-crate hexagonal architecture"
+        "workspace members must strictly match the 11-crate physically isolated hexagonal architecture"
     );
 
     let allowed_deps: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::from([
         ("clipboardx-model", BTreeSet::new()),
         ("clipboardx-storage", BTreeSet::from(["clipboardx-model"])),
-        ("clipboardx-platform", BTreeSet::from(["clipboardx-model"])),
         ("clipboardx-ocr", BTreeSet::from(["clipboardx-model"])),
-        ("clipboardx-updater", BTreeSet::from(["clipboardx-model"])),
+        (
+            "clipboardx-platform-shared",
+            BTreeSet::from(["clipboardx-model"]),
+        ),
+        (
+            "clipboardx-platform-win",
+            BTreeSet::from(["clipboardx-model", "clipboardx-platform-shared"]),
+        ),
+        (
+            "clipboardx-platform-macos",
+            BTreeSet::from(["clipboardx-model", "clipboardx-platform-shared"]),
+        ),
+        (
+            "clipboardx-platform-linux",
+            BTreeSet::from(["clipboardx-model", "clipboardx-platform-shared"]),
+        ),
+        (
+            "clipboardx-platform",
+            BTreeSet::from([
+                "clipboardx-model",
+                "clipboardx-platform-shared",
+                "clipboardx-platform-win",
+                "clipboardx-platform-macos",
+                "clipboardx-platform-linux",
+            ]),
+        ),
+        (
+            "clipboardx-updater",
+            BTreeSet::from(["clipboardx-model", "clipboardx-platform"]),
+        ),
         (
             "clipboardx-core",
             BTreeSet::from(["clipboardx-model", "clipboardx-storage"]),
@@ -703,12 +809,23 @@ fn axiom_seven_crate_dag_dependencies_and_workspace_lints() -> TestResult {
             }
         }
 
+        // `clipboardx-platform` must only link OS backend crates via target-gated sections.
+        if parsed.name == "clipboardx-platform" {
+            for os_crate in PLATFORM_OS_CRATES {
+                if parsed.unconditional_internal_deps.contains(*os_crate) {
+                    violations.push(format!(
+                        "clipboardx-platform: `{os_crate}` must be linked only under `[target.'cfg(...)'.dependencies]`"
+                    ));
+                }
+            }
+        }
+
         graph.insert(parsed.name, parsed.internal_deps);
     }
 
     assert!(
         violations.is_empty(),
-        "7-crate DAG architectural violations:\n{}",
+        "11-crate DAG architectural violations:\n{}",
         violations.join("\n")
     );
 
@@ -759,18 +876,35 @@ fn axiom_seven_crate_dag_dependencies_and_workspace_lints() -> TestResult {
 }
 
 #[test]
-fn axiom_unsafe_strictly_isolated_to_platform_ffi() -> TestResult {
+fn axiom_unsafe_strictly_isolated_to_platform_os_crates() -> TestResult {
     let root = workspace_root()?;
+    let mut violations = Vec::new();
+
+    // All 8 non-OS crates must explicitly enforce `#![forbid(unsafe_code)]` at their crate root.
+    for crate_root_rel in PURE_SAFE_CRATE_ROOTS {
+        let full = root.join(crate_root_rel);
+        if !full.is_file() {
+            violations.push(format!("{crate_root_rel}: missing pure-safe crate root"));
+            continue;
+        }
+        let src = fs::read_to_string(&full)?;
+        let stripped = strip_rust_comments_and_literals(&src);
+        if !has_crate_forbid_unsafe_code(&stripped) {
+            violations.push(format!(
+                "{crate_root_rel}: missing mandatory `#![forbid(unsafe_code)]` crate attribute"
+            ));
+        }
+    }
+
     let rs_files = collect_crate_src_rs_files(&root)?;
     assert!(
         !rs_files.is_empty(),
         "expected Rust source files under crates/"
     );
 
-    let mut violations = Vec::new();
     for path in rs_files {
         let rel = rel_posix(&root, &path)?;
-        if rel.starts_with(ALLOWED_UNSAFE_PREFIX) {
+        if is_allowed_unsafe_path(&rel) {
             continue;
         }
         let src = fs::read_to_string(&path)?;
@@ -778,13 +912,13 @@ fn axiom_unsafe_strictly_isolated_to_platform_ffi() -> TestResult {
 
         for line in find_unsafe_keyword_lines(&stripped) {
             violations.push(format!(
-                "{rel}:{line}: forbidden `unsafe` token outside {ALLOWED_UNSAFE_PREFIX}"
+                "{rel}:{line}: forbidden `unsafe` token outside {ALLOWED_UNSAFE_PREFIXES:?}"
             ));
         }
         for (line, _is_inner, lint) in find_allow_attributes(&stripped) {
             if lint == "unsafe_code" {
                 violations.push(format!(
-                    "{rel}:{line}: forbidden `allow(unsafe_code)` outside {ALLOWED_UNSAFE_PREFIX}"
+                    "{rel}:{line}: forbidden `allow(unsafe_code)` outside {ALLOWED_UNSAFE_PREFIXES:?}"
                 ));
             }
         }
@@ -926,12 +1060,143 @@ fn axiom_brand_asset_ssot_integrity() -> TestResult {
 }
 
 #[test]
+fn axiom_no_legacy_platform_ffi_or_diagnostics() -> TestResult {
+    let root = workspace_root()?;
+    let legacy_ffi = root.join("crates/clipboardx-platform/src/ffi");
+    let legacy_diagnostics = root.join("crates/clipboardx-platform/src/diagnostics.rs");
+
+    assert!(
+        !legacy_ffi.exists(),
+        "legacy monolith directory `crates/clipboardx-platform/src/ffi` must not exist"
+    );
+    assert!(
+        !legacy_diagnostics.exists(),
+        "legacy `crates/clipboardx-platform/src/diagnostics.rs` must not exist (superseded by `clipboardx-model::capabilities`)"
+    );
+    Ok(())
+}
+
+#[test]
+fn axiom_no_enigo_dependency_in_workspace() -> TestResult {
+    let root = workspace_root()?;
+    let mut manifests = vec![root.join("Cargo.toml")];
+    for member in EXPECTED_WORKSPACE_MEMBERS {
+        manifests.push(root.join(member).join("Cargo.toml"));
+    }
+
+    let mut violations = Vec::new();
+    for manifest_path in manifests {
+        let rel = rel_posix(&root, &manifest_path)?;
+        let content = fs::read_to_string(&manifest_path)?;
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line = strip_toml_comment(raw_line);
+            if toml_line_contains_word_ci(line, "enigo") {
+                violations.push(format!(
+                    "{rel}:{}: forbidden `enigo` dependency reference",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "zero-enigo axiom violated:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn axiom_no_process_docs_superpowers_directory() -> TestResult {
+    let root = workspace_root()?;
+    let superpowers_dir = root.join("docs/superpowers");
+    assert!(
+        !superpowers_dir.exists(),
+        "process AI document directory `docs/superpowers` must not exist in the repository"
+    );
+    Ok(())
+}
+
+#[test]
+fn axiom_no_macos_update_module_in_app() -> TestResult {
+    let root = workspace_root()?;
+    let legacy_macos_update = root.join("crates/clipboardx-app/src/macos_update.rs");
+    assert!(
+        !legacy_macos_update.exists(),
+        "legacy `crates/clipboardx-app/src/macos_update.rs` must not exist (updater lifecycle belongs in `clipboardx-updater`)"
+    );
+    Ok(())
+}
+
+#[test]
+fn axiom_no_target_os_leak_in_app() -> TestResult {
+    let root = workspace_root()?;
+    let app_src_dir = root.join("crates/clipboardx-app/src");
+    let mut files = Vec::new();
+    collect_files_recursive(&app_src_dir, &mut files)?;
+
+    let mut violations = Vec::new();
+    for path in files {
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let rel = rel_posix(&root, &path)?;
+        if APP_TARGET_OS_WHITELIST_FILES.contains(&rel.as_str()) {
+            continue;
+        }
+
+        let src = fs::read_to_string(&path)?;
+        let stripped = strip_rust_comments_and_literals(&src);
+        let raw_lines: Vec<&str> = src.lines().collect();
+        let stripped_lines: Vec<&str> = stripped.lines().collect();
+
+        let mut seen_windows_subsystem_attr = false;
+        let mut seen_fn_main = false;
+
+        for (idx, stripped_line) in stripped_lines.iter().enumerate() {
+            let line_no = idx + 1;
+            if rel == "crates/clipboardx-app/src/main.rs"
+                && stripped_line.contains("fn main")
+                && line_contains_ident_token(stripped_line, "main")
+            {
+                seen_fn_main = true;
+            }
+            if !line_contains_ident_token(stripped_line, "target_os") {
+                continue;
+            }
+
+            let raw_line = raw_lines.get(idx).copied().unwrap_or_default();
+            if rel == "crates/clipboardx-app/src/main.rs"
+                && !seen_fn_main
+                && !seen_windows_subsystem_attr
+                && is_allowed_windows_subsystem_attr(raw_line)
+            {
+                seen_windows_subsystem_attr = true;
+                continue;
+            }
+
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `target_os` conditional compilation outside whitelist ({APP_TARGET_OS_WHITELIST_FILES:?} or crate-top windows_subsystem attr)"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "clipboardx-app zero-target_os axiom violated:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
 fn lexer_strips_comments_strings_and_cfg_test_accurately() {
     let sample = r##"
 // unsafe { comment_only() }
 /* nested /* unsafe { block() } */ still comment */
 pub fn clean<'a>(s: &'a str) -> &'a str {
-    let msg = "unsafe #[allow(clippy::unwrap_used)]";
+    let msg = "unsafe #[allow(clippy::unwrap_used)] target_os";
     let raw = r#"unsafe { raw_string }"#;
     let ch = '\'';
     let _ = (msg, raw, ch);
@@ -951,11 +1216,25 @@ mod tests {
         find_unsafe_keyword_lines(&stripped).is_empty(),
         "comments and strings must not trigger unsafe detection"
     );
+    assert!(
+        find_ident_token_lines(&stripped, "target_os").is_empty(),
+        "comments and strings must not trigger target_os detection"
+    );
     let prod = mask_cfg_test_items(&stripped);
     assert!(
         find_allow_attributes(&prod).is_empty(),
         "#[cfg(test)] module must be excluded from production allow scan"
     );
+
+    assert!(is_allowed_windows_subsystem_attr(
+        r#"#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]"#
+    ));
+    assert!(is_allowed_windows_subsystem_attr(
+        r#"#![cfg_attr(all(not(test), target_os = "windows"), windows_subsystem = "windows")]"#
+    ));
+    assert!(!is_allowed_windows_subsystem_attr(
+        r#"#[cfg(target_os = "macos")]"#
+    ));
 
     let bad = r#"
 pub fn bad_fn() {

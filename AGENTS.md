@@ -11,29 +11,64 @@
 
 ---
 
-## 2. 六边形架构与严格 DAG 依赖
+## 2. 11-Crate 物理隔离六边形架构与严格 DAG 依赖
 
 ```text
 ClipboardX/
-├── Cargo.toml                  # Workspace 配置与强制 lint
-├── rustfmt.toml                # 统一格式化配置
-├── locales/                    # 编译期嵌入 i18n (zh-CN.yml / en-US.yml)
-├── assets/                     # 图标、品牌资源与内嵌字体
+├── Cargo.toml                           # Workspace 配置与强制 lint（11 个成员 crate）
+├── rustfmt.toml                         # 统一格式化配置
+├── locales/                             # 编译期嵌入 i18n (zh-CN.yml / en-US.yml)
+├── assets/                              # 图标、品牌资源与内嵌字体
 └── crates/
-    ├── clipboardx-model/       # [SSOT] 领域模型、强类型枚举、ThemeTokens、配置 Schema、Port Traits、领域错误
-    ├── clipboardx-core/        # 纯业务逻辑：内容解析、多维检索(FTS5/拼音/正则/模糊)、去重淘汰、.cbx 归档
-    ├── clipboardx-storage/     # 加密持久化：SQLCipher 双库、CAS XChaCha20 Blob、缩略图缓存、密钥环与信封加密
-    ├── clipboardx-platform/    # 三端原生桥：剪贴板监听、隐私门禁、热键状态机、焦点恢复与模拟连填 (unsafe 唯一隔离区)
-    ├── clipboardx-ocr/         # OCR 适配器：系统原生 + 在线/本地插件管理 + 子进程池
-    ├── clipboardx-updater/     # 可选更新：Releases 签名清单、Ed25519 验签、SHA-256 校验与原子替换
-    └── clipboardx-app/         # GPUI 桌面端（按功能垂直组织：shell / history / vault / settings / theme）
+    ├── clipboardx-model/                # [SSOT][forbid(unsafe)] 领域模型、强类型枚举、PlatformCapabilities、DisplaySession、SelfUpdateStrategy、ThemeTokens、配置 Schema、Port Traits、领域错误
+    ├── clipboardx-platform-shared/      # [forbid(unsafe)] 纯安全共享基座：6 大正交 Trait + 几何/多屏坐标/窗口角色/单实例锁/隐私标记/拖放编解码/键位算法
+    ├── clipboardx-platform-win/         # [unsafe 隔离区] Windows Win32/DWM/OLE/WH_KEYBOARD_LL（focus/input/hotkey_hook/window/transition/display/drag_ole/system）
+    ├── clipboardx-platform-macos/       # [unsafe 隔离区] macOS AppKit/CGEvent/AX/NSScreen（objc_bridge/focus/input/window/display/drag_cocoa/system）
+    ├── clipboardx-platform-linux/       # [unsafe 隔离区] Linux X11(dlopen libX11/libXrandr/libXtst 零 enigo) + Wayland（x11_dl/focus/input/window/display/drag_xdnd/system）
+    ├── clipboardx-platform/             # [forbid(unsafe)] 纯安全统一门面：按 cfg(target_os) 仅链接当前平台 OS crate；提供序列号防自回环、粘贴前验靶、Wayland 轻量防风暴、热键状态机与托盘
+    ├── clipboardx-storage/              # [forbid(unsafe)] 加密持久化：SQLCipher 双库、CAS XChaCha20 Blob、缩略图缓存、密钥环与信封加密
+    ├── clipboardx-core/                 # [forbid(unsafe)] 纯业务逻辑：内容解析、多维检索(FTS5/拼音/正则/模糊)、去重淘汰、Ditto 迁移、.cbx 归档
+    ├── clipboardx-ocr/                  # [forbid(unsafe)] OCR 适配器：系统原生 + 在线/本地插件管理 + 子进程池
+    ├── clipboardx-updater/              # [forbid(unsafe)] 三端零胶水更新闭环：Releases 签名清单、Ed25519 验签、SHA-256 校验、策略探测与原子替换/事务回滚
+    └── clipboardx-app/                  # [forbid(unsafe)] GPUI 桌面端：消费 PlatformCapabilities 与 shell/policy.rs，业务/UI 层零 #[cfg(target_os)]（shell / history / vault / settings / theme）
 ```
 
-**依赖方向（严禁反向或循环依赖）**：
-- `clipboardx-model` 不依赖任何内部 crate。
-- `clipboardx-storage`、`clipboardx-platform`、`clipboardx-ocr`、`clipboardx-updater` 仅依赖 `clipboardx-model`。
-- `clipboardx-core` 仅依赖 `clipboardx-model` 与 `clipboardx-storage`。
-- `clipboardx-app` 作为顶层装配者协调上述所有 crate。
+**严格 DAG 依赖边（严禁反向、越层或循环依赖）**：
+- `clipboardx-model`：不依赖任何内部 crate。
+- `clipboardx-storage`、`clipboardx-ocr`、`clipboardx-platform-shared`：仅依赖 `clipboardx-model`。
+- `clipboardx-platform-win`、`clipboardx-platform-macos`、`clipboardx-platform-linux`：仅依赖 `clipboardx-model` 与 `clipboardx-platform-shared`；**三端 OS crate 之间严禁互相依赖**。
+- `clipboardx-platform`：依赖 `clipboardx-model`、`clipboardx-platform-shared`，且通过 `[target.'cfg(...)'.dependencies]` 仅条件链接当前目标平台的单个 OS crate（`clipboardx-platform-{win,macos,linux}`）。
+- `clipboardx-updater`：仅依赖 `clipboardx-model` 与 `clipboardx-platform`。
+- `clipboardx-core`：仅依赖 `clipboardx-model` 与 `clipboardx-storage`。
+- `clipboardx-app`：仅依赖 `clipboardx-model`、`clipboardx-core`、`clipboardx-storage`、`clipboardx-platform`、`clipboardx-ocr` 与 `clipboardx-updater`；**严禁直接依赖三端 OS crate 或 `clipboardx-platform-shared`**。
+
+### 2.1 三端差异隔离与单点排障映射表
+
+> **核心隔离铁律**：平台差异被物理锁定在各自的 OS crate 内，通过 `clipboardx-platform-shared` 的 6 大正交 Trait（`SystemBackend` / `FocusBackend` / `InputBackend` / `WindowBackend` / `DisplayBackend` / `DragBackend`）与 `clipboardx-model::PlatformCapabilities` 向上收敛——**修改任一端问题绝不牵动核心业务与其他两端**。
+
+| 平台 / 层级 | 故障域 / 差异点 | 唯一改动入口文件 |
+| :--- | :--- | :--- |
+| **Windows** | `WH_KEYBOARD_LL` 全局热键与系统保留键（`Win+V`）录制 | `crates/clipboardx-platform-win/src/hotkey_hook.rs` |
+| **Windows** | `SendInput` 原子粘贴/连填、物理键鼠状态轮询 | `crates/clipboardx-platform-win/src/input.rs` |
+| **Windows** | 前台窗口捕获/恢复/验靶、插入符（Caret）位置与运行应用枚举 | `crates/clipboardx-platform-win/src/focus.rs` |
+| **Windows** | 透明阴影、`WM_NCHITTEST` 穿透、无边框拖放缩放与置顶角色 | `crates/clipboardx-platform-win/src/window.rs` |
+| **Windows** | DWM Cloak + 冻帧幕布零撕裂原子窗口切换 | `crates/clipboardx-platform-win/src/transition.rs` |
+| **Windows** | OLE `DoDragDrop` / `IDataObject` 跨应用原生拖出 | `crates/clipboardx-platform-win/src/drag_ole.rs` |
+| **Windows** | 多屏 HiDPI 工作区、剪贴板序列号/保密格式与单实例 Mutex | `crates/clipboardx-platform-win/src/{display,system}.rs` |
+| **macOS** | Objective-C / AppKit / CG / AX FFI 桥接与内存守卫 | `crates/clipboardx-platform-macos/src/objc_bridge.rs` |
+| **macOS** | 外部应用焦点激活/验靶、AX 插入符查询与运行应用枚举 | `crates/clipboardx-platform-macos/src/focus.rs` |
+| **macOS** | 无 Dock 驻留（`Accessory`）、全屏 Spaces 置顶与窗口边界 | `crates/clipboardx-platform-macos/src/window.rs` |
+| **macOS** | `CGEvent` 原子粘贴/按键、`AXIsProcessTrusted` 实时权限探测 | `crates/clipboardx-platform-macos/src/input.rs` |
+| **macOS** | 异构 Retina 多屏每屏 `backingScaleFactor` 工作区换算 | `crates/clipboardx-platform-macos/src/display.rs` |
+| **macOS** | `NSDraggingSession` 原生拖出、`NSPasteboard` 序列号/UTI 与 `renamex_np` | `crates/clipboardx-platform-macos/src/{drag_cocoa,system}.rs` |
+| **Linux** | `libX11` / `libXrandr` / `libXtst` 动态 `dlopen` 符号与错误处理 | `crates/clipboardx-platform-linux/src/x11_dl.rs` |
+| **Linux** | XTest 原子粘贴（零 `enigo`）与 `XQueryKeymap` / `XQueryPointer` | `crates/clipboardx-platform-linux/src/input.rs` |
+| **Linux** | XDND v5 源协议跨应用原生拖出 | `crates/clipboardx-platform-linux/src/drag_xdnd.rs` |
+| **Linux** | EWMH 焦点/验靶、无边框拖放缩放与 XRandR 多屏工作区 | `crates/clipboardx-platform-linux/src/{focus,window,display}.rs` |
+| **Linux** | X11 / XWayland / 纯 Wayland 能力分级与 X11 `TARGETS` 保密探测 | `crates/clipboardx-platform-linux/src/system.rs` |
+| **共享基座** | 6 大正交 Trait 契约、几何算法、角色互斥表、保密标记表、拖放编解码 | `crates/clipboardx-platform-shared/src/{traits,geometry,window_roles,privacy_markers,drag_codec,keymap,single_instance}.rs` |
+| **纯安全门面** | 序列号防自回环、Wayland 轻量防风暴、粘贴前验靶、双模热键状态机 | `crates/clipboardx-platform/src/{clipboard,privacy,bridge,hotkey}.rs` |
+| **UI 策略层** | 能力驱动的 UI 差异（阴影边距、缩放/贴纸拖动方式、快捷键文案） | `crates/clipboardx-model/src/capabilities.rs`、`crates/clipboardx-app/src/shell/policy.rs` |
 
 ---
 
@@ -50,10 +85,10 @@ ClipboardX/
 
 - **强制配置**：`edition = "2024"`，`rust-version = "1.89"`。
 - **生产代码 Lint**：`clippy::unwrap_used = "deny"`、`clippy::expect_used = "deny"`、`clippy::panic = "deny"`、`clippy::todo = "deny"`、`clippy::unimplemented = "deny"`。
-- **内存安全**：全仓 `unsafe_code = "forbid"`（仅 `clipboardx-platform` 的 OS FFI 最小作用域例外，且每块必须附带 `// SAFETY: ...` 不变式说明）；密钥与口令字节统一使用 `zeroize::Zeroizing<...>`；剪贴板临时写回与还原操作必须封装 RAII Guard。
+- **内存安全**：全仓 `unsafe_code = "forbid"`，唯一允许 `unsafe` 的物理隔离例外区收紧为 `crates/clipboardx-platform-{win,macos,linux}/`（其余 8 个 crate 全部强制 `#![forbid(unsafe_code)]` 且源码零 `unsafe`），且每块 `unsafe` 必须附带 `// SAFETY: ...` 不变式说明；密钥与口令字节统一使用 `zeroize::Zeroizing<...>`；剪贴板临时写回与还原操作必须封装 RAII Guard。
 - **错误处理与日志**：统一使用 `thiserror` 强类型错误与 `?` 传播；`tracing` 日志严禁输出剪贴板明文、账号或密码。
-- **注释规范**：注释只说明代码明确意图与非显而易见的原因，不夹杂无关信息。
-- **提交前门禁**：`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 必须全绿无警告，禁止通过 `#[allow(...)]` 绕过。
+- **注释与仓库洁净规范**：注释只说明代码明确意图与非显而易见的原因，不夹杂无关信息；**严禁在仓库中提交 `docs/superpowers/` 等过程性 AI 文档**；严禁引入 `enigo` 依赖或在 `clipboardx-app` 业务/UI 层散落 `#[cfg(target_os)]`（仅允许 `shell/policy.rs` 与 `main.rs` 顶部 `windows_subsystem` 声明）。
+- **提交前门禁**：`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `crates/clipboardx-model/tests/architecture_axioms.rs` 架构公理门禁）必须全绿无警告，禁止通过 `#[allow(...)]` 绕过。
 - **测试组织**：单元测试内联于源码底部 `#[cfg(test)] mod tests`；集成/契约测试置于各 crate 的 `tests/` 目录。
 
 ---
