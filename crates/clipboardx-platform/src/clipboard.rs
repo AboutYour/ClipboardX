@@ -660,11 +660,452 @@ pub fn write_clipboard_payload(
     result
 }
 
+/// Native OS clipboard format identifier for raw PNG byte streams used on the zero-decode fast path.
+#[cfg(target_os = "windows")]
+const NATIVE_PNG_CLIPBOARD_FORMAT: &str = "PNG";
+#[cfg(target_os = "macos")]
+const NATIVE_PNG_CLIPBOARD_FORMAT: &str = "public.png";
+#[cfg(target_os = "linux")]
+const NATIVE_PNG_CLIPBOARD_FORMAT: &str = "image/png";
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+const NATIVE_PNG_CLIPBOARD_FORMAT: &str = "image/png";
+
+/// Upper bound on single-line plain text length treated as auxiliary `alt`/filename metadata
+/// alongside a pure single-`<img>` HTML wrapper copied from a browser.
+const MAX_IMAGE_SHELL_ALT_CHARS: usize = 120;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PngPassthroughResult {
+    /// Valid PNG/IHDR header within anti-OOM bounds; returned zero-copy without pixel decode.
+    Passthrough {
+        payload: ClipboardPayload,
+        hash: String,
+    },
+    /// Valid PNG/IHDR header whose declared dimensions exceed the anti-OOM budget;
+    /// must be rejected immediately without falling back to `ctx.get_image()`.
+    Oversized { width: u32, height: u32 },
+    /// Raw bytes do not start with a valid PNG/IHDR header (e.g. DIB/TIFF/BMP);
+    /// caller should fall back to `ctx.get_image()` decode and PNG encoding.
+    Fallback,
+}
+
+/// Evaluates raw bytes read from the OS native PNG clipboard format.
+/// Valid headers within anti-OOM bounds are wrapped zero-copy into `ClipboardPayload::Image`;
+/// oversized headers are rejected immediately before any pixel decoder can allocate memory.
+fn try_extract_passthrough_png_payload(raw_bytes: Vec<u8>) -> PngPassthroughResult {
+    let Some((width, height)) = read_png_ihdr_dimensions(&raw_bytes) else {
+        return PngPassthroughResult::Fallback;
+    };
+    if !dimensions_within_decode_budget(width, height) {
+        return PngPassthroughResult::Oversized { width, height };
+    }
+    let payload = ClipboardPayload::Image {
+        png_bytes: raw_bytes,
+        width,
+        height,
+    };
+    let hash = payload_hash(&payload);
+    PngPassthroughResult::Passthrough { payload, hash }
+}
+
+fn resolve_clipboard_image_payload<F>(
+    native_png_bytes: Option<Vec<u8>>,
+    fallback_decode: F,
+) -> Option<(ClipboardPayload, String)>
+where
+    F: FnOnce() -> Option<(ClipboardPayload, String)>,
+{
+    if let Some(raw_png) = native_png_bytes {
+        match try_extract_passthrough_png_payload(raw_png) {
+            PngPassthroughResult::Passthrough { payload, hash } => {
+                return Some((payload, hash));
+            }
+            PngPassthroughResult::Oversized { width, height } => {
+                tracing::warn!(
+                    width,
+                    height,
+                    "skipping oversized native PNG clipboard payload before decode to prevent OOM"
+                );
+                return None;
+            }
+            PngPassthroughResult::Fallback => {}
+        }
+    }
+    fallback_decode()
+}
+
+fn has_native_png_format(ctx: &ClipboardContext) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // On both Linux X11 and Wayland backends in `clipboard-rs`, `ContentFormat::Image`
+        // already checks the `"image/png"` MIME target, avoiding a redundant IPC round-trip.
+        let _ = ctx;
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ctx.has(ContentFormat::Other(NATIVE_PNG_CLIPBOARD_FORMAT.to_owned()))
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SingleImageHtmlShell {
+    src: Option<String>,
+    alt: Option<String>,
+    title: Option<String>,
+}
+
+fn decode_basic_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input.as_bytes()[i] == b'&'
+            && let Some(rel_semi) = input[i..].find(';')
+        {
+            let entity = &input[i + 1..i + rel_semi];
+            let decoded = match entity {
+                "amp" | "AMP" => Some('&'),
+                "quot" | "QUOT" => Some('"'),
+                "apos" | "APOS" | "#39" | "#x27" | "#X27" => Some('\''),
+                "lt" | "LT" => Some('<'),
+                "gt" | "GT" => Some('>'),
+                "nbsp" | "NBSP" | "#160" | "#xa0" | "#xA0" | "#XA0" => Some(' '),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += rel_semi + 1;
+                continue;
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_ignorable_html_whitespace_entity(entity: &str) -> bool {
+    let lower = entity.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "nbsp"
+            | "ensp"
+            | "emsp"
+            | "thinsp"
+            | "zwnj"
+            | "zwj"
+            | "#9"
+            | "#10"
+            | "#13"
+            | "#32"
+            | "#160"
+            | "#x9"
+            | "#x09"
+            | "#xa"
+            | "#x0a"
+            | "#xd"
+            | "#x0d"
+            | "#x20"
+            | "#xa0"
+            | "#x00a0"
+            | "#8203"
+            | "#x200b"
+            | "#65279"
+            | "#xfeff"
+    )
+}
+
+fn find_html_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_tag_end_ci(html: &str, start: usize, tag_name: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let rel_lt = html[i..].find('<')?;
+        let lt = i + rel_lt;
+        if bytes.get(lt + 1) == Some(&b'/') {
+            let mut name_start = lt + 2;
+            while name_start < bytes.len() && bytes[name_start].is_ascii_whitespace() {
+                name_start += 1;
+            }
+            let mut name_end = name_start;
+            while name_end < bytes.len()
+                && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
+            {
+                name_end += 1;
+            }
+            if html[name_start..name_end].eq_ignore_ascii_case(tag_name)
+                && let Some(gt) = find_html_tag_end(html, name_end)
+            {
+                return Some(gt + 1);
+            }
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+fn parse_img_tag_attributes(attr_slice: &str, shell: &mut SingleImageHtmlShell) {
+    let bytes = attr_slice.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &attr_slice[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let raw_val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            let val = &attr_slice[val_start..i];
+            if i < bytes.len() && bytes[i] == q {
+                i += 1;
+            }
+            val
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            &attr_slice[val_start..i]
+        };
+
+        if attr_name.eq_ignore_ascii_case("src") {
+            shell.src = Some(decode_basic_html_entities(raw_val));
+        } else if attr_name.eq_ignore_ascii_case("alt") {
+            shell.alt = Some(decode_basic_html_entities(raw_val));
+        } else if attr_name.eq_ignore_ascii_case("title") {
+            shell.title = Some(decode_basic_html_entities(raw_val));
+        }
+    }
+}
+
+/// Detects browser "Copy Image" HTML fragments that wrap a single `<img>` element inside
+/// boilerplate comments/tags (`<!--StartFragment-->`, `<html>`, `<body>`, `<meta>`, `<style>`,
+/// `<a>`, `<figure>`, `<picture>`) with zero visible text outside tags and no table markup.
+fn extract_single_image_html_shell(html: &str) -> Option<SingleImageHtmlShell> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut img_count = 0usize;
+    let mut shell = SingleImageHtmlShell::default();
+
+    while i < len {
+        if bytes[i] == b'<' {
+            // HTML comments: `<!--StartFragment-->`, `<!--EndFragment-->`, etc.
+            if html[i..].starts_with("<!--") {
+                if let Some(rel_end) = html[i + 4..].find("-->") {
+                    i = i + 4 + rel_end + 3;
+                    continue;
+                }
+                break;
+            }
+
+            let next = bytes.get(i + 1).copied();
+            let starts_tag = matches!(
+                next,
+                Some(b'/' | b'!' | b'?') | Some(b'a'..=b'z') | Some(b'A'..=b'Z')
+            );
+            if starts_tag {
+                let Some(tag_end) = find_html_tag_end(html, i + 1) else {
+                    break;
+                };
+                if !matches!(next, Some(b'!' | b'?')) {
+                    let is_closing = next == Some(b'/');
+                    let mut name_start = if is_closing { i + 2 } else { i + 1 };
+                    while name_start < tag_end && bytes[name_start].is_ascii_whitespace() {
+                        name_start += 1;
+                    }
+                    let mut name_end = name_start;
+                    while name_end < tag_end
+                        && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
+                    {
+                        name_end += 1;
+                    }
+                    let tag_name = &html[name_start..name_end];
+                    let is_self_closing = html[name_end..tag_end].trim_end().ends_with('/');
+
+                    if !is_closing {
+                        if tag_name.eq_ignore_ascii_case("table")
+                            || tag_name.eq_ignore_ascii_case("tr")
+                            || tag_name.eq_ignore_ascii_case("td")
+                            || tag_name.eq_ignore_ascii_case("th")
+                        {
+                            return None;
+                        }
+                        if tag_name.eq_ignore_ascii_case("img") {
+                            img_count += 1;
+                            if img_count > 1 {
+                                return None;
+                            }
+                            parse_img_tag_attributes(&html[name_end..tag_end], &mut shell);
+                        } else if !is_self_closing
+                            && (tag_name.eq_ignore_ascii_case("style")
+                                || tag_name.eq_ignore_ascii_case("script")
+                                || tag_name.eq_ignore_ascii_case("title"))
+                        {
+                            if let Some(after_close) =
+                                find_closing_tag_end_ci(html, tag_end + 1, tag_name)
+                            {
+                                i = after_close;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+                i = tag_end + 1;
+                continue;
+            }
+        }
+
+        // Skip whitespace-only HTML entities such as `&nbsp;` outside tags.
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = html[i..].find(';')
+            && rel_semi <= 10
+            && is_ignorable_html_whitespace_entity(&html[i + 1..i + rel_semi])
+        {
+            i += rel_semi + 1;
+            continue;
+        }
+
+        let Some(ch) = html[i..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() && ch != '\u{200B}' && ch != '\u{FEFF}' {
+            // Visible text exists outside tags -> real rich-text selection, not an image shell.
+            return None;
+        }
+        i += ch.len_utf8();
+    }
+
+    (img_count == 1).then_some(shell)
+}
+
+fn is_single_image_url_like(s: &str) -> bool {
+    if s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:image/")
+        || lower.starts_with("blob:")
+        || lower.starts_with("file://")
+}
+
+fn is_image_shell_auxiliary_plain(plain: &str, shell: &SingleImageHtmlShell) -> bool {
+    let trimmed = plain.trim();
+    if trimmed.is_empty() || is_single_image_url_like(trimmed) {
+        return true;
+    }
+    if let Some(src) = shell.src.as_deref()
+        && !src.trim().is_empty()
+        && trimmed == src.trim()
+    {
+        return true;
+    }
+    if let Some(alt) = shell.alt.as_deref()
+        && !alt.trim().is_empty()
+        && trimmed == alt.trim()
+    {
+        return true;
+    }
+    if let Some(title) = shell.title.as_deref()
+        && !title.trim().is_empty()
+        && trimmed == title.trim()
+    {
+        return true;
+    }
+    !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && !trimmed.contains('\t')
+        && trimmed.chars().count() <= MAX_IMAGE_SHELL_ALT_CHARS
+}
+
 /// Decides whether simultaneous `Text + (HTML | RTF)` clipboard representations (such as
 /// spreadsheet cells copied from Excel/WPS or formatted Word/browser selections that also
 /// place a fallback preview bitmap on the clipboard) should take precedence over `Image`.
-fn prefer_rich_text_over_image(plain: Option<&str>, html: Option<&str>, rtf: Option<&str>) -> bool {
-    plain.is_some_and(|p| !p.trim().is_empty()) && (html.is_some() || rtf.is_some())
+///
+/// Browser "Copy Image" actions often populate `Image` alongside a single-`<img>` HTML shell
+/// (without `RTF`) and an image URL or short `alt` string as plain text; when `has_image` is
+/// `true`, those shells yield to `ClipboardPayload::Image`.
+fn prefer_rich_text_over_image(
+    plain: Option<&str>,
+    html: Option<&str>,
+    rtf: Option<&str>,
+    has_image: bool,
+) -> bool {
+    let Some(plain_text) = plain.filter(|p| !p.trim().is_empty()) else {
+        return false;
+    };
+    if rtf.is_some() {
+        return true;
+    }
+    let Some(html_text) = html else {
+        return false;
+    };
+    if has_image
+        && let Some(shell) = extract_single_image_html_shell(html_text)
+        && is_image_shell_auxiliary_plain(plain_text, &shell)
+    {
+        return false;
+    }
+    true
 }
 
 fn read_clipboard_payload(
@@ -721,10 +1162,11 @@ fn read_clipboard_payload(
     } else {
         None
     };
+    let has_image = ctx.has(ContentFormat::Image);
 
     // 2. Structured RichText (non-empty text + HTML/RTF, e.g. Excel/WPS cells or rich documents)
     // takes precedence over auxiliary preview bitmaps placed alongside it.
-    if prefer_rich_text_over_image(plain.as_deref(), html.as_deref(), rtf.as_deref()) {
+    if prefer_rich_text_over_image(plain.as_deref(), html.as_deref(), rtf.as_deref(), has_image) {
         let payload = ClipboardPayload::RichText {
             plain: plain.unwrap_or_default(),
             html,
@@ -735,7 +1177,7 @@ fn read_clipboard_payload(
     }
 
     // 3. Pure Image data (screenshots, copied images, canvas exports).
-    if let Some((payload, hash)) = read_clipboard_image_payload(ctx) {
+    if has_image && let Some((payload, hash)) = read_clipboard_image_payload(ctx) {
         return Some((payload, hash));
     }
 
@@ -764,31 +1206,40 @@ fn read_clipboard_image_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayl
     if !ctx.has(ContentFormat::Image) {
         return None;
     }
-    let img = ctx.get_image().ok()?;
-    if img.is_empty() {
-        return None;
-    }
-    let dyn_img = img.get_dynamic_image().ok()?;
-    let width = dyn_img.width();
-    let height = dyn_img.height();
-    if !dimensions_within_decode_budget(width, height) {
-        tracing::warn!(
+
+    let native_png = if has_native_png_format(ctx) {
+        ctx.get_buffer(NATIVE_PNG_CLIPBOARD_FORMAT).ok()
+    } else {
+        None
+    };
+
+    resolve_clipboard_image_payload(native_png, || {
+        let img = ctx.get_image().ok()?;
+        if img.is_empty() {
+            return None;
+        }
+        let dyn_img = img.get_dynamic_image().ok()?;
+        let width = dyn_img.width();
+        let height = dyn_img.height();
+        if !dimensions_within_decode_budget(width, height) {
+            tracing::warn!(
+                width,
+                height,
+                "skipping oversized clipboard image payload to prevent OOM"
+            );
+            return None;
+        }
+        let mut cursor = Cursor::new(Vec::new());
+        dyn_img.write_to(&mut cursor, ImageFormat::Png).ok()?;
+        let png_bytes = cursor.into_inner();
+        let payload = ClipboardPayload::Image {
+            png_bytes,
             width,
             height,
-            "skipping oversized clipboard image payload to prevent OOM"
-        );
-        return None;
-    }
-    let mut cursor = Cursor::new(Vec::new());
-    dyn_img.write_to(&mut cursor, ImageFormat::Png).ok()?;
-    let png_bytes = cursor.into_inner();
-    let payload = ClipboardPayload::Image {
-        png_bytes,
-        width,
-        height,
-    };
-    let hash = payload_hash(&payload);
-    Some((payload, hash))
+        };
+        let hash = payload_hash(&payload);
+        Some((payload, hash))
+    })
 }
 
 /// Hard byte cap for promoting a local IM cache image file into an encrypted clipboard image.
@@ -1214,13 +1665,261 @@ mod tests {
         assert!(prefer_rich_text_over_image(
             Some("A1\tB1\n10\t20"),
             Some("<table><tr><td>A1</td><td>B1</td></tr></table>"),
-            None
+            None,
+            true,
         ));
-        assert!(!prefer_rich_text_over_image(None, None, None));
+        assert!(!prefer_rich_text_over_image(None, None, None, true));
         assert!(!prefer_rich_text_over_image(
             Some(""),
             Some("<img src='x'>"),
+            None,
+            true,
+        ));
+    }
+
+    fn make_synthetic_png_with_ihdr(width: u32, height: u32, extra_payload: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(33 + extra_payload.len());
+        raw.extend_from_slice(PNG_MAGIC_HEADER);
+        raw.extend_from_slice(&13u32.to_be_bytes());
+        raw.extend_from_slice(b"IHDR");
+        raw.extend_from_slice(&width.to_be_bytes());
+        raw.extend_from_slice(&height.to_be_bytes());
+        raw.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        raw.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // synthetic CRC
+        raw.extend_from_slice(extra_payload);
+        raw
+    }
+
+    #[test]
+    fn native_png_passthrough_returns_exact_bytes_without_decode_or_reencode() {
+        // Distinctive sentinel trailing bytes prove zero re-encoding occurred.
+        let original = make_synthetic_png_with_ihdr(1920, 1080, b"exact-original-chunk-sentinel");
+        let expected_bytes = original.clone();
+
+        let mut fallback_called = false;
+        let resolved = resolve_clipboard_image_payload(Some(original), || {
+            fallback_called = true;
             None
+        });
+
+        assert!(
+            !fallback_called,
+            "valid native PNG must bypass fallback image decoding"
+        );
+        let expected_payload = ClipboardPayload::Image {
+            png_bytes: expected_bytes,
+            width: 1920,
+            height: 1080,
+        };
+        let expected_hash = payload_hash(&expected_payload);
+        assert_eq!(resolved, Some((expected_payload, expected_hash)));
+    }
+
+    #[test]
+    fn native_png_passthrough_rejects_over_25mp_bomb_before_fallback_decode() {
+        // 6000 x 5000 = 30 MP (> 25 MP budget) with tiny raw byte footprint.
+        let bomb_mp = make_synthetic_png_with_ihdr(6_000, 5_000, b"tiny-compressed-bomb");
+        assert_eq!(
+            try_extract_passthrough_png_payload(bomb_mp.clone()),
+            PngPassthroughResult::Oversized {
+                width: 6_000,
+                height: 5_000,
+            }
+        );
+
+        let mut fallback_called = false;
+        let resolved = resolve_clipboard_image_payload(Some(bomb_mp), || {
+            fallback_called = true;
+            Some((
+                ClipboardPayload::Image {
+                    png_bytes: vec![1, 2, 3],
+                    width: 1,
+                    height: 1,
+                },
+                "unexpected-fallback".to_owned(),
+            ))
+        });
+        assert!(resolved.is_none());
+        assert!(
+            !fallback_called,
+            "oversized PNG bomb must be rejected immediately and never enter fallback decode"
+        );
+
+        // Single-axis ceiling (> 12,000 px) must also be blocked without fallback.
+        let bomb_axis = make_synthetic_png_with_ihdr(15_000, 100, b"wide-bomb");
+        assert_eq!(
+            try_extract_passthrough_png_payload(bomb_axis),
+            PngPassthroughResult::Oversized {
+                width: 15_000,
+                height: 100,
+            }
+        );
+    }
+
+    #[test]
+    fn native_png_passthrough_falls_back_on_non_png_or_invalid_header() {
+        let bmp_bytes = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00".to_vec();
+        let tiff_bytes = b"II*\x00\x08\x00\x00\x00not-a-png-header-at-all".to_vec();
+        let zero_dim_png = make_synthetic_png_with_ihdr(0, 100, b"");
+        let truncated_png = PNG_MAGIC_HEADER.to_vec();
+
+        assert_eq!(
+            try_extract_passthrough_png_payload(bmp_bytes.clone()),
+            PngPassthroughResult::Fallback
+        );
+        assert_eq!(
+            try_extract_passthrough_png_payload(tiff_bytes),
+            PngPassthroughResult::Fallback
+        );
+        assert_eq!(
+            try_extract_passthrough_png_payload(zero_dim_png),
+            PngPassthroughResult::Fallback
+        );
+        assert_eq!(
+            try_extract_passthrough_png_payload(truncated_png),
+            PngPassthroughResult::Fallback
+        );
+
+        let mut fallback_called = false;
+        let fallback_payload = ClipboardPayload::Image {
+            png_bytes: vec![0x89, b'P', b'N', b'G'],
+            width: 32,
+            height: 24,
+        };
+        let expected_hash = payload_hash(&fallback_payload);
+        let resolved = resolve_clipboard_image_payload(Some(bmp_bytes), || {
+            fallback_called = true;
+            Some((fallback_payload.clone(), expected_hash.clone()))
+        });
+        assert!(fallback_called);
+        assert_eq!(resolved, Some((fallback_payload, expected_hash)));
+    }
+
+    #[test]
+    fn browser_copy_image_single_img_html_shells_yield_to_image_payload() {
+        // Chrome / Edge Windows CF_HTML fragment with URL as plain text.
+        let chrome_html = concat!(
+            "<html>\r\n<body>\r\n",
+            "<!--StartFragment-->",
+            "<img src=\"https://cdn.example.com/assets/hero.png?w=1200\" alt=\"Hero Banner\"/>",
+            "<!--EndFragment-->\r\n</body>\r\n</html>"
+        );
+        assert!(!prefer_rich_text_over_image(
+            Some("https://cdn.example.com/assets/hero.png?w=1200"),
+            Some(chrome_html),
+            None,
+            true,
+        ));
+        // Same Chrome shell with alt text as plain text.
+        assert!(!prefer_rich_text_over_image(
+            Some("Hero Banner"),
+            Some(chrome_html),
+            None,
+            true,
+        ));
+
+        // Firefox copy image with `<meta>` header, non-ASCII alt, and optional `&nbsp;`.
+        let firefox_html = concat!(
+            "<meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\">",
+            "<img id=\"preview\" src=\"https://example.org/cat.jpg\" alt=\"小猫 &amp; 夕阳\">",
+            "&nbsp;"
+        );
+        assert!(!prefer_rich_text_over_image(
+            Some("小猫 & 夕阳"),
+            Some(firefox_html),
+            None,
+            true,
+        ));
+
+        // Edge / Chromium copy linked image wrapped in `<a>` and `<style>`.
+        let wrapped_html = concat!(
+            "<html><head><style>img { max-width: 100%; }</style></head>",
+            "<body><!--StartFragment--><a href=\"https://example.com\">",
+            "<img src=\"data:image/png;base64,iVBORw0KGgo=\" title=\"Preview\">",
+            "</a><!--EndFragment--></body></html>"
+        );
+        assert!(!prefer_rich_text_over_image(
+            Some("data:image/png;base64,iVBORw0KGgo="),
+            Some(wrapped_html),
+            None,
+            true,
+        ));
+        assert!(!prefer_rich_text_over_image(
+            Some("Preview"),
+            Some(wrapped_html),
+            None,
+            true,
+        ));
+
+        // When no image is present on the clipboard, keep RichText instead of yielding.
+        assert!(prefer_rich_text_over_image(
+            Some("https://cdn.example.com/assets/hero.png?w=1200"),
+            Some(chrome_html),
+            None,
+            false,
+        ));
+    }
+
+    #[test]
+    fn mixed_rich_text_selections_spreadsheets_and_rtf_stay_rich_text() {
+        // Mixed web selection containing substantive prose + inline image.
+        let article_html = concat!(
+            "<html><body><!--StartFragment-->",
+            "<p>Architecture overview:</p>",
+            "<img src=\"https://example.com/diagram.png\" alt=\"diagram\"/>",
+            "<!--EndFragment--></body></html>"
+        );
+        assert!(prefer_rich_text_over_image(
+            Some("Architecture overview:"),
+            Some(article_html),
+            None,
+            true,
+        ));
+
+        // Chinese figcaption alongside image has visible text outside tags.
+        let figure_html = "<figure><img src=\"https://example.com/a.png\"><figcaption>图 1：系统架构</figcaption></figure>";
+        assert!(prefer_rich_text_over_image(
+            Some("图 1：系统架构"),
+            Some(figure_html),
+            None,
+            true,
+        ));
+
+        // Excel / WPS spreadsheet HTML (even if a cell embeds a tiny icon `<img>`).
+        let excel_html = concat!(
+            "<html><body><!--StartFragment-->",
+            "<table><tr><td>Revenue</td><td>12800</td></tr></table>",
+            "<!--EndFragment--></body></html>"
+        );
+        assert!(prefer_rich_text_over_image(
+            Some("Revenue\t12800"),
+            Some(excel_html),
+            None,
+            true,
+        ));
+        let excel_with_icon_html =
+            "<table><tr><td><img src=\"https://example.com/icon.png\"></td></tr></table>";
+        assert!(prefer_rich_text_over_image(
+            Some("icon"),
+            Some(excel_with_icon_html),
+            None,
+            true,
+        ));
+
+        // RTF present alongside image always stays RichText (Word / WPS / Pages).
+        assert!(prefer_rich_text_over_image(
+            Some("Styled title"),
+            Some("<img src=\"https://example.com/a.png\">"),
+            Some(r"{\rtf1\ansi Styled title}"),
+            true,
+        ));
+
+        // Multi-line substantive plain text must not be swallowed even if HTML is a lone `<img>`.
+        assert!(prefer_rich_text_over_image(
+            Some("First paragraph line\nSecond paragraph line"),
+            Some("<img src=\"https://example.com/a.png\">"),
+            None,
+            true,
         ));
     }
 
