@@ -5,6 +5,7 @@ members = [
     "crates/clipboardx-storage",
     "crates/clipboardx-core",
     "crates/clipboardx-platform-shared",
+    "crates/clipboardx-platform-win",
     "crates/clipboardx-platform",
     "crates/clipboardx-ocr",
     "crates/clipboardx-updater",
@@ -38,6 +39,7 @@ clipboardx-model = { path = "crates/clipboardx-model" }
 clipboardx-storage = { path = "crates/clipboardx-storage" }
 clipboardx-core = { path = "crates/clipboardx-core" }
 clipboardx-platform-shared = { path = "crates/clipboardx-platform-shared" }
+clipboardx-platform-win = { path = "crates/clipboardx-platform-win" }
 clipboardx-platform = { path = "crates/clipboardx-platform" }
 clipboardx-ocr = { path = "crates/clipboardx-ocr" }
 clipboardx-updater = { path = "crates/clipboardx-updater" }

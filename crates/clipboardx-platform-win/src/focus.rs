@@ -1,0 +1,342 @@
+//! Windows external foreground window discovery, focus capture/restore/verification,
+//! running desktop app enumeration, and native text caret probing.
+
+#![allow(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use clipboardx_model::{ForegroundWindowToken, PlatformError};
+use clipboardx_platform_shared::{ActiveWindowInfo, FocusBackend, ScreenRect, WindowRole};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+};
+use windows::core::{BOOL, PWSTR};
+
+use crate::WindowsBackend;
+use crate::window::{WINDOW_ROLES, is_substantial_visible_hwnd};
+
+impl FocusBackend for WindowsBackend {
+    fn query_active_window_info() -> ActiveWindowInfo {
+        active_window_info()
+    }
+
+    fn capture_foreground_window() -> Option<ForegroundWindowToken> {
+        capture_foreground_hwnd()
+    }
+
+    fn restore_foreground_window(token: ForegroundWindowToken) -> Result<(), PlatformError> {
+        restore_foreground_hwnd(token)
+    }
+
+    fn is_foreground_window(token: ForegroundWindowToken) -> bool {
+        is_foreground_hwnd(token)
+    }
+
+    fn is_own_process_foreground() -> bool {
+        is_own_process_foreground()
+    }
+
+    fn list_running_desktop_apps() -> Vec<String> {
+        list_running_desktop_apps()
+    }
+
+    fn foreground_caret_screen_rect() -> Option<ScreenRect> {
+        foreground_caret_screen_rect()
+    }
+}
+
+fn active_window_info() -> ActiveWindowInfo {
+    // SAFETY: `GetForegroundWindow` returns the current foreground HWND or null.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return ActiveWindowInfo::default();
+    }
+
+    let mut pid: u32 = 0;
+    // SAFETY: `hwnd` is a valid foreground handle and `pid` is a mutable stack u32.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return ActiveWindowInfo::default();
+    }
+
+    // SAFETY: Requests read-only limited process information for `pid`.
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return ActiveWindowInfo::default();
+    };
+
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `handle` is an open process handle and `buf` is a writable UTF-16 buffer of `len`.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR::from_raw(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+    };
+    // SAFETY: `handle` must be closed once queried.
+    let _ = unsafe { CloseHandle(handle) };
+
+    if !ok || len == 0 {
+        return ActiveWindowInfo::default();
+    }
+
+    let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+    let app_name = Path::new(&exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
+
+    ActiveWindowInfo {
+        app_name,
+        app_id: Some(exe_path),
+    }
+}
+
+fn capture_foreground_hwnd() -> Option<ForegroundWindowToken> {
+    // SAFETY: `GetForegroundWindow` safely returns the current foreground HWND.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        None
+    } else {
+        Some(ForegroundWindowToken(hwnd.0 as isize))
+    }
+}
+
+fn restore_foreground_hwnd(token: ForegroundWindowToken) -> Result<(), PlatformError> {
+    let hwnd = HWND(token.0 as *mut core::ffi::c_void);
+    if hwnd.0.is_null() {
+        return Err(PlatformError::Window("invalid null HWND token".to_owned()));
+    }
+
+    // SAFETY: `hwnd` came from a valid `GetForegroundWindow` call; Win32 handles stale
+    // window handles safely by returning FALSE if the window no longer exists.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            return Err(PlatformError::Window(
+                "SetForegroundWindow returned false".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_foreground_hwnd(token: ForegroundWindowToken) -> bool {
+    if token.0 == 0 {
+        return false;
+    }
+    // SAFETY: `GetForegroundWindow` is a read-only Win32 query returning the current foreground HWND.
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.0.is_null() && (fg.0 as isize) == token.0
+}
+
+pub(crate) fn is_own_process_foreground() -> bool {
+    // SAFETY: `GetForegroundWindow` and `GetWindowThreadProcessId` are read-only Win32 queries.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let raw = hwnd.0 as usize;
+        if matches!(
+            WINDOW_ROLES.role_of(raw),
+            Some(WindowRole::PinSticker | WindowRole::FreezeCurtain)
+        ) {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let is_own = pid == std::process::id();
+        if is_own
+            && WINDOW_ROLES.get(WindowRole::Main) == 0
+            && !WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::Main)
+            && is_substantial_visible_hwnd(hwnd).is_some()
+        {
+            WINDOW_ROLES.register(WindowRole::Main, raw);
+        }
+        is_own
+    }
+}
+
+fn list_running_desktop_apps() -> Vec<String> {
+    struct Collector {
+        self_pid: u32,
+        names: BTreeSet<String>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to the stack-pinned `Collector` for the duration of `EnumWindows`.
+        let collector = unsafe { &mut *(lparam.0 as *mut Collector) };
+        // SAFETY: `IsWindowVisible` is a read-only query on `hwnd`.
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        let mut pid: u32 = 0;
+        // SAFETY: `pid` is a valid stack mutable u32.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == collector.self_pid {
+            return BOOL(1);
+        }
+        // SAFETY: Request limited read-only query access to inspect executable name.
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return BOOL(1);
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY: `handle` is open and `buf` holds `len` writable UTF-16 code units.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR::from_raw(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+        };
+        // SAFETY: Always close the opened process handle before returning.
+        let _ = unsafe { CloseHandle(handle) };
+
+        if ok && len > 0 {
+            let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+            if let Some(stem) = Path::new(&exe_path).file_stem().and_then(|s| s.to_str()) {
+                let trimmed = stem.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("ApplicationFrameHost")
+                    && !trimmed.eq_ignore_ascii_case("TextInputHost")
+                    && !trimmed.eq_ignore_ascii_case("ShellExperienceHost")
+                    && !trimmed.eq_ignore_ascii_case("explorer")
+                {
+                    collector.names.insert(trimmed.to_owned());
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut collector = Collector {
+        self_pid: std::process::id(),
+        names: BTreeSet::new(),
+    };
+    // SAFETY: `enum_cb` runs synchronously within `EnumWindows` while `collector` stays pinned on stack.
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_cb),
+            LPARAM(&mut collector as *mut Collector as isize),
+        )
+    };
+    collector.names.into_iter().collect()
+}
+
+fn validate_and_normalize_caret_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Option<ScreenRect> {
+    const MAX_CARET_WIDTH_PHYS: i32 = 200;
+    const MAX_CARET_HEIGHT_PHYS: i32 = 400;
+
+    if left == 0 && top == 0 && right == 0 && bottom == 0 {
+        return None;
+    }
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    if width < 0 || height <= 0 || width > MAX_CARET_WIDTH_PHYS || height > MAX_CARET_HEIGHT_PHYS {
+        return None;
+    }
+    Some((left, top, right.max(left.saturating_add(1)), bottom))
+}
+
+fn foreground_caret_screen_rect() -> Option<ScreenRect> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `GetGUIThreadInfo(0, &mut info)` queries the foreground GUI thread atomically
+    // into a stack-allocated `GUITHREADINFO` whose `cbSize` matches the struct byte size.
+    let ok = unsafe { GetGUIThreadInfo(0, &mut info).is_ok() };
+    if !ok || info.hwndCaret.0.is_null() {
+        return None;
+    }
+    // SAFETY: `IsWindow` is a read-only Win32 liveness check on `hwndCaret`.
+    if !unsafe { IsWindow(Some(info.hwndCaret)).as_bool() } {
+        return None;
+    }
+    let rc = info.rcCaret;
+    let (l, t, r, b) = validate_and_normalize_caret_rect(rc.left, rc.top, rc.right, rc.bottom)?;
+
+    let mut top_left = POINT { x: l, y: t };
+    let mut bottom_right = POINT { x: r, y: b };
+    // SAFETY: `info.hwndCaret` was validated by `IsWindow`; `ClientToScreen` converts the
+    // caret's client coordinates into physical screen pixels.
+    let converted = unsafe {
+        ClientToScreen(info.hwndCaret, &mut top_left).as_bool()
+            && ClientToScreen(info.hwndCaret, &mut bottom_right).as_bool()
+    };
+    if !converted {
+        return None;
+    }
+    // Guard against minimized/off-screen hidden caret coordinates (Windows parks minimized windows at -32000).
+    if top_left.x <= -30_000 || top_left.y <= -30_000 || bottom_right.y <= top_left.y {
+        return None;
+    }
+    Some((
+        top_left.x,
+        top_left.y,
+        bottom_right.x.max(top_left.x.saturating_add(1)),
+        bottom_right.y,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caret_rect_validator_filters_synthetic_zero_and_oversized_rects() {
+        assert_eq!(validate_and_normalize_caret_rect(0, 0, 0, 0), None);
+        assert_eq!(validate_and_normalize_caret_rect(50, 20, 40, 40), None);
+        assert_eq!(validate_and_normalize_caret_rect(10, 20, 12, 20), None);
+        assert_eq!(validate_and_normalize_caret_rect(0, 0, 800, 600), None);
+        assert_eq!(validate_and_normalize_caret_rect(0, 0, 250, 20), None);
+
+        // Zero-width vertical bar caret normalizes width to at least 1px.
+        assert_eq!(
+            validate_and_normalize_caret_rect(120, 44, 120, 62),
+            Some((120, 44, 121, 62))
+        );
+        // Standard caret rectangle passes through untouched.
+        assert_eq!(
+            validate_and_normalize_caret_rect(120, 44, 122, 62),
+            Some((120, 44, 122, 62))
+        );
+    }
+
+    #[test]
+    fn is_foreground_window_rejects_null_and_invalid_tokens() {
+        assert!(!WindowsBackend::is_foreground_window(
+            ForegroundWindowToken(0)
+        ));
+        assert!(!WindowsBackend::is_foreground_window(
+            ForegroundWindowToken(-1)
+        ));
+        assert!(WindowsBackend::restore_foreground_window(ForegroundWindowToken(0)).is_err());
+    }
+}
