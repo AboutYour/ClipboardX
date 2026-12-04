@@ -2,6 +2,13 @@
 
 > 本文件为 ClipboardX 仓库的最高工程与 UI 设计契约。所有开发、重构、测试与代码审查必须严格遵守。
 
+## 0. 工程协作与经验沉淀入口
+
+- **改动代码前必读**：[LESSONS.md](LESSONS.md)（按日期计次演进的实战踩坑库；同一问题出现 ≥3 天即晋升规范/机器门禁）。
+- **代码规范与强验收门禁**：[docs/code-standards.md](docs/code-standards.md)（一提交一目标、故意打坏红绿验收、多 Agent worktree 防撞、Commit Body 审计留痕、Tag ≠ Release）。
+- **子系统契约文档**：[docs/subsystems/README.md](docs/subsystems/README.md)（含 [11-Crate 物理隔离契约](docs/subsystems/platform-isolation.md)；改子系统边界须同提交同步更新）。
+- **社区 PR 安全熔断与致谢**：[docs/contributors.md](docs/contributors.md)（Harm-First 安全预检、分级署名与人工裁决边界）。
+
 ---
 
 ## 1. 产品定位

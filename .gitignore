@@ -61,4 +61,5 @@ __pycache__/
 # Local AI planning & design scratchpads (NEVER commit)
 /docs/superpowers/
 **/superpowers/
+/docs/subsystems/clipboard-benchmarks.md
 
