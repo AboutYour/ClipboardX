@@ -57,3 +57,8 @@ Desktop.ini
 # Python cache
 __pycache__/
 *.py[cod]
+
+# Local AI planning & design scratchpads (NEVER commit)
+/docs/superpowers/
+**/superpowers/
+
