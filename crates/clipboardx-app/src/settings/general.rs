@@ -496,6 +496,7 @@ impl SettingsView {
     ) -> AnyElement {
         let rt_edge_snap = Rc::clone(&self.runtime);
         let rt_paste = Rc::clone(&self.runtime);
+        let rt_move_top = Rc::clone(&self.runtime);
         let rt_startup = Rc::clone(&self.runtime);
         let rt_remember = Rc::clone(&self.runtime);
         let rt_smooth = Rc::clone(&self.runtime);
@@ -527,6 +528,17 @@ impl SettingsView {
                             PasteActionMode::AutoPaste
                         };
                     });
+                    cx.notify();
+                }),
+            ))
+            .child(clean_toggle_row(
+                "toggle-move-to-top",
+                &t!("settings.general.move_to_top_on_use"),
+                &t!("settings.general.move_to_top_on_use_sub"),
+                cfg.move_to_top_on_use,
+                palette,
+                cx.listener(move |_, _, _, cx| {
+                    rt_move_top.update_config(|c| c.move_to_top_on_use = !c.move_to_top_on_use);
                     cx.notify();
                 }),
             ))

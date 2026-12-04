@@ -536,38 +536,67 @@ impl HistoryStore {
         Ok(ids.into_iter().map(ClipItemId).collect())
     }
 
-    /// Records a paste invocation for frecency and per-app contextual search ranking.
+    /// Records a paste or copy invocation for frecency and per-app contextual search ranking.
+    /// When `move_to_top` is `true` and the item is not pinned (`pin_order IS NULL`), promotes its
+    /// `updated_at` timestamp above all other unpinned items while leaving pinned order untouched.
+    /// Returns `true` if the item's `updated_at` was promoted to the top of the unpinned list.
     pub fn record_paste_usage(
         &self,
         id: ClipItemId,
         target_app_name: Option<&str>,
         now_ms: i64,
-    ) -> Result<(), StorageError> {
+        move_to_top: bool,
+    ) -> Result<bool, StorageError> {
         let conn = self.lock_conn()?;
-        let current_apps_json: Option<String> = conn
+        let row: Option<(String, Option<i64>)> = conn
             .query_row(
-                "SELECT paste_apps_json FROM clip_items WHERE id = ?1",
+                "SELECT paste_apps_json, pin_order FROM clip_items WHERE id = ?1",
                 params![id.0],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|err| StorageError::Database(format!("record_paste_usage lookup: {err}")))?;
 
-        let Some(existing_json) = current_apps_json else {
+        let Some((existing_json, pin_order)) = row else {
             return Err(StorageError::NotFound(id.to_string()));
         };
 
         let next_apps_json = update_paste_apps_json(&existing_json, target_app_name);
-        conn.execute(
-            "UPDATE clip_items
-             SET paste_count = paste_count + 1,
-                 last_pasted_at = ?1,
-                 paste_apps_json = ?2
-             WHERE id = ?3",
-            params![now_ms, next_apps_json, id.0],
-        )
-        .map_err(|err| StorageError::Database(format!("record_paste_usage update: {err}")))?;
-        Ok(())
+        let should_promote = move_to_top && pin_order.is_none();
+        if should_promote {
+            let max_other_unpinned: Option<i64> = conn
+                .query_row(
+                    "SELECT MAX(updated_at) FROM clip_items WHERE pin_order IS NULL AND id != ?1",
+                    params![id.0],
+                    |r| r.get(0),
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("record_paste_usage max unpinned: {err}"))
+                })?;
+            let promoted_at =
+                max_other_unpinned.map_or(now_ms, |max_ts| now_ms.max(max_ts.saturating_add(1)));
+            conn.execute(
+                "UPDATE clip_items
+                 SET paste_count = paste_count + 1,
+                     last_pasted_at = ?1,
+                     paste_apps_json = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![now_ms, next_apps_json, promoted_at, id.0],
+            )
+            .map_err(|err| StorageError::Database(format!("record_paste_usage promote: {err}")))?;
+        } else {
+            conn.execute(
+                "UPDATE clip_items
+                 SET paste_count = paste_count + 1,
+                     last_pasted_at = ?1,
+                     paste_apps_json = ?2
+                 WHERE id = ?3",
+                params![now_ms, next_apps_json, id.0],
+            )
+            .map_err(|err| StorageError::Database(format!("record_paste_usage update: {err}")))?;
+        }
+        Ok(should_promote)
     }
 
     /// Updates an item's searchable alias/note.

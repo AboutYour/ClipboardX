@@ -927,10 +927,16 @@ impl AppRuntime {
         let payload = self.service.load_payload_for_paste(id, plain_text_only)?;
         self.platform.write_clipboard(&payload)?;
 
-        let active_app = self.last_foreground_app_name();
-        let _ = self.service.record_paste_usage(id, active_app.as_deref());
-
         let cfg = self.snapshot_config();
+        let active_app = self.last_foreground_app_name();
+        if self
+            .service
+            .record_paste_usage(id, active_app.as_deref(), cfg.move_to_top_on_use)
+            .unwrap_or(false)
+        {
+            self.notify_ui(UiEvent::HistoryUpdated);
+        }
+
         let should_auto_paste = !copy_only
             && cfg.paste_mode == PasteActionMode::AutoPaste
             && !self.platform.is_restricted_wayland();
@@ -1191,6 +1197,13 @@ impl AppRuntime {
     }
 
     pub fn trigger_ocr_now(&self, id: ClipItemId) {
+        if !self.has_available_ocr_engine() {
+            tracing::info!(
+                item_id = id.0,
+                "skipping OCR request: no native or plugin OCR engine is available on this platform"
+            );
+            return;
+        }
         if let Ok(mut set) = self.ocr_in_flight.lock() {
             set.insert(id);
         }
@@ -1203,6 +1216,25 @@ impl AppRuntime {
             .lock()
             .map(|set| set.contains(&id))
             .unwrap_or(false)
+    }
+
+    /// Returns whether the built-in OS native OCR engine is available on this platform.
+    pub fn native_ocr_available(&self) -> bool {
+        native_provider().is_available()
+    }
+
+    /// Returns whether either the selected OCR plugin or the OS native OCR engine is available.
+    pub fn has_available_ocr_engine(&self) -> bool {
+        let active_plugin = self.snapshot_config().active_ocr_plugin;
+        resolve_active_provider(active_plugin.as_deref(), self.ocr_plugins.plugins_dir())
+            .is_available()
+    }
+
+    /// Returns whether one-click RapidOCR download is supported on this platform/environment.
+    pub fn supports_automatic_rapidocr_download(&self) -> bool {
+        cfg!(target_os = "windows")
+            || std::env::var("CLIPBOARDX_RAPIDOCR_MANIFEST_URL")
+                .is_ok_and(|url| !url.trim().is_empty())
     }
 
     /// Short label for the native platform OCR engine (`WinRT` / `Vision` / `Native`).
@@ -1731,6 +1763,11 @@ fn spawn_background_ocr_worker(
                                     .ok()
                                     .map(|out| out.full_text)
                             } else {
+                                tracing::info!(
+                                    item_id = item_id.0,
+                                    provider = provider.display_name(),
+                                    "OCR skipped because no available engine is configured"
+                                );
                                 None
                             }
                         }

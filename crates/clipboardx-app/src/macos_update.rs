@@ -252,6 +252,8 @@ fn launch_bundle(installed: &Path, previous: Option<&Path>) -> Result<(), Launch
 }
 
 fn wait_for_startup(mut child: Child, previous: &Path) -> Result<(), LaunchFailure> {
+    const STARTUP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+    let deadline = Instant::now() + STARTUP_CONFIRM_TIMEOUT;
     loop {
         let exited = child
             .try_wait()
@@ -276,6 +278,14 @@ fn wait_for_startup(mut child: Child, previous: &Path) -> Result<(), LaunchFailu
             } else {
                 LaunchFailure::rejected(error)
             });
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(LaunchFailure::unconfirmed(install_error(format!(
+                "ClipboardX did not confirm startup within {}s ({phase:?})",
+                STARTUP_CONFIRM_TIMEOUT.as_secs()
+            ))));
         }
         thread::sleep(Duration::from_millis(100));
     }

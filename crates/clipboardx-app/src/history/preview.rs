@@ -314,6 +314,7 @@ pub struct PreviewRenderProps<'a> {
     pub group_name: Option<&'a str>,
     pub copied_badge: Option<&'a str>,
     pub native_ocr_tag: &'a str,
+    pub ocr_engine_available: bool,
     pub ocr_running: bool,
     pub search_query: &'a str,
     pub ui_scale: f32,
@@ -809,6 +810,7 @@ fn render_main_section(
     let image_actual_size = props.image_actual_size;
     let copied_badge = props.copied_badge;
     let native_ocr_tag = props.native_ocr_tag;
+    let ocr_engine_available = props.ocr_engine_available;
     let ocr_running = props.ocr_running;
     let ui_scale = props.ui_scale;
     let selectable_textarea = props.selectable_textarea;
@@ -820,6 +822,7 @@ fn render_main_section(
             image_actual_size,
             copied_badge,
             native_ocr_tag,
+            ocr_engine_available,
             ocr_running,
             palette,
             callbacks,
@@ -1277,6 +1280,7 @@ fn render_image_main(
     actual_size: bool,
     copied_badge: Option<&str>,
     native_ocr_tag: &str,
+    ocr_engine_available: bool,
     ocr_running: bool,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
@@ -1485,6 +1489,19 @@ fn render_image_main(
                                 .text_color(palette.accent_purple)
                                 .child(t!("preview.ocr_running").to_string())
                                 .into_any_element()
+                        } else if !ocr_engine_available {
+                            div()
+                                .id("img-ocr-unavailable-chip")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(palette.accent_amber_soft)
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_amber)
+                                .child(t!("preview.ocr_unavailable_badge").to_string())
+                                .into_any_element()
                         } else {
                             div()
                                 .id("img-run-ocr-btn")
@@ -1519,6 +1536,8 @@ fn render_image_main(
                             palette.text_primary
                         } else if ocr_running {
                             palette.accent_purple
+                        } else if !ocr_engine_available {
+                            palette.accent_amber
                         } else {
                             palette.text_muted
                         })
@@ -1526,6 +1545,8 @@ fn render_image_main(
                             ocr_text
                         } else if ocr_running {
                             t!("preview.ocr_running").to_string()
+                        } else if !ocr_engine_available {
+                            t!("preview.ocr_unavailable").to_string()
                         } else {
                             t!("preview.ocr_empty").to_string()
                         }),

@@ -181,6 +181,8 @@ fn main() {
             gpui_kit::init(cx);
             crate::theme::register_embedded_fonts(cx);
             runtime.init_desktop_integrations();
+            #[cfg(target_os = "macos")]
+            clipboardx_platform::remember_own_window_hwnd();
             ShellController::start(runtime, start_minimized, cx);
             #[cfg(target_os = "macos")]
             if let Some(previous) = previous_app

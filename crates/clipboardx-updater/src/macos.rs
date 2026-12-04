@@ -277,7 +277,9 @@ pub fn remove_claimed_stage(installed: &Path, staged: &Path) -> Result<(), Updat
             "previous application bundle identifier does not match",
         ));
     }
-    fs::remove_dir_all(stage_directory(staged)?).map_err(install_error)
+    fs::remove_dir_all(stage_directory(staged)?).map_err(install_error)?;
+    let _ = deactivate_stage(installed);
+    Ok(())
 }
 
 fn state_path(staged: &Path) -> Result<PathBuf, UpdaterError> {

@@ -258,6 +258,9 @@ pub struct AppConfig {
     pub hotkey_trigger_mode: HotkeyTriggerMode,
     pub hold_threshold_ms: u64,
     pub paste_mode: PasteActionMode,
+    /// Automatically moves used non-pinned items to the top of the unpinned history list (CopyQ-style `move`).
+    #[serde(default = "default_true")]
+    pub move_to_top_on_use: bool,
     #[serde(default)]
     pub blur_behavior: WindowBlurBehavior,
     #[serde(default)]
@@ -336,6 +339,7 @@ impl Default for AppConfig {
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
             hold_threshold_ms: 260,
             paste_mode: PasteActionMode::AutoPaste,
+            move_to_top_on_use: true,
             blur_behavior: WindowBlurBehavior::DockRightCapsule,
             popup_position: WindowPopupPosition::AutoEdge,
             remembered_window_origin: None,

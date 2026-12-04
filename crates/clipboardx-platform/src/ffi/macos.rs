@@ -402,9 +402,39 @@ unsafe fn nsstring_to_rust(ns_str: *mut c_void) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+unsafe fn msg_bool1_isize(obj: *mut c_void, s: *mut c_void, a1: isize) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: Exact non-variadic ObjC message send `(NSInteger) -> BOOL`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> bool =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, s, a1) }
+}
+
 unsafe fn shared_application() -> *mut c_void {
     // SAFETY: Queries `[NSApplication sharedApplication]`.
     unsafe { msg_ptr0(cls(c"NSApplication"), sel(c"sharedApplication")) }
+}
+
+/// Keeps ClipboardX in `NSApplicationActivationPolicyAccessory` (`1`) so it lives cleanly
+/// in the macOS menu bar without leaving an unresponsive Dock icon when windows hide.
+unsafe fn ensure_accessory_activation_policy() {
+    const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: isize = 1;
+    // SAFETY: Queries and updates `NSApplication.activationPolicy` on the running app instance.
+    unsafe {
+        let app = shared_application();
+        if !app.is_null()
+            && msg_isize0(app, sel(c"activationPolicy"))
+                != NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY
+        {
+            let _ = msg_bool1_isize(
+                app,
+                sel(c"setActivationPolicy:"),
+                NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY,
+            );
+        }
+    }
 }
 
 unsafe fn shared_workspace() -> *mut c_void {
@@ -841,14 +871,21 @@ impl PlatformFfi for MacOsFfi {
     }
 
     fn remember_own_window_hwnd() {
-        // SAFETY: Captures active main panel `NSWindow*` into `WINDOW_ROLES`.
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Enforces menu-bar-only Accessory policy and captures active main `NSWindow*`.
         unsafe {
+            ensure_accessory_activation_policy();
             capture_active_window_for_role(SharedWindowRole::Main);
         }
     }
 
     fn reset_own_window_hwnd() {
         WINDOW_ROLES.unregister(SharedWindowRole::Main);
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Re-asserts Accessory policy when the panel hides so no dead Dock icon remains.
+        unsafe {
+            ensure_accessory_activation_policy();
+        }
     }
 
     fn register_hover_preview_hwnd() {
@@ -906,8 +943,9 @@ impl PlatformFfi for MacOsFfi {
     fn bring_own_window_to_front(keep_topmost: bool) {
         Self::set_own_window_topmost(keep_topmost);
         let _pool = AutoreleasePool::new();
-        // SAFETY: Activates ClipboardX and raises its main `NSWindow`.
+        // SAFETY: Keeps menu-bar Accessory policy, activates ClipboardX, and raises its main `NSWindow`.
         unsafe {
+            ensure_accessory_activation_policy();
             let app = shared_application();
             msg_void1_bool(app, sel(c"activateIgnoringOtherApps:"), true);
             if let Some(win) = resolve_role_window(SharedWindowRole::Main) {
@@ -923,8 +961,9 @@ impl PlatformFfi for MacOsFfi {
     fn configure_custom_shadow_window(phys_shadow_margin: i32, phys_corner_radius: i32) {
         let _ = (phys_shadow_margin, phys_corner_radius);
         let _pool = AutoreleasePool::new();
-        // SAFETY: Ensures borderless transparency & multi-Space behavior on our main `NSWindow`.
+        // SAFETY: Keeps Accessory policy and ensures borderless transparency & multi-Space behavior.
         unsafe {
+            ensure_accessory_activation_policy();
             if let Some(win) = resolve_role_window(SharedWindowRole::Main) {
                 msg_void1_bool(win, sel(c"setOpaque:"), false);
                 msg_void1_usize(

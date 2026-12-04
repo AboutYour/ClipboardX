@@ -193,9 +193,9 @@ fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
     assert_eq!(candidates[0].paste_apps_json, "{}");
 
     let legacy_id = candidates[0].summary.id;
-    store.record_paste_usage(legacy_id, Some("VSCode"), 5_000)?;
-    store.record_paste_usage(legacy_id, Some("vscode"), 6_000)?;
-    store.record_paste_usage(legacy_id, Some("Terminal"), 7_000)?;
+    assert!(store.record_paste_usage(legacy_id, Some("VSCode"), 5_000, true)?);
+    assert!(store.record_paste_usage(legacy_id, Some("vscode"), 6_000, true)?);
+    assert!(!store.record_paste_usage(legacy_id, Some("Terminal"), 7_000, false)?);
 
     let updated = store.query_search_candidates(FilterTab::All, None, "", false, 10)?;
     assert_eq!(updated[0].paste_count, 3);
@@ -271,6 +271,61 @@ fn blob_transparent_compression_legacy_cxb1_compat_and_image_slimming() -> TestR
     let decoded_back = image::load_from_memory(&restored_bytes)?;
     assert_eq!(decoded_back.width(), 512);
     assert_eq!(decoded_back.height(), 512);
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn move_to_top_on_use_promotes_unpinned_and_preserves_pinned_order() -> TestResult {
+    let dir = temp_dir("move_to_top")?;
+    let keys = CryptoKeys::derive_from_master(&[0x55u8; 32])?;
+    let blobs = BlobStore::new(dir.join("blobs"), keys.blob_key)?;
+    let store = HistoryStore::open(&dir.join("history.db"), &keys.db_key_hex, blobs)?;
+
+    let pin_first = store.upsert_item(&make_text_record("pinned first", 1_000))?;
+    let pin_second = store.upsert_item(&make_text_record("pinned second", 2_000))?;
+    let old_unpinned = store.upsert_item(&make_text_record("old unpinned", 3_000))?;
+    let new_unpinned = store.upsert_item(&make_text_record("new unpinned", 4_000))?;
+
+    store.pin_item(pin_first)?;
+    store.pin_item(pin_second)?;
+
+    // Disabled: using an older unpinned item keeps its original position.
+    assert!(!store.record_paste_usage(old_unpinned, Some("Notes"), 5_000, false)?);
+    let ids_after_disabled: Vec<_> = store
+        .query_search_candidates(FilterTab::All, None, "", false, 10)?
+        .into_iter()
+        .map(|c| c.summary.id)
+        .collect();
+    assert_eq!(
+        ids_after_disabled,
+        vec![pin_first, pin_second, new_unpinned, old_unpinned]
+    );
+
+    // Enabled: using an older unpinned item moves it to the top of unpinned items (below pinned).
+    assert!(store.record_paste_usage(old_unpinned, Some("Notes"), 3_500, true)?);
+    let ids_after_enabled: Vec<_> = store
+        .query_search_candidates(FilterTab::All, None, "", false, 10)?
+        .into_iter()
+        .map(|c| c.summary.id)
+        .collect();
+    assert_eq!(
+        ids_after_enabled,
+        vec![pin_first, pin_second, old_unpinned, new_unpinned]
+    );
+
+    // Using the second pinned item with move_to_top=true must NOT alter pinned item order.
+    assert!(!store.record_paste_usage(pin_second, Some("Notes"), 9_000, true)?);
+    let ids_after_pinned_use: Vec<_> = store
+        .query_search_candidates(FilterTab::All, None, "", false, 10)?
+        .into_iter()
+        .map(|c| c.summary.id)
+        .collect();
+    assert_eq!(
+        ids_after_pinned_use,
+        vec![pin_first, pin_second, old_unpinned, new_unpinned]
+    );
 
     let _ = fs::remove_dir_all(dir);
     Ok(())

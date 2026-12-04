@@ -113,7 +113,24 @@ impl SettingsView {
         let rt_ocr = Rc::clone(&self.runtime);
         let rt_native = Rc::clone(&self.runtime);
         let native_badge_name = self.runtime.native_ocr_short_name();
+        let native_available = self.runtime.native_ocr_available();
         let using_native = cfg.active_ocr_plugin.is_none();
+        let (status_color, status_text) = if native_available {
+            (
+                palette.accent_green,
+                t!("settings.ocr.native_ready_badge", name = native_badge_name).to_string(),
+            )
+        } else {
+            (
+                palette.accent_amber,
+                t!("settings.ocr.native_unavailable_badge").to_string(),
+            )
+        };
+        let subtitle = if native_available {
+            t!("settings.ocr.auto_native_sub").to_string()
+        } else {
+            t!("settings.ocr.auto_native_unavailable_sub").to_string()
+        };
 
         div()
             .w_full()
@@ -142,7 +159,7 @@ impl SettingsView {
                             .line_height(px(14.0))
                             .text_color(palette.text_muted)
                             .truncate()
-                            .child(t!("settings.ocr.auto_native_sub").to_string()),
+                            .child(subtitle),
                     ),
             )
             .child(
@@ -156,10 +173,10 @@ impl SettingsView {
                             .text_size(px(10.0))
                             .line_height(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_green)
-                            .child(format!("{native_badge_name} · 就绪")),
+                            .text_color(status_color)
+                            .child(status_text),
                     )
-                    .when(!using_native, |el| {
+                    .when(!using_native && native_available, |el| {
                         el.child(
                             div()
                                 .id("ocr-use-native-btn")
@@ -229,6 +246,17 @@ impl SettingsView {
             ),
         };
 
+        let auto_download_supported = self.runtime.supports_automatic_rapidocr_download();
+        let rapid_subtitle = if auto_download_supported {
+            format!(
+                "{} · {}",
+                t!("settings.ocr.rapid_meta"),
+                t!("settings.ocr.rapid_sub")
+            )
+        } else {
+            t!("settings.ocr.rapid_manual_import_hint").to_string()
+        };
+
         group = group.child(
             div()
                 .w_full()
@@ -257,14 +285,10 @@ impl SettingsView {
                                 .line_height(px(14.0))
                                 .text_color(palette.text_muted)
                                 .truncate()
-                                .child(format!(
-                                    "{} · {}",
-                                    t!("settings.ocr.rapid_meta"),
-                                    t!("settings.ocr.rapid_sub")
-                                )),
+                                .child(rapid_subtitle),
                         ),
                 )
-                .child(
+                .child(if auto_download_supported {
                     div()
                         .id("ocr-download-primary-btn")
                         .when(!is_busy, |el| el.cursor_pointer())
@@ -284,8 +308,22 @@ impl SettingsView {
                                 cx.notify();
                             }
                         }))
-                        .child(btn_label),
-                ),
+                        .child(btn_label)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(palette.bg_elevated)
+                        .text_size(px(10.0))
+                        .line_height(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_muted)
+                        .child(t!("settings.ocr.rapid_windows_only_badge").to_string())
+                        .into_any_element()
+                }),
         );
 
         if let OcrDownloadStatus::Downloading {

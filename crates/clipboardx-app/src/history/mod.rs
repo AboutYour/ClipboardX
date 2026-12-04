@@ -3773,6 +3773,7 @@ impl HistoryPanel {
                 group_name,
                 copied_badge,
                 native_ocr_tag: &active_ocr_tag,
+                ocr_engine_available: self.runtime.has_available_ocr_engine(),
                 ocr_running,
                 search_query: &self.search_query,
                 ui_scale: cfg.ui_scale_factor(),

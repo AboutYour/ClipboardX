@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use clipboardx_model::{
     ClipboardPayload, ForegroundWindowToken, PlatformBridge, PlatformError, SimulatedKey,
 };
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
 use crate::clipboard::{clear_clipboard, read_payload_snapshot, write_clipboard_payload};
@@ -19,7 +19,7 @@ use crate::privacy::SelfWriteSuppressor;
 #[derive(Clone)]
 pub struct DesktopPlatformBridge {
     suppressor: SelfWriteSuppressor,
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     enigo: Arc<Mutex<Option<Enigo>>>,
 }
 
@@ -27,7 +27,7 @@ impl DesktopPlatformBridge {
     pub fn new(suppressor: SelfWriteSuppressor) -> Self {
         Self {
             suppressor,
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(all(unix, not(target_os = "macos")))]
             enigo: Arc::new(Mutex::new(None)),
         }
     }
@@ -36,7 +36,7 @@ impl DesktopPlatformBridge {
         &self.suppressor
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn with_enigo<F>(&self, f: F) -> Result<(), PlatformError>
     where
         F: FnOnce(&mut Enigo) -> Result<(), PlatformError>,
@@ -95,18 +95,16 @@ impl PlatformBridge for DesktopPlatformBridge {
             thread::sleep(Duration::from_millis(8));
         }
 
-        // Prefer OS-native atomic virtual-key injection on Windows so active IME composition
-        // cannot swallow `Key::Unicode('v')` and `Ctrl` can never stay stuck down on error.
+        // Prefer OS-native atomic virtual-key injection on Windows (`SendInput`) and macOS
+        // (`CGEventCreateKeyboardEvent`) so active IME composition cannot swallow `v`, modifier
+        // keys cannot get stuck, and background threads never trip macOS HIToolbox queue asserts.
         if let Some(native_res) = ffi::send_native_paste() {
             return native_res;
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             self.with_enigo(|enigo| {
-                #[cfg(target_os = "macos")]
-                let modifier = Key::Meta;
-                #[cfg(not(target_os = "macos"))]
                 let modifier = Key::Control;
 
                 enigo
@@ -122,10 +120,10 @@ impl PlatformBridge for DesktopPlatformBridge {
                 release_res
             })
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             Err(PlatformError::Unsupported(
-                "native Windows paste backend unavailable".to_owned(),
+                "native OS paste backend unavailable".to_owned(),
             ))
         }
     }
@@ -141,7 +139,7 @@ impl PlatformBridge for DesktopPlatformBridge {
             return native_res;
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             let target = match key {
                 SimulatedKey::Tab => Key::Tab,
@@ -154,10 +152,10 @@ impl PlatformBridge for DesktopPlatformBridge {
                     .map_err(|e| PlatformError::InputSimulation(e.to_string()))
             })
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             Err(PlatformError::Unsupported(
-                "native Windows key-tap backend unavailable".to_owned(),
+                "native OS key-tap backend unavailable".to_owned(),
             ))
         }
     }
