@@ -533,7 +533,9 @@ mod tests {
         assert!(caps.strict_os_foreground_focus);
         assert!(!caps.remember_window_on_launch);
         assert!(!caps.primary_modifier_is_command);
+        assert!(!caps.uses_native_tray_menu);
         assert!(caps.prefer_semibold_for_ui_bold);
+        assert!(!WindowsBackend::has_deferred_word_link_object());
     }
 
     #[test]

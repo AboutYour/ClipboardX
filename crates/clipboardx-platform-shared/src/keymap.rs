@@ -4,7 +4,93 @@
 
 use std::sync::OnceLock;
 
+use clipboardx_model::OsKind;
+
 use crate::types::{ScreenRect, WindowResizeEdge};
+
+/// Paste key chord chosen for the active foreground application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PasteShortcut {
+    /// Standard OS paste chord (`Ctrl+V` on Windows/Linux, `Cmd+V` on macOS).
+    PrimaryV,
+    /// Terminal emulator paste chord (`Ctrl+Shift+V` on Windows/Linux).
+    CtrlShiftV,
+}
+
+const CTRL_SHIFT_V_TERMINAL_APPS: &[&str] = &[
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "wezterm-gui",
+    "konsole",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "foot",
+    "footclient",
+    "ghostty",
+    "tilix",
+    "terminator",
+    "xfce4-terminal",
+    "urxvt",
+    "rxvt",
+    "rxvt-unicode",
+    "xterm",
+    "st",
+    "mintty",
+    "sakura",
+    "guake",
+    "tilda",
+    "yakuake",
+    "lxterminal",
+    "mate-terminal",
+    "qterminal",
+    "roxterm",
+    "hyper",
+    "tabby",
+    "rio",
+    "contour",
+];
+
+fn normalize_app_identifier(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let leaf = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    for suffix in [".exe", ".bin", ".appimage"] {
+        if let Some(stem) = leaf.strip_suffix(suffix) {
+            return stem.to_owned();
+        }
+    }
+    leaf
+}
+
+/// Selects the native paste shortcut for `app_name` on the given operating system.
+///
+/// On Windows and Linux, standalone terminal emulators intercept `Ctrl+V` as a control character
+/// and expect `Ctrl+Shift+V`. On macOS (where `Cmd+V` is universal) and for ordinary apps,
+/// VS Code, and Windows Terminal, this returns [`PasteShortcut::PrimaryV`].
+pub fn preferred_paste_shortcut_for_app(os: OsKind, app_name: &str) -> PasteShortcut {
+    if os.is_macos() {
+        return PasteShortcut::PrimaryV;
+    }
+    let normalized = normalize_app_identifier(app_name);
+    if normalized.is_empty() {
+        return PasteShortcut::PrimaryV;
+    }
+    let matches_direct = CTRL_SHIFT_V_TERMINAL_APPS.contains(&normalized.as_str());
+    let matches_rdns_tail = normalized
+        .rsplit('.')
+        .next()
+        .is_some_and(|tail| CTRL_SHIFT_V_TERMINAL_APPS.contains(&tail));
+    if matches_direct || matches_rdns_tail {
+        PasteShortcut::CtrlShiftV
+    } else {
+        PasteShortcut::PrimaryV
+    }
+}
 
 /// Common macOS Carbon virtual keycode constants (`kVK_*`).
 pub const MACOS_VK_ANSI_V: u16 = 0x09;
@@ -669,5 +755,76 @@ mod tests {
         assert!(is_wayland_env(false, Some("Wayland")));
         assert!(!is_wayland_env(false, Some("x11")));
         assert!(!is_wayland_env(false, None));
+    }
+
+    #[test]
+    fn selects_ctrl_shift_v_for_non_macos_terminals_and_primary_v_otherwise() {
+        for terminal in [
+            "alacritty",
+            "Alacritty.exe",
+            r"C:\Tools\Alacritty\alacritty.exe",
+            "kitty",
+            "WezTerm",
+            "wezterm-gui",
+            "org.wezfurlong.wezterm",
+            "konsole",
+            "gnome-terminal",
+            "gnome-terminal-server",
+            "foot",
+            "ghostty",
+            "com.mitchellh.ghostty",
+            "tilix",
+            "terminator",
+            "xfce4-terminal",
+            "urxvt",
+            "rxvt",
+            "xterm",
+            "st",
+            "mintty.exe",
+            "/usr/bin/alacritty",
+        ] {
+            assert_eq!(
+                preferred_paste_shortcut_for_app(OsKind::Linux, terminal),
+                PasteShortcut::CtrlShiftV,
+                "Linux terminal `{terminal}` must use Ctrl+Shift+V"
+            );
+            assert_eq!(
+                preferred_paste_shortcut_for_app(OsKind::Windows, terminal),
+                PasteShortcut::CtrlShiftV,
+                "Windows terminal `{terminal}` must use Ctrl+Shift+V"
+            );
+            assert_eq!(
+                preferred_paste_shortcut_for_app(OsKind::MacOs, terminal),
+                PasteShortcut::PrimaryV,
+                "macOS terminal `{terminal}` must keep Cmd+V (PrimaryV)"
+            );
+        }
+
+        for ordinary in [
+            "",
+            "   ",
+            "Code",
+            "Code.exe",
+            "code-insiders",
+            "WindowsTerminal",
+            "WindowsTerminal.exe",
+            "wt.exe",
+            "chrome.exe",
+            "firefox",
+            "notepad.exe",
+            "Weixin",
+            "com.microsoft.VSCode",
+        ] {
+            assert_eq!(
+                preferred_paste_shortcut_for_app(OsKind::Linux, ordinary),
+                PasteShortcut::PrimaryV,
+                "Linux app `{ordinary}` must keep PrimaryV"
+            );
+            assert_eq!(
+                preferred_paste_shortcut_for_app(OsKind::Windows, ordinary),
+                PasteShortcut::PrimaryV,
+                "Windows app `{ordinary}` must keep PrimaryV"
+            );
+        }
     }
 }

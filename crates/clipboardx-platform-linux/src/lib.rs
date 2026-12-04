@@ -17,6 +17,9 @@ mod x11_dl;
 
 use clipboardx_platform_shared::FileSingleInstanceLock;
 
+pub use drag_xdnd::{XDND_DROP_FINISH_TIMEOUT, pack_xdnd_position_xy};
+pub use input::{EVDEV_FALLBACK_V_KEYCODE, plan_x11_paste_sequence, resolve_v_keycode};
+
 /// Unified Linux X11 + Wayland implementation of all six orthogonal ClipboardX platform traits.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxBackend;

@@ -3,10 +3,10 @@
 #![allow(unsafe_code)]
 
 use clipboardx_model::{PlatformError, SimulatedKey};
-use clipboardx_platform_shared::InputBackend;
 use clipboardx_platform_shared::keymap::{
     parse_hotkey_spec, split_hotkey_spec, windows_vk_for_key,
 };
+use clipboardx_platform_shared::{InputBackend, PasteShortcut};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU,
@@ -43,7 +43,13 @@ impl InputBackend for WindowsBackend {
     }
 
     fn send_native_paste() -> Option<Result<(), PlatformError>> {
-        Some(send_native_ctrl_v())
+        Some(send_native_paste_chord(PasteShortcut::PrimaryV))
+    }
+
+    fn send_native_paste_with_shortcut(
+        shortcut: PasteShortcut,
+    ) -> Option<Result<(), PlatformError>> {
+        Some(send_native_paste_chord(shortcut))
     }
 
     fn send_native_key_tap(key: SimulatedKey) -> Option<Result<(), PlatformError>> {
@@ -134,6 +140,17 @@ fn build_ctrl_v_inputs() -> [INPUT; 4] {
     ]
 }
 
+fn build_ctrl_shift_v_inputs() -> [INPUT; 6] {
+    [
+        make_keyboard_input(VK_CONTROL, false),
+        make_keyboard_input(VK_SHIFT, false),
+        make_keyboard_input(VK_V, false),
+        make_keyboard_input(VK_V, true),
+        make_keyboard_input(VK_SHIFT, true),
+        make_keyboard_input(VK_CONTROL, true),
+    ]
+}
+
 fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
     let vk = match key {
         SimulatedKey::Tab => VK_TAB,
@@ -145,18 +162,36 @@ fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
     ]
 }
 
-fn send_native_ctrl_v() -> Result<(), PlatformError> {
-    let inputs = build_ctrl_v_inputs();
-    // SAFETY: `inputs` is a fully initialized 4-element `INPUT_KEYBOARD` stack array whose
-    // element size matches `size_of::<INPUT>()`; atomic injection guarantees paired keydown/keyup.
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
-        return Err(PlatformError::InputSimulation(format!(
-            "SendInput(Ctrl+V) injected {sent}/{} events",
-            inputs.len()
-        )));
+fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), PlatformError> {
+    match shortcut {
+        PasteShortcut::PrimaryV => {
+            let inputs = build_ctrl_v_inputs();
+            // SAFETY: `inputs` is a fully initialized 4-element `INPUT_KEYBOARD` stack array whose
+            // element size matches `size_of::<INPUT>()`; atomic injection guarantees paired keydown/keyup.
+            let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+            if sent != inputs.len() as u32 {
+                return Err(PlatformError::InputSimulation(format!(
+                    "SendInput(Ctrl+V) injected {sent}/{} events",
+                    inputs.len()
+                )));
+            }
+            Ok(())
+        }
+        PasteShortcut::CtrlShiftV => {
+            let inputs = build_ctrl_shift_v_inputs();
+            // SAFETY: `inputs` is a fully initialized 6-element `INPUT_KEYBOARD` stack array whose
+            // element size matches `size_of::<INPUT>()`; atomic injection guarantees paired keydown/keyup
+            // in strict LIFO release order (V -> Shift -> Control).
+            let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+            if sent != inputs.len() as u32 {
+                return Err(PlatformError::InputSimulation(format!(
+                    "SendInput(Ctrl+Shift+V) injected {sent}/{} events",
+                    inputs.len()
+                )));
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 fn send_native_key_tap_impl(key: SimulatedKey) -> Result<(), PlatformError> {
@@ -230,6 +265,27 @@ mod tests {
             assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
             assert_eq!(inputs[3].Anonymous.ki.wVk, VK_CONTROL);
             assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
+    }
+
+    #[test]
+    fn native_ctrl_shift_v_input_batch_releases_modifiers_in_reverse_order() {
+        let inputs = build_ctrl_shift_v_inputs();
+        assert_eq!(inputs.len(), 6);
+        // SAFETY: `build_ctrl_shift_v_inputs` initializes all 6 entries as `INPUT_KEYBOARD` (`ki`).
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[1].Anonymous.ki.wVk, VK_SHIFT);
+            assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[2].Anonymous.ki.wVk, VK_V);
+            assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_V);
+            assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[4].Anonymous.ki.wVk, VK_SHIFT);
+            assert_eq!(inputs[4].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[5].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[5].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
         }
     }
 

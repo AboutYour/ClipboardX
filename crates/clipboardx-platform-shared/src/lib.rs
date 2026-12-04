@@ -31,10 +31,11 @@ pub use geometry::{
     sanitize_backing_scale, select_work_area_for_point, top_left_to_cocoa_origin,
 };
 pub use keymap::{
-    CanonicalKey, HotkeyModifiers, ParsedHotkeySpec, is_wayland_env, is_wayland_env_from_process,
-    macos_virtual_keycode, parse_hotkey_spec, parse_net_workarea_quads, parse_utc_offset_z,
-    parse_wm_class_bytes, query_unix_utc_offset_seconds, split_hotkey_spec, windows_vk_for_key,
-    x11_keymap_has_keycode, x11_keysym_for_key, x11_moveresize_direction,
+    CanonicalKey, HotkeyModifiers, ParsedHotkeySpec, PasteShortcut, is_wayland_env,
+    is_wayland_env_from_process, macos_virtual_keycode, parse_hotkey_spec,
+    parse_net_workarea_quads, parse_utc_offset_z, parse_wm_class_bytes,
+    preferred_paste_shortcut_for_app, query_unix_utc_offset_seconds, split_hotkey_spec,
+    windows_vk_for_key, x11_keymap_has_keycode, x11_keysym_for_key, x11_moveresize_direction,
 };
 pub use privacy_markers::{
     LINUX_CONFIDENTIAL_TARGET_NAMES, MACOS_CONFIDENTIAL_PASTEBOARD_TYPES,

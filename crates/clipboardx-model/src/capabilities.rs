@@ -209,6 +209,9 @@ pub struct PlatformCapabilities {
     /// Whether the platform's primary shortcut modifier key is Command (`Cmd`) rather than Control (`Ctrl`)
     /// (macOS = `true`, Windows/Linux = `false`).
     pub primary_modifier_is_command: bool,
+    /// Whether the system tray must attach an OS-native menu (`tray_icon::menu::Menu`) instead of
+    /// relying solely on raw tray icon click events (Linux AppIndicator/KSNI = `true`, Windows/macOS = `false`).
+    pub uses_native_tray_menu: bool,
     /// Credential storage policy for database master keys and trusted-device vault caching.
     pub secret_store_policy: SecretStorePolicy,
 }
@@ -237,6 +240,7 @@ impl PlatformCapabilities {
             strict_os_foreground_focus: true,
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
+            uses_native_tray_menu: false,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -264,6 +268,7 @@ impl PlatformCapabilities {
             strict_os_foreground_focus: false,
             remember_window_on_launch: true,
             primary_modifier_is_command: true,
+            uses_native_tray_menu: false,
             secret_store_policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
         }
     }
@@ -291,6 +296,7 @@ impl PlatformCapabilities {
             strict_os_foreground_focus: false,
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
+            uses_native_tray_menu: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -325,6 +331,7 @@ impl PlatformCapabilities {
             strict_os_foreground_focus: false,
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
+            uses_native_tray_menu: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -471,6 +478,7 @@ mod tests {
         assert!(caps.strict_os_foreground_focus);
         assert!(!caps.remember_window_on_launch);
         assert!(!caps.primary_modifier_is_command);
+        assert!(!caps.uses_native_tray_menu);
         assert_eq!(caps.secret_store_policy, SecretStorePolicy::OsKeyring);
         assert!(caps.supports_trusted_vault_keyring());
         assert!(!caps.is_restricted_wayland());
@@ -496,6 +504,7 @@ mod tests {
         assert!(!untrusted.strict_os_foreground_focus);
         assert!(untrusted.remember_window_on_launch);
         assert!(untrusted.primary_modifier_is_command);
+        assert!(!untrusted.uses_native_tray_menu);
         assert_eq!(
             untrusted.secret_store_policy,
             SecretStorePolicy::LocalProtectedFileWithKeyringMigration
@@ -529,6 +538,7 @@ mod tests {
         assert!(!x11.strict_os_foreground_focus);
         assert!(!x11.remember_window_on_launch);
         assert!(!x11.primary_modifier_is_command);
+        assert!(x11.uses_native_tray_menu);
         assert_eq!(x11.secret_store_policy, SecretStorePolicy::OsKeyring);
         assert!(x11.supports_trusted_vault_keyring());
         assert!(!x11.is_restricted_wayland());
@@ -552,6 +562,7 @@ mod tests {
         assert!(!xwayland.strict_os_foreground_focus);
         assert!(!xwayland.remember_window_on_launch);
         assert!(!xwayland.primary_modifier_is_command);
+        assert!(xwayland.uses_native_tray_menu);
 
         let pure_wayland =
             PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable);
@@ -566,6 +577,7 @@ mod tests {
         assert!(!pure_wayland.strict_os_foreground_focus);
         assert!(!pure_wayland.remember_window_on_launch);
         assert!(!pure_wayland.primary_modifier_is_command);
+        assert!(pure_wayland.uses_native_tray_menu);
 
         // If a Wayland compositor eventually supports auto-paste, restricted flag clears.
         let mut capable_wayland = pure_wayland

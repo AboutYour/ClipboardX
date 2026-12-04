@@ -7,9 +7,51 @@
 //! [`PlatformError::Unsupported`] under Wayland or when `libXtst` is absent.
 
 use clipboardx_model::{PlatformError, SimulatedKey};
-use clipboardx_platform_shared::InputBackend;
+use clipboardx_platform_shared::{InputBackend, PasteShortcut};
 
 use crate::LinuxBackend;
+
+/// Standard evdev X11 keycode (`KEY_V (47) + 8 = 55`) used as a fallback when a non-Latin XKB
+/// keyboard layout (e.g. Cyrillic, Arabic, Greek) makes `XKeysymToKeycode(dpy, XK_v)` return `0`.
+pub const EVDEV_FALLBACK_V_KEYCODE: u8 = 55;
+
+/// Resolves the X11 keycode for physical `'v'`, falling back to [`EVDEV_FALLBACK_V_KEYCODE`]
+/// (`55`) whenever `XKeysymToKeycode` reports `0` under a non-Latin XKB layout.
+pub const fn resolve_v_keycode(mapped: u8) -> u8 {
+    if mapped != 0 {
+        mapped
+    } else {
+        EVDEV_FALLBACK_V_KEYCODE
+    }
+}
+
+/// Plans the ordered `(keycode, is_press)` XTest sequence for a paste chord.
+///
+/// Modifiers are always pressed before `'v'` and released in strict reverse (LIFO) order
+/// (`v -> Shift -> Control`) so modifiers never remain stuck.
+pub fn plan_x11_paste_sequence(
+    shortcut: PasteShortcut,
+    ctrl_kc: u8,
+    shift_kc: Option<u8>,
+    v_kc: u8,
+) -> Vec<(u8, bool)> {
+    match (shortcut, shift_kc) {
+        (PasteShortcut::CtrlShiftV, Some(shift)) => vec![
+            (ctrl_kc, true),
+            (shift, true),
+            (v_kc, true),
+            (v_kc, false),
+            (shift, false),
+            (ctrl_kc, false),
+        ],
+        _ => vec![
+            (ctrl_kc, true),
+            (v_kc, true),
+            (v_kc, false),
+            (ctrl_kc, false),
+        ],
+    }
+}
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
@@ -19,9 +61,11 @@ mod imp {
         XK_SUPER_R,
     };
     use clipboardx_platform_shared::{
-        CanonicalKey, is_wayland_env_from_process, parse_hotkey_spec, x11_keysym_for_key,
+        CanonicalKey, PasteShortcut, is_wayland_env_from_process, parse_hotkey_spec,
+        x11_keysym_for_key,
     };
 
+    use super::resolve_v_keycode;
     use crate::x11_dl::{BUTTON1_MASK, BUTTON2_MASK, BUTTON3_MASK, u64_to_ulong, with_x11};
 
     pub(super) fn is_hotkey_modifier_held(hotkey_spec: &str) -> bool {
@@ -93,7 +137,9 @@ mod imp {
         .unwrap_or(false)
     }
 
-    pub(super) fn send_native_paste() -> Option<Result<(), PlatformError>> {
+    pub(super) fn send_native_paste_with_shortcut(
+        shortcut: PasteShortcut,
+    ) -> Option<Result<(), PlatformError>> {
         if is_wayland_env_from_process() {
             return Some(Err(PlatformError::Unsupported(
                 "Wayland session blocks XTest synthetic paste".to_owned(),
@@ -117,39 +163,78 @@ mod imp {
                 ));
             }
 
+            let shift_kc = if shortcut == PasteShortcut::CtrlShiftV {
+                let kc = match conn.keysym_to_keycode(u64_to_ulong(XK_SHIFT_L)) {
+                    0 => conn.keysym_to_keycode(u64_to_ulong(XK_SHIFT_R)),
+                    kc => kc,
+                };
+                if kc == 0 {
+                    return Err(PlatformError::InputSimulation(
+                        "failed to resolve X11 keycode for Shift modifier".to_owned(),
+                    ));
+                }
+                Some(kc)
+            } else {
+                None
+            };
+
             let Some(v_sym) = x11_keysym_for_key(CanonicalKey::KeyV) else {
                 return Err(PlatformError::InputSimulation(
                     "missing X11 keysym mapping for KeyV".to_owned(),
                 ));
             };
-            let v_kc = conn.keysym_to_keycode(u64_to_ulong(v_sym));
-            if v_kc == 0 {
-                return Err(PlatformError::InputSimulation(
-                    "failed to resolve X11 keycode for key 'v'".to_owned(),
-                ));
-            }
+            let v_kc = resolve_v_keycode(conn.keysym_to_keycode(u64_to_ulong(v_sym)));
 
             if !conn.xtest_fake_key(ctrl_kc, true) {
                 return Err(PlatformError::InputSimulation(
                     "XTestFakeKeyEvent press Control failed".to_owned(),
                 ));
             }
-            let v_down = conn.xtest_fake_key(v_kc, true);
-            let v_up = if v_down {
-                conn.xtest_fake_key(v_kc, false)
-            } else {
-                false
-            };
-            // Always release Control even if 'v' injection failed so modifiers never stick.
-            let ctrl_up = conn.xtest_fake_key(ctrl_kc, false);
-            conn.sync();
 
-            if v_down && v_up && ctrl_up {
-                Ok(())
+            if let Some(shift) = shift_kc {
+                if !conn.xtest_fake_key(shift, true) {
+                    let _ = conn.xtest_fake_key(ctrl_kc, false);
+                    conn.sync();
+                    return Err(PlatformError::InputSimulation(
+                        "XTestFakeKeyEvent press Shift failed".to_owned(),
+                    ));
+                }
+                let v_down = conn.xtest_fake_key(v_kc, true);
+                let v_up = if v_down {
+                    conn.xtest_fake_key(v_kc, false)
+                } else {
+                    false
+                };
+                // Always release Shift then Control in strict reverse order so modifiers never stick.
+                let shift_up = conn.xtest_fake_key(shift, false);
+                let ctrl_up = conn.xtest_fake_key(ctrl_kc, false);
+                conn.sync();
+
+                if v_down && v_up && shift_up && ctrl_up {
+                    Ok(())
+                } else {
+                    Err(PlatformError::InputSimulation(
+                        "XTestFakeKeyEvent Ctrl+Shift+V sequence failed".to_owned(),
+                    ))
+                }
             } else {
-                Err(PlatformError::InputSimulation(
-                    "XTestFakeKeyEvent Ctrl+V sequence failed".to_owned(),
-                ))
+                let v_down = conn.xtest_fake_key(v_kc, true);
+                let v_up = if v_down {
+                    conn.xtest_fake_key(v_kc, false)
+                } else {
+                    false
+                };
+                // Always release Control even if 'v' injection failed so modifiers never stick.
+                let ctrl_up = conn.xtest_fake_key(ctrl_kc, false);
+                conn.sync();
+
+                if v_down && v_up && ctrl_up {
+                    Ok(())
+                } else {
+                    Err(PlatformError::InputSimulation(
+                        "XTestFakeKeyEvent Ctrl+V sequence failed".to_owned(),
+                    ))
+                }
             }
         });
 
@@ -279,12 +364,19 @@ impl InputBackend for LinuxBackend {
     }
 
     fn send_native_paste() -> Option<Result<(), PlatformError>> {
+        Self::send_native_paste_with_shortcut(PasteShortcut::PrimaryV)
+    }
+
+    fn send_native_paste_with_shortcut(
+        shortcut: PasteShortcut,
+    ) -> Option<Result<(), PlatformError>> {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            imp::send_native_paste()
+            imp::send_native_paste_with_shortcut(shortcut)
         }
         #[cfg(not(all(unix, not(target_os = "macos"))))]
         {
+            let _ = shortcut;
             Some(Err(PlatformError::Unsupported(
                 "Linux XTest backend unavailable on non-Linux target".to_owned(),
             )))
@@ -303,5 +395,42 @@ impl InputBackend for LinuxBackend {
                 "Linux XTest backend unavailable on non-Linux target".to_owned(),
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_v_keycode_falls_back_to_evdev_55_on_non_latin_layout() {
+        assert_eq!(resolve_v_keycode(0), EVDEV_FALLBACK_V_KEYCODE);
+        assert_eq!(resolve_v_keycode(0), 55);
+        assert_eq!(resolve_v_keycode(55), 55);
+        // Custom Dvorak/Colemak remapped keycode is preserved verbatim.
+        assert_eq!(resolve_v_keycode(61), 61);
+    }
+
+    #[test]
+    fn paste_key_sequence_releases_ctrl_shift_v_in_reverse_order() {
+        let ctrl = 37;
+        let shift = 50;
+        let v = resolve_v_keycode(0);
+
+        assert_eq!(
+            plan_x11_paste_sequence(PasteShortcut::PrimaryV, ctrl, None, v),
+            vec![(37, true), (55, true), (55, false), (37, false)]
+        );
+        assert_eq!(
+            plan_x11_paste_sequence(PasteShortcut::CtrlShiftV, ctrl, Some(shift), v),
+            vec![
+                (37, true),
+                (50, true),
+                (55, true),
+                (55, false),
+                (50, false),
+                (37, false),
+            ]
+        );
     }
 }

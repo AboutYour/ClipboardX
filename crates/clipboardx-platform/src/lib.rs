@@ -15,10 +15,11 @@ use clipboardx_model::{ForegroundWindowToken, PlatformCapabilities, PlatformErro
 pub use clipboardx_platform_shared::{
     ActiveNativeDragGuard, ActiveWindowInfo, DROPFILES_HEADER_BYTES, DisplayBackend, DragBackend,
     FocusBackend, HoverPopupPlacement, InputBackend, NATIVE_DRAG_STALE_TIMEOUT_MS, NativeDragData,
-    NativeDragOutcome, PlatformBackend, ScreenPoint, ScreenRect, SystemBackend, WindowBackend,
-    WindowResizeEdge, WindowRole, WindowRoleRegistry, cleanup_stale_temp_drag_pngs,
+    NativeDragOutcome, PasteShortcut, PlatformBackend, ScreenPoint, ScreenRect, SystemBackend,
+    WindowBackend, WindowResizeEdge, WindowRole, WindowRoleRegistry, cleanup_stale_temp_drag_pngs,
     cleanup_temp_drag_dir_older_than, encode_drop_files, encode_unicode_text, encode_uri_list,
-    is_http_url, is_native_drag_active, temp_drag_dir, write_temp_drag_png, write_temp_drag_png_in,
+    is_http_url, is_native_drag_active, preferred_paste_shortcut_for_app, temp_drag_dir,
+    write_temp_drag_png, write_temp_drag_png_in,
 };
 
 pub mod autofill;
@@ -32,7 +33,8 @@ pub mod tray;
 pub use autofill::{AutofillAction, ClipboardRestoreGuard, execute_account_autofill};
 pub use bridge::{DesktopPlatformBridge, restore_and_verify_foreground};
 pub use clipboard::{
-    ClipboardWatcherHandle, is_supported_image_file_path, load_image_file_as_png_bytes,
+    ClipboardWatcherHandle, MAX_CLIP_TEXT_BYTES, is_supported_image_file_path,
+    load_image_file_as_png_bytes, normalize_html_for_clipboard_write,
     single_image_file_path_from_payload, start_clipboard_watcher,
 };
 pub use hotkey::{
@@ -40,7 +42,7 @@ pub use hotkey::{
     TriggerOutcome, is_reserved_system_hotkey, parse_hotkey, start_hotkey_capture,
 };
 pub use privacy::{CaptureGate, SelfWriteSuppressor};
-pub use startup::sync_launch_at_startup;
+pub use startup::{resolve_autostart_executable_path, sync_launch_at_startup};
 pub use tray::{TrayAction, TrayService};
 
 #[cfg(target_os = "windows")]
@@ -88,6 +90,12 @@ pub fn capabilities() -> PlatformCapabilities {
 /// Checks whether the OS clipboard currently carries a confidential/password-manager marker.
 pub fn has_confidential_clipboard_marker() -> bool {
     ActiveBackend::has_confidential_clipboard_marker()
+}
+
+/// Checks whether the OS clipboard currently carries Microsoft Word deferred link-object markers
+/// whose eager image/PDF materialization can hang Word (macOS Maccy #613/#770).
+pub fn has_deferred_word_link_object() -> bool {
+    ActiveBackend::has_deferred_word_link_object()
 }
 
 /// Returns the monotonic OS clipboard change sequence number when supported
@@ -197,6 +205,14 @@ pub fn caret_anchor_screen_rect() -> Option<ScreenRect> {
 /// Sends an OS-native atomic paste chord (`Ctrl+V` / `Cmd+V`) when supported.
 pub fn send_native_paste() -> Option<Result<(), PlatformError>> {
     ActiveBackend::send_native_paste()
+}
+
+/// Sends an OS-native atomic paste chord for the requested [`PasteShortcut`] (`PrimaryV` or
+/// `CtrlShiftV`) when supported.
+pub fn send_native_paste_with_shortcut(
+    shortcut: PasteShortcut,
+) -> Option<Result<(), PlatformError>> {
+    ActiveBackend::send_native_paste_with_shortcut(shortcut)
 }
 
 /// Sends an OS-native atomic single-key tap (`Tab` / `Enter`) when supported.
@@ -571,7 +587,9 @@ mod tests {
             assert!(caps.strict_os_foreground_focus);
             assert!(!caps.remember_window_on_launch);
             assert!(!caps.primary_modifier_is_command);
+            assert!(!caps.uses_native_tray_menu);
             assert!(clipboard_sequence_number().is_some());
+            assert!(!has_deferred_word_link_object());
             assert!(!is_foreground_target_elevated(ForegroundWindowToken(0)));
         }
 
@@ -583,6 +601,7 @@ mod tests {
             assert!(!caps.strict_os_foreground_focus);
             assert!(caps.remember_window_on_launch);
             assert!(caps.primary_modifier_is_command);
+            assert!(!caps.uses_native_tray_menu);
             assert!(clipboard_sequence_number().is_some());
             assert!(!is_foreground_target_elevated(ForegroundWindowToken(0)));
         }
@@ -594,7 +613,9 @@ mod tests {
             assert!(!caps.strict_os_foreground_focus);
             assert!(!caps.remember_window_on_launch);
             assert!(!caps.primary_modifier_is_command);
+            assert!(caps.uses_native_tray_menu);
             assert_eq!(clipboard_sequence_number(), None);
+            assert!(!has_deferred_word_link_object());
             assert!(!is_foreground_target_elevated(ForegroundWindowToken(0)));
             assert!(!set_own_window_capture_protection(true));
         }

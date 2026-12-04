@@ -24,6 +24,10 @@ const CLIPBOARD_LOCK_RETRY_DELAY: Duration = Duration::from_millis(15);
 const SEQUENCE_SUPPRESS_TTL: Duration = Duration::from_secs(5);
 const FALLBACK_FINGERPRINT_TTL: Duration = Duration::from_millis(900);
 
+/// Hard byte ceiling (`16 MiB`) for text, HTML, and RTF clipboard payloads so huge Office /
+/// Excel selections cannot stall the watcher thread or bloat SQLite (Ditto #181).
+pub const MAX_CLIP_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Byte length threshold above which Wayland change probing hashes head/mid/tail slices
 /// instead of hashing multi-megabyte raw image payloads in full.
 #[cfg(any(target_os = "linux", test))]
@@ -142,15 +146,21 @@ impl ClipboardHandler for HandlerAdapter {
             ) {
                 return Ok(None);
             }
-            let payload_and_hash = read_clipboard_payload(
+            match read_clipboard_payload_outcome(
                 &ctx,
                 win_info.app_name.as_deref(),
                 win_info.app_id.as_deref(),
-            );
-            if payload_and_hash.is_none() && !formats.is_empty() {
-                return Err("transient empty clipboard read while formats advertised".to_owned());
+            ) {
+                ClipboardReadOutcome::Captured(payload, hash) => Ok(Some((payload, hash))),
+                ClipboardReadOutcome::Skipped => Ok(None),
+                ClipboardReadOutcome::Empty => {
+                    if !formats.is_empty() {
+                        Err("transient empty clipboard read while formats advertised".to_owned())
+                    } else {
+                        Ok(None)
+                    }
+                }
             }
-            Ok(payload_and_hash)
         });
 
         let Ok(Some((payload, hash))) = captured else {
@@ -622,7 +632,10 @@ pub fn write_clipboard_payload(
             ClipboardPayload::RichText { plain, html, rtf } => {
                 let mut contents = vec![clipboard_rs::ClipboardContent::Text(plain.clone())];
                 if let Some(h) = html {
-                    contents.push(clipboard_rs::ClipboardContent::Html(h.clone()));
+                    let normalized = normalize_html_for_clipboard_write(h);
+                    if !normalized.is_empty() {
+                        contents.push(clipboard_rs::ClipboardContent::Html(normalized));
+                    }
                 }
                 if let Some(r) = rtf {
                     contents.push(clipboard_rs::ClipboardContent::Rtf(r.clone()));
@@ -1108,11 +1121,498 @@ fn prefer_rich_text_over_image(
     true
 }
 
+/// Strips Windows `CF_HTML` metadata headers (`Version:0.9`, `StartHTML:`, `EndHTML:`, etc.)
+/// before writing HTML back to the OS clipboard so `clipboard-rs` never double-wraps headers on
+/// round-trip paste (`clipboard-rs #28/#32`).
+///
+/// Extracts the inner `<!--StartFragment-->...<!--EndFragment-->` fragment when present (or the
+/// HTML body following the header block), unwrapping accidental nested `CF_HTML` wrappers while
+/// leaving ordinary HTML untouched.
+pub fn normalize_html_for_clipboard_write(html: &str) -> String {
+    let mut current = html;
+    for _ in 0..4 {
+        match strip_single_cf_html_layer(current) {
+            Some(inner) => current = inner,
+            None => break,
+        }
+    }
+    current.to_owned()
+}
+
+fn is_cf_html_header_line(line: &str) -> bool {
+    let Some((key, _)) = line.split_once(':') else {
+        return false;
+    };
+    let key = key.trim();
+    key.eq_ignore_ascii_case("Version")
+        || key.eq_ignore_ascii_case("StartHTML")
+        || key.eq_ignore_ascii_case("EndHTML")
+        || key.eq_ignore_ascii_case("StartFragment")
+        || key.eq_ignore_ascii_case("EndFragment")
+        || key.eq_ignore_ascii_case("StartSelection")
+        || key.eq_ignore_ascii_case("EndSelection")
+        || key.eq_ignore_ascii_case("SourceURL")
+}
+
+fn strip_single_cf_html_layer(input: &str) -> Option<&str> {
+    let trimmed = input
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(input)
+        .trim_start_matches([' ', '\t', '\r', '\n']);
+    if trimmed.is_empty() || trimmed.starts_with('<') {
+        return None;
+    }
+
+    let mut offset = 0usize;
+    let mut saw_version_or_start_first = false;
+    let mut saw_start_html = false;
+    let mut header_lines = 0usize;
+
+    while offset < trimmed.len() {
+        let rest = &trimmed[offset..];
+        let (line, line_len) = match rest.find('\n') {
+            Some(pos) => (&rest[..pos], pos + 1),
+            None => (rest, rest.len()),
+        };
+        let clean_line = line.trim_end_matches('\r').trim();
+        if clean_line.is_empty() {
+            if header_lines > 0 {
+                offset += line_len;
+                break;
+            }
+            offset += line_len;
+            continue;
+        }
+        if !is_cf_html_header_line(clean_line) {
+            break;
+        }
+        if let Some((key, _)) = clean_line.split_once(':') {
+            let key = key.trim();
+            if header_lines == 0
+                && (key.eq_ignore_ascii_case("Version") || key.eq_ignore_ascii_case("StartHTML"))
+            {
+                saw_version_or_start_first = true;
+            }
+            if key.eq_ignore_ascii_case("StartHTML") {
+                saw_start_html = true;
+            }
+        }
+        header_lines += 1;
+        offset += line_len;
+    }
+
+    if !saw_version_or_start_first || !saw_start_html {
+        return None;
+    }
+
+    let body = trimmed[offset..].trim_start_matches(['\r', '\n']);
+    if let Some(fragment) = extract_cf_html_fragment(body) {
+        Some(fragment)
+    } else {
+        Some(body)
+    }
+}
+
+fn extract_cf_html_fragment(body: &str) -> Option<&str> {
+    const START_MARKER: &str = "<!--StartFragment-->";
+    const END_MARKER: &str = "<!--EndFragment-->";
+    let start_pos = body.find(START_MARKER)?;
+    let content_start = start_pos + START_MARKER.len();
+    let rel_end = body[content_start..].rfind(END_MARKER)?;
+    let fragment = &body[content_start..content_start + rel_end];
+    Some(fragment)
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+fn apply_text_budget(
+    plain: Option<String>,
+    html: Option<String>,
+    rtf: Option<String>,
+    max_bytes: usize,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let bounded_html = html.and_then(|h| {
+        if h.len() > max_bytes {
+            tracing::warn!(
+                bytes = h.len(),
+                limit = max_bytes,
+                "dropping oversized clipboard HTML payload to protect memory and database"
+            );
+            None
+        } else {
+            Some(h)
+        }
+    });
+    let bounded_rtf = rtf.and_then(|r| {
+        if r.len() > max_bytes {
+            tracing::warn!(
+                bytes = r.len(),
+                limit = max_bytes,
+                "dropping oversized clipboard RTF payload to protect memory and database"
+            );
+            None
+        } else {
+            Some(r)
+        }
+    });
+    let bounded_plain = plain.map(|p| {
+        if p.len() > max_bytes {
+            tracing::warn!(
+                bytes = p.len(),
+                limit = max_bytes,
+                "truncating oversized clipboard plain text payload at UTF-8 boundary"
+            );
+            truncate_utf8_bytes(&p, max_bytes)
+        } else {
+            p
+        }
+    });
+    (bounded_plain, bounded_html, bounded_rtf)
+}
+
+/// Returns `true` when `html` contains visible non-whitespace text outside markup tags, comments,
+/// `<head>`/`<style>`/`<script>`/`<title>` blocks, and ignorable whitespace entities (`&nbsp;`).
+fn has_substantive_html(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            if html[i..].starts_with("<!--") {
+                if let Some(rel_end) = html[i + 4..].find("-->") {
+                    i = i + 4 + rel_end + 3;
+                    continue;
+                }
+                break;
+            }
+            let next = bytes.get(i + 1).copied();
+            let starts_tag = matches!(
+                next,
+                Some(b'/' | b'!' | b'?') | Some(b'a'..=b'z') | Some(b'A'..=b'Z')
+            );
+            if starts_tag {
+                let Some(tag_end) = find_html_tag_end(html, i + 1) else {
+                    break;
+                };
+                if !matches!(next, Some(b'!' | b'?' | b'/')) {
+                    let mut name_start = i + 1;
+                    while name_start < tag_end && bytes[name_start].is_ascii_whitespace() {
+                        name_start += 1;
+                    }
+                    let mut name_end = name_start;
+                    while name_end < tag_end
+                        && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
+                    {
+                        name_end += 1;
+                    }
+                    let tag_name = &html[name_start..name_end];
+                    let is_self_closing = html[name_end..tag_end].trim_end().ends_with('/');
+                    if !is_self_closing
+                        && (tag_name.eq_ignore_ascii_case("style")
+                            || tag_name.eq_ignore_ascii_case("script")
+                            || tag_name.eq_ignore_ascii_case("title")
+                            || tag_name.eq_ignore_ascii_case("head"))
+                    {
+                        if let Some(after_close) =
+                            find_closing_tag_end_ci(html, tag_end + 1, tag_name)
+                        {
+                            i = after_close;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                i = tag_end + 1;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = html[i..].find(';')
+            && rel_semi <= 10
+            && is_ignorable_html_whitespace_entity(&html[i + 1..i + rel_semi])
+        {
+            i += rel_semi + 1;
+            continue;
+        }
+
+        let Some(ch) = html[i..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() && ch != '\u{200B}' && ch != '\u{FEFF}' {
+            return true;
+        }
+        i += ch.len_utf8();
+    }
+
+    false
+}
+
+fn is_rtf_metadata_destination(word: &str) -> bool {
+    matches!(
+        word,
+        "fonttbl"
+            | "colortbl"
+            | "stylesheet"
+            | "info"
+            | "pict"
+            | "object"
+            | "header"
+            | "footer"
+            | "headerl"
+            | "headerr"
+            | "headerf"
+            | "footerl"
+            | "footerr"
+            | "footerf"
+            | "listtable"
+            | "listoverridetable"
+            | "rsidtbl"
+            | "generator"
+            | "themedata"
+            | "colorschememapping"
+            | "datastore"
+            | "latentstyles"
+            | "mmathPr"
+            | "xmlnstbl"
+    )
+}
+
+/// Returns `true` when `rtf` contains visible non-whitespace text after stripping RTF control
+/// words, braces, and metadata destination groups (`\fonttbl`, `\colortbl`, `\*`, etc.).
+fn has_substantive_rtf(rtf: &str) -> bool {
+    let bytes = rtf.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut skip_group_depth: Option<usize> = None;
+    let mut just_opened_group = false;
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b'{' => {
+                depth = depth.saturating_add(1);
+                just_opened_group = true;
+                i += 1;
+            }
+            b'}' => {
+                if skip_group_depth == Some(depth) {
+                    skip_group_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+                just_opened_group = false;
+                i += 1;
+            }
+            b'\\' => {
+                let in_skip = skip_group_depth.is_some();
+                i += 1;
+                if i >= len {
+                    break;
+                }
+                let next = bytes[i];
+                if next == b'*' {
+                    if just_opened_group && skip_group_depth.is_none() {
+                        skip_group_depth = Some(depth);
+                    }
+                    just_opened_group = false;
+                    i += 1;
+                } else if matches!(next, b'\\' | b'{' | b'}' | b'_') {
+                    just_opened_group = false;
+                    if !in_skip {
+                        return true;
+                    }
+                    i += 1;
+                } else if next == b'\'' {
+                    just_opened_group = false;
+                    if i + 2 < len
+                        && let (Some(hi), Some(lo)) =
+                            (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+                    {
+                        let decoded = (hi << 4) | lo;
+                        if !in_skip && decoded > 0x20 && decoded != 0xA0 {
+                            return true;
+                        }
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                } else if next.is_ascii_alphabetic() {
+                    let word_start = i;
+                    while i < len && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    let word = &rtf[word_start..i];
+                    let num_start = i;
+                    if i < len && bytes[i] == b'-' {
+                        i += 1;
+                    }
+                    while i < len && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let num_slice = &rtf[num_start..i];
+                    // Optional single space delimiter terminating an RTF control word.
+                    if i < len && bytes[i] == b' ' {
+                        i += 1;
+                    }
+                    if just_opened_group
+                        && skip_group_depth.is_none()
+                        && is_rtf_metadata_destination(word)
+                    {
+                        skip_group_depth = Some(depth);
+                    } else if !in_skip
+                        && word == "u"
+                        && let Ok(raw_code) = num_slice.parse::<i32>()
+                    {
+                        let code_unit = if raw_code < 0 {
+                            raw_code.wrapping_add(65_536) as u32
+                        } else {
+                            raw_code as u32
+                        };
+                        if let Some(ch) = char::from_u32(code_unit)
+                            && !ch.is_whitespace()
+                            && ch != '\u{00A0}'
+                            && ch != '\u{200B}'
+                            && ch != '\u{FEFF}'
+                        {
+                            return true;
+                        }
+                    }
+                    just_opened_group = false;
+                } else {
+                    // Single-symbol control character such as `\~`, `\-`, `\r`, `\n`.
+                    just_opened_group = false;
+                    i += 1;
+                }
+            }
+            _ => {
+                let Some(ch) = rtf[i..].chars().next() else {
+                    break;
+                };
+                if !ch.is_whitespace() {
+                    just_opened_group = false;
+                    if skip_group_depth.is_none() && ch != '\u{200B}' && ch != '\u{FEFF}' {
+                        return true;
+                    }
+                }
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardReadOutcome {
+    Captured(ClipboardPayload, String),
+    Skipped,
+    Empty,
+}
+
+fn resolve_clipboard_text_or_image_payload<F>(
+    plain: Option<String>,
+    html: Option<String>,
+    rtf: Option<String>,
+    has_image: bool,
+    deferred_word_link_object: bool,
+    max_text_bytes: usize,
+    read_image: F,
+) -> ClipboardReadOutcome
+where
+    F: FnOnce() -> Option<(ClipboardPayload, String)>,
+{
+    let had_any_input = plain.is_some() || html.is_some() || rtf.is_some() || has_image;
+    let (plain, html, rtf) = apply_text_budget(plain, html, rtf, max_text_bytes);
+    let allow_image_read = has_image && !deferred_word_link_object;
+
+    // 2. Structured RichText (non-empty text + HTML/RTF, e.g. Excel/WPS cells or rich documents)
+    // takes precedence over auxiliary preview bitmaps placed alongside it.
+    if prefer_rich_text_over_image(
+        plain.as_deref(),
+        html.as_deref(),
+        rtf.as_deref(),
+        allow_image_read,
+    ) {
+        let payload = ClipboardPayload::RichText {
+            plain: plain.unwrap_or_default(),
+            html,
+            rtf,
+        };
+        let hash = payload_hash(&payload);
+        return ClipboardReadOutcome::Captured(payload, hash);
+    }
+
+    // 3. Pure Image data (screenshots, copied images, canvas exports).
+    // Skipped when macOS Microsoft Word advertises deferred link-object promises (Maccy #613/#770).
+    if allow_image_read && let Some((payload, hash)) = read_image() {
+        return ClipboardReadOutcome::Captured(payload, hash);
+    }
+
+    // 4. Plain Text or HTML/RTF without plain text, filtering whitespace-only ghost entries (CopyQ #1728).
+    match (plain, html, rtf) {
+        (Some(p), None, None) => {
+            if p.trim().is_empty() {
+                ClipboardReadOutcome::Skipped
+            } else {
+                let payload = ClipboardPayload::Text { plain: p };
+                let hash = payload_hash(&payload);
+                ClipboardReadOutcome::Captured(payload, hash)
+            }
+        }
+        (p_opt, h_opt, r_opt) if h_opt.is_some() || r_opt.is_some() => {
+            let has_plain_content = p_opt.as_deref().is_some_and(|p| !p.trim().is_empty());
+            let has_html_content = h_opt.as_deref().is_some_and(has_substantive_html);
+            let has_rtf_content = r_opt.as_deref().is_some_and(has_substantive_rtf);
+            if !has_plain_content && !has_html_content && !has_rtf_content {
+                return ClipboardReadOutcome::Skipped;
+            }
+            let payload = ClipboardPayload::RichText {
+                plain: p_opt.unwrap_or_default(),
+                html: h_opt,
+                rtf: r_opt,
+            };
+            let hash = payload_hash(&payload);
+            ClipboardReadOutcome::Captured(payload, hash)
+        }
+        _ => {
+            if had_any_input {
+                ClipboardReadOutcome::Skipped
+            } else {
+                ClipboardReadOutcome::Empty
+            }
+        }
+    }
+}
+
 fn read_clipboard_payload(
     ctx: &ClipboardContext,
     source_app_name: Option<&str>,
     source_app_id: Option<&str>,
 ) -> Option<(ClipboardPayload, String)> {
+    match read_clipboard_payload_outcome(ctx, source_app_name, source_app_id) {
+        ClipboardReadOutcome::Captured(payload, hash) => Some((payload, hash)),
+        ClipboardReadOutcome::Skipped | ClipboardReadOutcome::Empty => None,
+    }
+}
+
+fn read_clipboard_payload_outcome(
+    ctx: &ClipboardContext,
+    source_app_name: Option<&str>,
+    source_app_id: Option<&str>,
+) -> ClipboardReadOutcome {
+    let deferred_word_link_object = crate::has_deferred_word_link_object();
+
     // 1. Files copied from Explorer/Finder or IM apps (WeChat/QQ/Feishu/DingTalk/Telegram).
     // Only promote a single local image file into `ClipboardPayload::Image` when it originates
     // from an IM/collaboration app (or its local image cache folder). File manager operations
@@ -1133,18 +1633,20 @@ fn read_clipboard_payload(
                     height,
                 };
                 let hash = payload_hash(&payload);
-                return Some((payload, hash));
+                return ClipboardReadOutcome::Captured(payload, hash);
             }
-            if let Some((payload, hash)) = read_clipboard_image_payload(ctx) {
-                return Some((payload, hash));
+            if !deferred_word_link_object
+                && let Some((payload, hash)) = read_clipboard_image_payload(ctx)
+            {
+                return ClipboardReadOutcome::Captured(payload, hash);
             }
         }
         if is_file_manager_app(source_app_name, source_app_id) {
-            return None;
+            return ClipboardReadOutcome::Skipped;
         }
         let payload = ClipboardPayload::Files { paths: files };
         let hash = payload_hash(&payload);
-        return Some((payload, hash));
+        return ClipboardReadOutcome::Captured(payload, hash);
     }
 
     let plain = if ctx.has(ContentFormat::Text) {
@@ -1164,42 +1666,15 @@ fn read_clipboard_payload(
     };
     let has_image = ctx.has(ContentFormat::Image);
 
-    // 2. Structured RichText (non-empty text + HTML/RTF, e.g. Excel/WPS cells or rich documents)
-    // takes precedence over auxiliary preview bitmaps placed alongside it.
-    if prefer_rich_text_over_image(plain.as_deref(), html.as_deref(), rtf.as_deref(), has_image) {
-        let payload = ClipboardPayload::RichText {
-            plain: plain.unwrap_or_default(),
-            html,
-            rtf,
-        };
-        let hash = payload_hash(&payload);
-        return Some((payload, hash));
-    }
-
-    // 3. Pure Image data (screenshots, copied images, canvas exports).
-    if has_image && let Some((payload, hash)) = read_clipboard_image_payload(ctx) {
-        return Some((payload, hash));
-    }
-
-    // 4. Plain Text or HTML/RTF without plain text.
-    match (plain, html, rtf) {
-        (Some(p), None, None) if !p.is_empty() => {
-            let payload = ClipboardPayload::Text { plain: p };
-            let hash = payload_hash(&payload);
-            Some((payload, hash))
-        }
-        (p_opt, h_opt, r_opt) if h_opt.is_some() || r_opt.is_some() => {
-            let plain = p_opt.unwrap_or_default();
-            let payload = ClipboardPayload::RichText {
-                plain,
-                html: h_opt,
-                rtf: r_opt,
-            };
-            let hash = payload_hash(&payload);
-            Some((payload, hash))
-        }
-        _ => None,
-    }
+    resolve_clipboard_text_or_image_payload(
+        plain,
+        html,
+        rtf,
+        has_image,
+        deferred_word_link_object,
+        MAX_CLIP_TEXT_BYTES,
+        || read_clipboard_image_payload(ctx),
+    )
 }
 
 fn read_clipboard_image_payload(ctx: &ClipboardContext) -> Option<(ClipboardPayload, String)> {
@@ -2112,5 +2587,196 @@ mod tests {
         assert_eq!(next_watcher_backoff_ms(2), 1_000);
         assert_eq!(next_watcher_backoff_ms(3), 2_000);
         assert_eq!(next_watcher_backoff_ms(99), 2_000);
+    }
+
+    #[test]
+    fn whitespace_only_plain_and_rich_ghost_entries_are_filtered_out() {
+        assert_eq!(
+            resolve_clipboard_text_or_image_payload(
+                Some("   \t\r\n\u{00A0}  ".to_owned()),
+                None,
+                None,
+                false,
+                false,
+                MAX_CLIP_TEXT_BYTES,
+                || None,
+            ),
+            ClipboardReadOutcome::Skipped
+        );
+
+        let ghost_html = "<html><head><style>body { color: red; }</style></head><body><!--StartFragment--><p>&nbsp;  </p><br><!--EndFragment--></body></html>";
+        assert!(!has_substantive_html(ghost_html));
+        assert_eq!(
+            resolve_clipboard_text_or_image_payload(
+                Some(" \n\t ".to_owned()),
+                Some(ghost_html.to_owned()),
+                None,
+                false,
+                false,
+                MAX_CLIP_TEXT_BYTES,
+                || None,
+            ),
+            ClipboardReadOutcome::Skipped
+        );
+
+        let ghost_rtf = r"{\rtf1\ansi\deff0 {\fonttbl{\f0 Arial;}} {\colortbl;\red0\green0\blue0;} \par \tab \'20 \'a0 }";
+        assert!(!has_substantive_rtf(ghost_rtf));
+        assert_eq!(
+            resolve_clipboard_text_or_image_payload(
+                Some("   ".to_owned()),
+                None,
+                Some(ghost_rtf.to_owned()),
+                false,
+                false,
+                MAX_CLIP_TEXT_BYTES,
+                || None,
+            ),
+            ClipboardReadOutcome::Skipped
+        );
+
+        // Substantive HTML or RTF with empty plain text is preserved.
+        assert!(has_substantive_html("<div><b>Hello</b></div>"));
+        assert!(has_substantive_rtf(r"{\rtf1\ansi Hello}"));
+        assert!(has_substantive_rtf(r"{\rtf1\ansi \u20013?}"));
+        assert!(matches!(
+            resolve_clipboard_text_or_image_payload(
+                Some("  ".to_owned()),
+                Some("<div><b>Hello</b></div>".to_owned()),
+                None,
+                false,
+                false,
+                MAX_CLIP_TEXT_BYTES,
+                || None,
+            ),
+            ClipboardReadOutcome::Captured(ClipboardPayload::RichText { .. }, _)
+        ));
+    }
+
+    #[test]
+    fn oversized_office_html_rtf_are_dropped_and_plain_text_truncates_on_utf8_boundary() {
+        assert_eq!(MAX_CLIP_TEXT_BYTES, 16 * 1024 * 1024);
+
+        // Multi-byte UTF-8 boundary: "你好世界" = 12 bytes (3 bytes each); cap at 7 -> "你好" (6 bytes).
+        assert_eq!(truncate_utf8_bytes("你好世界", 7), "你好");
+        assert_eq!(truncate_utf8_bytes("你好世界", 6), "你好");
+        assert_eq!(truncate_utf8_bytes("你好世界", 12), "你好世界");
+
+        // Oversized HTML + RTF drop down to bounded plain text (`ClipboardPayload::Text`).
+        let outcome = resolve_clipboard_text_or_image_payload(
+            Some("你好世界😀".to_owned()),
+            Some("<table><tr><td>oversized-html-table</td></tr></table>".to_owned()),
+            Some(r"{\rtf1\ansi oversized-rtf-document-content}".to_owned()),
+            false,
+            false,
+            10,
+            || None,
+        );
+        let expected_payload = ClipboardPayload::Text {
+            plain: "你好世".to_owned(),
+        };
+        let expected_hash = payload_hash(&expected_payload);
+        assert_eq!(
+            outcome,
+            ClipboardReadOutcome::Captured(expected_payload, expected_hash)
+        );
+
+        // Oversized HTML with no plain text at all is skipped cleanly instead of bloating storage.
+        let html_only_oversized = resolve_clipboard_text_or_image_payload(
+            None,
+            Some("<div>oversized-html-only</div>".to_owned()),
+            None,
+            false,
+            false,
+            8,
+            || None,
+        );
+        assert_eq!(html_only_oversized, ClipboardReadOutcome::Skipped);
+    }
+
+    #[test]
+    fn deferred_word_link_object_skips_image_materialization_while_keeping_text() {
+        let mut image_reader_called = false;
+        let with_text = resolve_clipboard_text_or_image_payload(
+            Some("Bookmarked paragraph".to_owned()),
+            Some("<img src=\"cid:word-preview\">".to_owned()),
+            None,
+            true,
+            true,
+            MAX_CLIP_TEXT_BYTES,
+            || {
+                image_reader_called = true;
+                Some((
+                    ClipboardPayload::Image {
+                        png_bytes: vec![1, 2, 3],
+                        width: 10,
+                        height: 10,
+                    },
+                    "should-not-happen".to_owned(),
+                ))
+            },
+        );
+        assert!(
+            !image_reader_called,
+            "deferred Word link-object clipboard must never invoke image materialization"
+        );
+        assert!(matches!(
+            with_text,
+            ClipboardReadOutcome::Captured(ClipboardPayload::RichText { .. }, _)
+        ));
+
+        let mut pure_img_reader_called = false;
+        let pure_deferred_image = resolve_clipboard_text_or_image_payload(
+            None,
+            None,
+            None,
+            true,
+            true,
+            MAX_CLIP_TEXT_BYTES,
+            || {
+                pure_img_reader_called = true;
+                None
+            },
+        );
+        assert!(!pure_img_reader_called);
+        assert_eq!(pure_deferred_image, ClipboardReadOutcome::Skipped);
+    }
+
+    #[test]
+    fn normalize_html_for_clipboard_write_strips_cf_html_headers_without_double_wrapping() {
+        let cf_html = concat!(
+            "Version:0.9\r\n",
+            "StartHTML:0000000105\r\n",
+            "EndHTML:0000000240\r\n",
+            "StartFragment:0000000141\r\n",
+            "EndFragment:0000000204\r\n",
+            "SourceURL:https://example.com\r\n",
+            "<html>\r\n<body>\r\n",
+            "<!--StartFragment--><b>Hello &amp; <i>World</i></b><!--EndFragment-->\r\n",
+            "</body>\r\n</html>"
+        );
+        assert_eq!(
+            normalize_html_for_clipboard_write(cf_html),
+            "<b>Hello &amp; <i>World</i></b>"
+        );
+
+        // Nested double-wrapped CF_HTML from prior corrupted round-trips is also unwrapped cleanly.
+        let double_wrapped = format!(
+            "Version:0.9\r\nStartHTML:0000000097\r\nEndHTML:0000000500\r\nStartFragment:0000000133\r\nEndFragment:0000000460\r\n<html><body><!--StartFragment-->{cf_html}<!--EndFragment--></body></html>"
+        );
+        assert_eq!(
+            normalize_html_for_clipboard_write(&double_wrapped),
+            "<b>Hello &amp; <i>World</i></b>"
+        );
+
+        // CF_HTML without fragment markers still strips metadata headers and returns clean HTML.
+        let header_only = "Version:0.9\r\nStartHTML:0000000060\r\nEndHTML:0000000110\r\n<html><body><p>Body</p></body></html>";
+        assert_eq!(
+            normalize_html_for_clipboard_write(header_only),
+            "<html><body><p>Body</p></body></html>"
+        );
+
+        // Ordinary HTML (even mentioning Version:0.9 in text) passes through untouched.
+        let plain_html = "<p>Version:0.9 StartHTML:0000000105</p>";
+        assert_eq!(normalize_html_for_clipboard_write(plain_html), plain_html);
     }
 }

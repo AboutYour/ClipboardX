@@ -6,9 +6,24 @@
 //! `text/uri-list`, UTF-8/plain text MIME types), `XQueryKeymap` `Esc` cancellation, right-click
 //! cancellation, and [`ActiveNativeDragGuard`] lifetime tracking.
 
+use std::time::Duration;
+
 use clipboardx_platform_shared::{DragBackend, NativeDragData, NativeDragOutcome};
 
 use crate::LinuxBackend;
+
+/// Maximum time to keep serving `SelectionRequest` after sending `XdndDrop` while waiting for
+/// the target application's `XdndFinished` confirmation (immediate exit once `XdndFinished` arrives).
+pub const XDND_DROP_FINISH_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// Packs signed root pointer coordinates `(x, y)` into the XDND `XdndPosition` `data.l[2]`
+/// `(x << 16) | y` 32-bit unsigned word, clamping each axis to `0..=0xFFFF` to prevent negative
+/// or out-of-range multi-monitor coordinates from corrupting adjacent bit fields.
+pub fn pack_xdnd_position_xy(x: i32, y: i32) -> u32 {
+    let clamped_x = x.clamp(0, 0xFFFF) as u32;
+    let clamped_y = y.clamp(0, 0xFFFF) as u32;
+    (clamped_x << 16) | clamped_y
+}
 
 #[cfg(all(unix, not(target_os = "macos")))]
 #[allow(unsafe_code)]
@@ -22,6 +37,7 @@ mod imp {
         x11_keymap_has_keycode,
     };
 
+    use super::{XDND_DROP_FINISH_TIMEOUT, pack_xdnd_position_xy};
     use crate::x11_dl::{
         ANY_PROPERTY_TYPE, BUTTON_PRESS, BUTTON_PRESS_MASK, BUTTON_RELEASE, BUTTON_RELEASE_MASK,
         BUTTON1_MASK, CLIENT_MESSAGE, CURRENT_TIME, GRAB_MODE_ASYNC, MOTION_NOTIFY, NONE,
@@ -349,8 +365,7 @@ mod imp {
                         }
                     }
                     if let Some((target_win, _)) = *current_target {
-                        let packed_xy =
-                            u32_to_clong(((mx as u32 & 0xFFFF) << 16) | (my as u32 & 0xFFFF));
+                        let packed_xy = u32_to_clong(pack_xdnd_position_xy(mx, my));
                         send_client_msg(
                             api,
                             dpy,
@@ -446,7 +461,7 @@ mod imp {
                     break;
                 }
                 if let Some(sent_at) = drop_sent_at
-                    && sent_at.elapsed() > Duration::from_millis(800)
+                    && sent_at.elapsed() > XDND_DROP_FINISH_TIMEOUT
                 {
                     break;
                 }
@@ -617,5 +632,28 @@ impl DragBackend for LinuxBackend {
                 _ => NativeDragOutcome::Unsupported,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdnd_position_packing_clamps_negative_and_overflow_coordinates() {
+        assert_eq!(pack_xdnd_position_xy(1920, 1080), (1920u32 << 16) | 1080);
+        assert_eq!(pack_xdnd_position_xy(0, 0), 0);
+        // Negative coordinates must clamp to 0 instead of wrapping into 0xFFFF and polluting bits.
+        assert_eq!(pack_xdnd_position_xy(-120, -45), 0);
+        assert_eq!(pack_xdnd_position_xy(-1, 512), 512);
+        assert_eq!(pack_xdnd_position_xy(800, -5), 800u32 << 16);
+        // Oversized coordinates clamp to 0xFFFF without overflowing into the neighbor half-word.
+        assert_eq!(pack_xdnd_position_xy(70_000, 99_999), 0xFFFF_FFFF);
+        assert_eq!(pack_xdnd_position_xy(0x1_0001, 42), (0xFFFF << 16) | 42);
+    }
+
+    #[test]
+    fn xdnd_drop_finish_timeout_gives_slow_targets_2500ms_budget() {
+        assert_eq!(XDND_DROP_FINISH_TIMEOUT, Duration::from_millis(2_500));
     }
 }

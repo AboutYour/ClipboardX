@@ -9,6 +9,7 @@ use std::path::Path;
 
 use clipboardx_model::{ForegroundWindowToken, PlatformCapabilities, PlatformError, SimulatedKey};
 
+use crate::keymap::PasteShortcut;
 use crate::types::{
     ActiveWindowInfo, HoverPopupPlacement, NativeDragData, NativeDragOutcome, ScreenPoint,
     ScreenRect, WindowResizeEdge,
@@ -25,6 +26,12 @@ pub trait SystemBackend {
 
     /// Returns `true` when the OS clipboard currently contains a confidential/password-manager marker.
     fn has_confidential_clipboard_marker() -> bool;
+
+    /// Returns `true` when the OS clipboard currently advertises Microsoft Word deferred link
+    /// object markers whose eager image/PDF materialization can hang Word (macOS Maccy #613/#770).
+    fn has_deferred_word_link_object() -> bool {
+        false
+    }
 
     /// Returns the monotonic OS clipboard change sequence counter when supported
     /// (Win32 `GetClipboardSequenceNumber` / macOS `NSPasteboard.changeCount`).
@@ -110,6 +117,16 @@ pub trait InputBackend {
 
     /// Sends an OS-native atomic paste chord (`Ctrl+V` / `Cmd+V`) when supported directly by the backend.
     fn send_native_paste() -> Option<Result<(), PlatformError>>;
+
+    /// Sends an OS-native atomic paste chord for the requested [`PasteShortcut`].
+    ///
+    /// Defaults to forwarding to [`Self::send_native_paste`].
+    fn send_native_paste_with_shortcut(
+        shortcut: PasteShortcut,
+    ) -> Option<Result<(), PlatformError>> {
+        let _ = shortcut;
+        Self::send_native_paste()
+    }
 
     /// Sends an OS-native atomic single-key tap (`Tab` / `Enter`) when supported directly by the backend.
     fn send_native_key_tap(key: SimulatedKey) -> Option<Result<(), PlatformError>>;
@@ -282,6 +299,7 @@ pub fn assert_platform_backend_contract<T: PlatformBackend>() {
     // SystemBackend
     let _: fn() -> PlatformCapabilities = T::detect_capabilities;
     let _: fn() -> bool = T::has_confidential_clipboard_marker;
+    let _: fn() -> bool = T::has_deferred_word_link_object;
     let _: fn() -> Option<u64> = T::clipboard_sequence_number;
     let _: fn() -> i32 = T::local_utc_offset_seconds;
     let _: fn() = T::trim_process_working_set;
@@ -310,6 +328,8 @@ pub fn assert_platform_backend_contract<T: PlatformBackend>() {
     let _: fn() -> bool = T::is_any_mouse_button_down;
     let _: fn() -> bool = T::is_accessibility_trusted;
     let _: fn() -> Option<Result<(), PlatformError>> = T::send_native_paste;
+    let _: fn(PasteShortcut) -> Option<Result<(), PlatformError>> =
+        T::send_native_paste_with_shortcut;
     let _: fn(SimulatedKey) -> Option<Result<(), PlatformError>> = T::send_native_key_tap;
 
     // WindowBackend

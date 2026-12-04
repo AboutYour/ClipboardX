@@ -8,7 +8,7 @@ use clipboardx_model::{
     SimulatedKey, VaultEntry,
 };
 
-use crate::bridge::restore_and_verify_foreground;
+use crate::bridge::{restore_and_verify_foreground, simulate_paste_for_foreground};
 use crate::privacy::SelfWriteSuppressor;
 
 const AUTOFILL_FOCUS_WAIT: Duration = Duration::from_millis(180);
@@ -135,6 +135,7 @@ pub fn execute_account_autofill(
     }
 
     let can_verify = caps.foreground_window_capture;
+    let os = caps.os_kind();
 
     match action {
         AutofillAction::UsernameOnly => {
@@ -143,7 +144,7 @@ pub fn execute_account_autofill(
             })?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(platform, foreground, can_verify)?;
-            platform.simulate_paste()?;
+            simulate_paste_for_foreground(platform, os)?;
         }
         AutofillAction::PasswordOnly => {
             platform.write_clipboard(&ClipboardPayload::Text {
@@ -151,7 +152,7 @@ pub fn execute_account_autofill(
             })?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(platform, foreground, can_verify)?;
-            platform.simulate_paste()?;
+            simulate_paste_for_foreground(platform, os)?;
         }
         AutofillAction::FullSequence => {
             platform.write_clipboard(&ClipboardPayload::Text {
@@ -159,7 +160,7 @@ pub fn execute_account_autofill(
             })?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(platform, foreground, can_verify)?;
-            platform.simulate_paste()?;
+            simulate_paste_for_foreground(platform, os)?;
 
             thread::sleep(Duration::from_millis(85));
             verify_target_still_focused(platform, foreground, can_verify)?;
@@ -171,7 +172,7 @@ pub fn execute_account_autofill(
             })?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(platform, foreground, can_verify)?;
-            platform.simulate_paste()?;
+            simulate_paste_for_foreground(platform, os)?;
 
             if entry.auto_submit {
                 thread::sleep(Duration::from_millis(80));

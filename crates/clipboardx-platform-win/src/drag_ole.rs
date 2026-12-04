@@ -55,6 +55,9 @@ const CF_TEXT: u16 = 1;
 const CF_OEMTEXT: u16 = 7;
 const CF_UNICODETEXT: u16 = 13;
 const CF_HDROP: u16 = 15;
+/// Byte length ceiling above which text drag-out omits legacy `CF_TEXT`/`CF_OEMTEXT` code-page
+/// conversions and advertises only `CF_UNICODETEXT` to keep drag startup instantaneous.
+const OLE_ANSI_TEXT_MAX_BYTES: usize = 512 * 1024;
 const DVASPECT_CONTENT: u32 = 1;
 const TYMED_HGLOBAL: u32 = 1;
 const DATADIR_GET: u32 = 1;
@@ -966,6 +969,10 @@ fn encode_cf_oemtext(text: &str) -> Vec<u8> {
     encode_codepage_text(text, CP_OEMCP)
 }
 
+const fn should_include_legacy_ansi_formats(byte_len: usize) -> bool {
+    byte_len <= OLE_ANSI_TEXT_MAX_BYTES
+}
+
 struct OleDragPayload {
     primary_cf: u16,
     entries: Vec<(u16, Vec<u8>)>,
@@ -979,11 +986,11 @@ fn build_ole_entries(data: &NativeDragData) -> Option<OleDragPayload> {
             if text.is_empty() {
                 return None;
             }
-            let mut entries = vec![
-                (CF_UNICODETEXT, encode_unicode_text(text)),
-                (CF_TEXT, encode_cf_text(text)),
-                (CF_OEMTEXT, encode_cf_oemtext(text)),
-            ];
+            let mut entries = vec![(CF_UNICODETEXT, encode_unicode_text(text))];
+            if should_include_legacy_ansi_formats(text.len()) {
+                entries.push((CF_TEXT, encode_cf_text(text)));
+                entries.push((CF_OEMTEXT, encode_cf_oemtext(text)));
+            }
             let mut allowed_effects = DROPEFFECT_COPY | DROPEFFECT_MOVE;
             let trimmed = text.trim();
             if is_http_url(trimmed) {
@@ -1110,6 +1117,48 @@ mod tests {
             assert_eq!(payload.primary_cf, CF_HDROP);
             assert_eq!(payload.allowed_effects, DROPEFFECT_COPY);
             assert!(payload.entries.iter().any(|(cf, _)| *cf == CF_HDROP));
+        }
+    }
+
+    #[test]
+    fn build_ole_entries_skips_legacy_ansi_formats_for_large_text_payloads() {
+        assert!(should_include_legacy_ansi_formats(OLE_ANSI_TEXT_MAX_BYTES));
+        assert!(!should_include_legacy_ansi_formats(
+            OLE_ANSI_TEXT_MAX_BYTES + 1
+        ));
+
+        let small = build_ole_entries(&NativeDragData::Text("short drag text".to_owned()));
+        assert!(small.is_some());
+        if let Some(payload) = small {
+            assert!(payload.entries.iter().any(|(cf, _)| *cf == CF_UNICODETEXT));
+            assert!(payload.entries.iter().any(|(cf, _)| *cf == CF_TEXT));
+            assert!(payload.entries.iter().any(|(cf, _)| *cf == CF_OEMTEXT));
+        }
+
+        let boundary =
+            build_ole_entries(&NativeDragData::Text("a".repeat(OLE_ANSI_TEXT_MAX_BYTES)));
+        assert!(boundary.is_some());
+        if let Some(payload) = boundary {
+            assert!(payload.entries.iter().any(|(cf, _)| *cf == CF_UNICODETEXT));
+            assert!(payload.entries.iter().any(|(cf, _)| *cf == CF_TEXT));
+            assert!(payload.entries.iter().any(|(cf, _)| *cf == CF_OEMTEXT));
+        }
+
+        let large = build_ole_entries(&NativeDragData::Text(
+            "b".repeat(OLE_ANSI_TEXT_MAX_BYTES + 1),
+        ));
+        assert!(large.is_some());
+        if let Some(payload) = large {
+            assert_eq!(payload.primary_cf, CF_UNICODETEXT);
+            assert!(payload.entries.iter().any(|(cf, _)| *cf == CF_UNICODETEXT));
+            assert!(
+                !payload.entries.iter().any(|(cf, _)| *cf == CF_TEXT),
+                "large drag payloads (>512KiB) must skip CF_TEXT"
+            );
+            assert!(
+                !payload.entries.iter().any(|(cf, _)| *cf == CF_OEMTEXT),
+                "large drag payloads (>512KiB) must skip CF_OEMTEXT"
+            );
         }
     }
 

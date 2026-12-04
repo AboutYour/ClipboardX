@@ -44,8 +44,18 @@ pub trait PlatformBridge: Send + Sync {
         false
     }
 
+    /// Returns the currently focused external application's executable or display name when known.
+    fn foreground_app_name(&self) -> Option<String> {
+        None
+    }
+
     /// Simulates the platform paste shortcut (Ctrl+V / Cmd+V).
     fn simulate_paste(&self) -> Result<(), PlatformError>;
+
+    /// Simulates the terminal paste shortcut (`Ctrl+Shift+V`), defaulting to [`Self::simulate_paste`].
+    fn simulate_paste_ctrl_shift_v(&self) -> Result<(), PlatformError> {
+        self.simulate_paste()
+    }
 
     /// Simulates a single control key tap (Tab / Enter) during account autofill.
     fn simulate_key_tap(&self, key: SimulatedKey) -> Result<(), PlatformError>;

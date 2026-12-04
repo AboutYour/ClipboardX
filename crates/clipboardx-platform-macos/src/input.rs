@@ -53,7 +53,9 @@ mod macos_impl {
 
     use clipboardx_model::{PlatformError, SimulatedKey};
     use clipboardx_platform_shared::keymap::{MACOS_VK_ANSI_V, MACOS_VK_RETURN, MACOS_VK_TAB};
-    use clipboardx_platform_shared::{InputBackend, macos_virtual_keycode, parse_hotkey_spec};
+    use clipboardx_platform_shared::{
+        InputBackend, PasteShortcut, macos_virtual_keycode, parse_hotkey_spec,
+    };
 
     use super::{
         K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_SUPPRESSION_STATE_REMOTE_MOUSE_DRAG,
@@ -178,6 +180,13 @@ mod macos_impl {
                 )));
             }
             Some(post_key_event(MACOS_VK_ANSI_V, paste_command_event_flags()))
+        }
+
+        fn send_native_paste_with_shortcut(
+            _shortcut: PasteShortcut,
+        ) -> Option<Result<(), PlatformError>> {
+            // macOS uses Cmd+V universally, including inside terminal emulators.
+            Self::send_native_paste()
         }
 
         fn send_native_key_tap(key: SimulatedKey) -> Option<Result<(), PlatformError>> {

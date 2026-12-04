@@ -251,6 +251,10 @@ mod macos_impl {
             }
         }
 
+        fn has_deferred_word_link_object() -> bool {
+            has_deferred_word_link_object()
+        }
+
         fn clipboard_sequence_number() -> Option<u64> {
             let _pool = AutoreleasePool::new();
             // SAFETY: Reads `[[NSPasteboard generalPasteboard] changeCount]` (`NSInteger`).
@@ -412,6 +416,7 @@ mod tests {
         assert!(!caps.strict_os_foreground_focus);
         assert!(caps.remember_window_on_launch);
         assert!(caps.primary_modifier_is_command);
+        assert!(!caps.uses_native_tray_menu);
         assert!(!caps.prefer_semibold_for_ui_bold);
     }
 

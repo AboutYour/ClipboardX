@@ -4,9 +4,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clipboardx_model::{
-    ClipboardPayload, ForegroundWindowToken, PlatformBridge, PlatformCapabilities, PlatformError,
-    SimulatedKey,
+    ClipboardPayload, ForegroundWindowToken, OsKind, PlatformBridge, PlatformCapabilities,
+    PlatformError, SimulatedKey,
 };
+use clipboardx_platform_shared::{PasteShortcut, preferred_paste_shortcut_for_app};
 
 use crate::clipboard::{
     clear_clipboard_with_suppressor, read_payload_snapshot, write_clipboard_payload,
@@ -48,6 +49,41 @@ impl DesktopPlatformBridge {
             FOCUS_SETTLE_DELAY,
         )
     }
+
+    fn simulate_paste_with_shortcut(&self, shortcut: PasteShortcut) -> Result<(), PlatformError> {
+        let caps = self.capabilities();
+        if !caps.auto_paste {
+            return Err(auto_paste_unavailable_error(&caps));
+        }
+
+        // Wait up to 220ms for any held physical shortcut modifiers (Alt / Shift / Win / Cmd)
+        // to release so synthetic paste chords never collide into an unintended shortcut.
+        let deadline = Instant::now() + Duration::from_millis(220);
+        while crate::are_any_modifiers_held() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(8));
+        }
+
+        match crate::send_native_paste_with_shortcut(shortcut) {
+            Some(res) => res,
+            None => Err(PlatformError::Unsupported(
+                "native OS paste backend unavailable".to_owned(),
+            )),
+        }
+    }
+}
+
+pub(crate) fn simulate_paste_for_foreground(
+    platform: &dyn PlatformBridge,
+    os: OsKind,
+) -> Result<(), PlatformError> {
+    let shortcut = platform
+        .foreground_app_name()
+        .map(|app| preferred_paste_shortcut_for_app(os, &app))
+        .unwrap_or(PasteShortcut::PrimaryV);
+    match shortcut {
+        PasteShortcut::PrimaryV => platform.simulate_paste(),
+        PasteShortcut::CtrlShiftV => platform.simulate_paste_ctrl_shift_v(),
+    }
 }
 
 fn restore_and_paste_with(
@@ -62,7 +98,7 @@ fn restore_and_paste_with(
         return Err(auto_paste_unavailable_error(&caps));
     }
     restore_and_verify_foreground(platform, target, max_wait, poll_interval, settle_delay)?;
-    platform.simulate_paste()
+    simulate_paste_for_foreground(platform, caps.os_kind())
 }
 
 /// Restores focus to `target` and verifies that `target` is genuinely the active OS foreground
@@ -165,25 +201,17 @@ impl PlatformBridge for DesktopPlatformBridge {
         crate::is_foreground_target_elevated(token)
     }
 
+    fn foreground_app_name(&self) -> Option<String> {
+        let info = crate::foreground_window_info();
+        info.app_name.or(info.app_id)
+    }
+
     fn simulate_paste(&self) -> Result<(), PlatformError> {
-        let caps = self.capabilities();
-        if !caps.auto_paste {
-            return Err(auto_paste_unavailable_error(&caps));
-        }
+        self.simulate_paste_with_shortcut(PasteShortcut::PrimaryV)
+    }
 
-        // Wait up to 220ms for any held physical shortcut modifiers (Alt / Shift / Win / Cmd)
-        // to release so synthetic Ctrl+V / Cmd+V never collides into an unintended chord.
-        let deadline = Instant::now() + Duration::from_millis(220);
-        while crate::are_any_modifiers_held() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(8));
-        }
-
-        match crate::send_native_paste() {
-            Some(res) => res,
-            None => Err(PlatformError::Unsupported(
-                "native OS paste backend unavailable".to_owned(),
-            )),
-        }
+    fn simulate_paste_ctrl_shift_v(&self) -> Result<(), PlatformError> {
+        self.simulate_paste_with_shortcut(PasteShortcut::CtrlShiftV)
     }
 
     fn simulate_key_tap(&self, key: SimulatedKey) -> Result<(), PlatformError> {
@@ -223,7 +251,9 @@ mod tests {
         caps: PlatformCapabilities,
         foreground_checks: Mutex<VecDeque<bool>>,
         target_elevated: bool,
+        foreground_app: Option<String>,
         paste_calls: AtomicUsize,
+        ctrl_shift_paste_calls: AtomicUsize,
     }
 
     impl MockBridge {
@@ -232,7 +262,9 @@ mod tests {
                 caps,
                 foreground_checks: Mutex::new(checks.into_iter().collect()),
                 target_elevated: false,
+                foreground_app: None,
                 paste_calls: AtomicUsize::new(0),
+                ctrl_shift_paste_calls: AtomicUsize::new(0),
             }
         }
 
@@ -241,8 +273,17 @@ mod tests {
             self
         }
 
+        fn with_foreground_app(mut self, app_name: impl Into<String>) -> Self {
+            self.foreground_app = Some(app_name.into());
+            self
+        }
+
         fn paste_call_count(&self) -> usize {
             self.paste_calls.load(Ordering::Acquire)
+        }
+
+        fn ctrl_shift_paste_call_count(&self) -> usize {
+            self.ctrl_shift_paste_calls.load(Ordering::Acquire)
         }
     }
 
@@ -272,8 +313,15 @@ mod tests {
         fn is_foreground_target_elevated(&self, _: ForegroundWindowToken) -> bool {
             self.target_elevated
         }
+        fn foreground_app_name(&self) -> Option<String> {
+            self.foreground_app.clone()
+        }
         fn simulate_paste(&self) -> Result<(), PlatformError> {
             self.paste_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn simulate_paste_ctrl_shift_v(&self) -> Result<(), PlatformError> {
+            self.ctrl_shift_paste_calls.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
         fn simulate_key_tap(&self, _: SimulatedKey) -> Result<(), PlatformError> {
@@ -375,5 +423,69 @@ mod tests {
         );
         assert!(ok.is_ok());
         assert_eq!(normal.paste_call_count(), 1);
+    }
+
+    #[test]
+    fn restore_and_paste_dispatches_ctrl_shift_v_for_linux_and_windows_terminals_only() {
+        let linux_term = MockBridge::new(PlatformCapabilities::linux_x11(), [true, true])
+            .with_foreground_app("Alacritty");
+        assert!(
+            restore_and_paste_with(
+                &linux_term,
+                ForegroundWindowToken(10),
+                Duration::from_millis(20),
+                Duration::from_millis(1),
+                Duration::from_millis(0),
+            )
+            .is_ok()
+        );
+        assert_eq!(linux_term.ctrl_shift_paste_call_count(), 1);
+        assert_eq!(linux_term.paste_call_count(), 0);
+
+        let win_wezterm = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true])
+            .with_foreground_app("wezterm-gui.exe");
+        assert!(
+            restore_and_paste_with(
+                &win_wezterm,
+                ForegroundWindowToken(11),
+                Duration::from_millis(20),
+                Duration::from_millis(1),
+                Duration::from_millis(0),
+            )
+            .is_ok()
+        );
+        assert_eq!(win_wezterm.ctrl_shift_paste_call_count(), 1);
+        assert_eq!(win_wezterm.paste_call_count(), 0);
+
+        // Windows Terminal, VS Code, and macOS terminals stay on PrimaryV (Ctrl+V / Cmd+V).
+        let win_wt = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true])
+            .with_foreground_app("WindowsTerminal.exe");
+        assert!(
+            restore_and_paste_with(
+                &win_wt,
+                ForegroundWindowToken(12),
+                Duration::from_millis(20),
+                Duration::from_millis(1),
+                Duration::from_millis(0),
+            )
+            .is_ok()
+        );
+        assert_eq!(win_wt.paste_call_count(), 1);
+        assert_eq!(win_wt.ctrl_shift_paste_call_count(), 0);
+
+        let mac_kitty = MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true])
+            .with_foreground_app("kitty");
+        assert!(
+            restore_and_paste_with(
+                &mac_kitty,
+                ForegroundWindowToken(13),
+                Duration::from_millis(20),
+                Duration::from_millis(1),
+                Duration::from_millis(0),
+            )
+            .is_ok()
+        );
+        assert_eq!(mac_kitty.paste_call_count(), 1);
+        assert_eq!(mac_kitty.ctrl_shift_paste_call_count(), 0);
     }
 }
