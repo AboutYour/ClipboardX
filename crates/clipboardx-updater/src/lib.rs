@@ -7,11 +7,13 @@
 pub mod github;
 mod http;
 pub mod installer;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod manifest;
 
 pub use github::GitHubUpdateClient;
 pub use installer::{
-    apply_atomic_binary_replacement, can_self_update_directory, cleanup_stale_backup,
+    StagedUpdate, apply_atomic_binary_replacement, can_self_update_directory, cleanup_stale_backup,
     download_and_verify_release, download_and_verify_release_with_progress, verify_staged_file,
 };
 pub use manifest::{

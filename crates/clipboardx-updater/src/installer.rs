@@ -10,36 +10,42 @@ use zip::ZipArchive;
 use crate::http::send_get_with_fallback;
 use crate::manifest::{canonical_asset_signing_bytes, verify_ed25519_hex};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedUpdate {
+    Executable(PathBuf),
+    #[cfg(target_os = "macos")]
+    MacAppBundle(std::sync::Arc<crate::macos::StagedBundle>),
+}
+
 /// Downloads a release artifact over HTTPS, verifies SHA-256 and Ed25519 signature,
-/// extracts the binary if packaged as `.zip`, and returns the verified staged binary path.
+/// and stages the verified executable or application bundle.
 pub fn download_and_verify_release(
     info: &UpdateReleaseInfo,
     staging_dir: &Path,
     public_key_hex: &str,
     platform_key: &str,
-    executable_name: &str,
-) -> Result<PathBuf, UpdaterError> {
+    current_exe: &Path,
+) -> Result<StagedUpdate, UpdaterError> {
     download_and_verify_release_with_progress(
         info,
         staging_dir,
         public_key_hex,
         platform_key,
-        executable_name,
+        current_exe,
         |_, _| {},
     )
 }
 
 /// Downloads a release artifact over HTTPS while streaming `(downloaded_bytes, total_bytes)`
-/// progress updates, verifies SHA-256 and Ed25519 signature, extracts `.zip` archives if needed,
-/// and returns the verified staged binary path.
+/// progress updates and stages the payload after SHA-256 and Ed25519 verification.
 pub fn download_and_verify_release_with_progress(
     info: &UpdateReleaseInfo,
     staging_dir: &Path,
     public_key_hex: &str,
     platform_key: &str,
-    executable_name: &str,
+    current_exe: &Path,
     mut on_progress: impl FnMut(u64, Option<u64>),
-) -> Result<PathBuf, UpdaterError> {
+) -> Result<StagedUpdate, UpdaterError> {
     if !info
         .download_url
         .trim()
@@ -94,20 +100,19 @@ pub fn download_and_verify_release_with_progress(
         staging_dir,
         public_key_hex,
         platform_key,
-        executable_name,
+        current_exe,
     )
 }
 
-/// Verifies an already-downloaded local artifact against SHA-256 and Ed25519 signature,
-/// extracting the binary payload from `.zip` packages if applicable.
+/// Verifies an already-downloaded artifact and stages its platform-specific installation unit.
 pub fn verify_staged_file(
     artifact_path: &Path,
     info: &UpdateReleaseInfo,
     staging_dir: &Path,
     public_key_hex: &str,
     platform_key: &str,
-    executable_name: &str,
-) -> Result<PathBuf, UpdaterError> {
+    current_exe: &Path,
+) -> Result<StagedUpdate, UpdaterError> {
     let canonical = canonical_asset_signing_bytes(&info.version, platform_key, &info.sha256_hex);
     verify_ed25519_hex(public_key_hex, &canonical, &info.signature_hex)?;
 
@@ -117,6 +122,16 @@ pub fn verify_staged_file(
         return Err(UpdaterError::VerificationFailed);
     }
 
+    #[cfg(target_os = "macos")]
+    if matches!(platform_key, "macos-aarch64" | "macos-x86_64") {
+        return crate::macos::stage_bundle(artifact_path, current_exe, &info.version)
+            .map(StagedUpdate::MacAppBundle);
+    }
+
+    let executable_name = current_exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| UpdaterError::Install("missing current executable name".to_owned()))?;
     fs::create_dir_all(staging_dir).map_err(|err| UpdaterError::Install(err.to_string()))?;
     let staged_binary = staging_dir.join(format!(
         "staged-{}-{executable_name}",
@@ -132,7 +147,7 @@ pub fn verify_staged_file(
     }
 
     ensure_executable_permissions(&staged_binary)?;
-    Ok(staged_binary)
+    Ok(StagedUpdate::Executable(staged_binary))
 }
 
 /// Atomically replaces `target_binary` with `staged_binary`, preserving a `.old` backup
@@ -186,13 +201,19 @@ pub fn cleanup_stale_backup(current_exe: &Path) {
     }
 }
 
-/// Checks whether the directory containing the current executable permits in-place updates.
+/// Checks whether the installation directory permits staging and replacement.
 pub fn can_self_update_directory(exe_path: &Path) -> bool {
-    let Some(parent) = exe_path.parent() else {
+    #[cfg(target_os = "macos")]
+    let Ok(target) = crate::macos::installed_bundle(exe_path) else {
+        return false;
+    };
+    #[cfg(not(target_os = "macos"))]
+    let target = exe_path;
+    let Some(parent) = target.parent() else {
         return false;
     };
     let probe = parent.join(".clipboardx-update-probe");
-    match File::create(&probe) {
+    match File::create_new(&probe) {
         Ok(_) => {
             let _ = fs::remove_file(probe);
             true
@@ -372,11 +393,12 @@ mod tests {
             &staging,
             &pub_hex,
             "windows-x86_64",
-            "clipboardx-app.exe",
+            Path::new("clipboardx-app.exe"),
         );
         assert!(staged.is_ok());
 
-        if let Ok(staged_bin) = staged {
+        assert!(matches!(&staged, Ok(StagedUpdate::Executable(_))));
+        if let Ok(StagedUpdate::Executable(staged_bin)) = staged {
             let target_bin = root.join("clipboardx-app.exe");
             let _ = fs::write(&target_bin, b"OLD-BINARY-V1");
 
@@ -408,7 +430,7 @@ mod tests {
             &staging,
             &pub_hex,
             "windows-x86_64",
-            "clipboardx-app.exe",
+            Path::new("clipboardx-app.exe"),
         );
         assert!(matches!(bad_res, Err(UpdaterError::VerificationFailed)));
         assert!(!bad_path.exists());

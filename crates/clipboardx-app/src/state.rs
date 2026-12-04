@@ -32,7 +32,7 @@ use clipboardx_platform::{
 };
 use clipboardx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore, crypto::CryptoKeys};
 use clipboardx_updater::{
-    GitHubUpdateClient, apply_atomic_binary_replacement, can_self_update_directory,
+    GitHubUpdateClient, StagedUpdate, apply_atomic_binary_replacement, can_self_update_directory,
     cleanup_stale_backup, current_platform_key, download_and_verify_release,
 };
 use gpui_kit::{Image, ImageFormat};
@@ -66,7 +66,7 @@ pub enum UpdateStatus {
     Downloading(UpdateReleaseInfo),
     ReadyToRestart {
         info: UpdateReleaseInfo,
-        staged_binary: PathBuf,
+        staged: StagedUpdate,
     },
     AppliedPendingRelaunch(String),
     Error(String),
@@ -323,7 +323,9 @@ pub struct AppRuntime {
 impl AppRuntime {
     /// Initializes directories, master keys, encrypted history & vault stores,
     /// OS tray, global hotkeys, and background clipboard capture.
-    pub fn bootstrap() -> Result<Rc<Self>, ClipboardXError> {
+    pub fn bootstrap(
+        before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+    ) -> Result<Rc<Self>, ClipboardXError> {
         let paths = AppPaths::resolve_default()?;
         ensure_runtime_dirs(&paths)?;
 
@@ -340,6 +342,7 @@ impl AppRuntime {
         let master_key = secret_store.get_or_create_master_key()?;
         let keys = CryptoKeys::derive_from_master(&master_key)?;
 
+        before_opening_data()?;
         let blobs = BlobStore::new(paths.blobs_dir.clone(), keys.blob_key)?;
         let store = HistoryStore::open(&paths.history_db_path, &keys.db_key_hex, blobs)?;
         let service = ClipboardService::new(store);
@@ -1407,27 +1410,19 @@ impl AppRuntime {
             .name("clipboardx-update-download".to_owned())
             .spawn(move || {
                 let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-                let exe_name = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_owned))
-                    .unwrap_or_else(|| {
-                        if cfg!(target_os = "windows") {
-                            "clipboardx-app.exe".to_owned()
-                        } else {
-                            "clipboardx-app".to_owned()
-                        }
+                let staged = std::env::current_exe()
+                    .map_err(|err| clipboardx_model::UpdaterError::Install(err.to_string()))
+                    .and_then(|current_exe| {
+                        download_and_verify_release(
+                            &info,
+                            &staging_dir,
+                            client.public_key_hex(),
+                            current_platform_key(),
+                            &current_exe,
+                        )
                     });
-                let next = match download_and_verify_release(
-                    &info,
-                    &staging_dir,
-                    client.public_key_hex(),
-                    current_platform_key(),
-                    &exe_name,
-                ) {
-                    Ok(staged_binary) => UpdateStatus::ReadyToRestart {
-                        info,
-                        staged_binary,
-                    },
+                let next = match staged {
+                    Ok(staged) => UpdateStatus::ReadyToRestart { info, staged },
                     Err(err) => UpdateStatus::Error(err.to_string()),
                 };
                 if let Ok(mut s) = status_arc.lock() {
@@ -1439,22 +1434,30 @@ impl AppRuntime {
     }
 
     pub fn apply_staged_update(&self) -> Result<bool, ClipboardXError> {
-        let staged = match self.update_status() {
-            UpdateStatus::ReadyToRestart {
-                info,
-                staged_binary,
-            } => (info.version, staged_binary),
+        let (version, staged) = match self.update_status() {
+            UpdateStatus::ReadyToRestart { info, staged } => (info.version, staged),
             _ => return Ok(false),
         };
 
         let target = std::env::current_exe().map_err(|err| {
             ClipboardXError::Updater(clipboardx_model::UpdaterError::Install(err.to_string()))
         })?;
-        match apply_atomic_binary_replacement(&staged.1, &target) {
-            Ok(_) => {
-                let relaunched = std::process::Command::new(&target).spawn().is_ok();
+        let result = match staged {
+            StagedUpdate::Executable(binary) => apply_atomic_binary_replacement(&binary, &target)
+                .map(|_| std::process::Command::new(&target).spawn().is_ok()),
+            #[cfg(target_os = "macos")]
+            StagedUpdate::MacAppBundle(bundle) => crate::macos_update::handoff(
+                &target,
+                bundle.path(),
+                &version,
+                self.snapshot_config().locale.code(),
+            )
+            .map(|()| true),
+        };
+        match result {
+            Ok(relaunched) => {
                 if let Ok(mut s) = self.update_status.lock() {
-                    *s = UpdateStatus::AppliedPendingRelaunch(staged.0);
+                    *s = UpdateStatus::AppliedPendingRelaunch(version);
                 }
                 self.notify_ui(UiEvent::UpdateStateChanged);
                 Ok(relaunched)

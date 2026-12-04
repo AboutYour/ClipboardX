@@ -10,6 +10,9 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 
@@ -30,6 +33,23 @@ use crate::hotkey::parse_hotkey_spec;
 pub(super) struct MacOsFfi;
 
 pub(super) struct SingleInstanceHandle(FileSingleInstanceLock);
+
+unsafe extern "C" {
+    fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+}
+
+/// Atomically exchanges two application directories on the same macOS volume.
+pub fn swap_app_bundles(installed: &Path, staged: &Path) -> io::Result<()> {
+    const RENAME_SWAP: u32 = 0x0000_0002;
+    let from = CString::new(installed.as_os_str().as_bytes())?;
+    let to = CString::new(staged.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and remain valid for this synchronous call.
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_SWAP) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 static WINDOW_ROLES: SharedWindowRoleRegistry = SharedWindowRoleRegistry::new();
 static HOVER_CARD_RECT_PHYS: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
@@ -104,6 +124,19 @@ unsafe extern "C" {
         c_str: *const c_char,
         encoding: u32,
     ) -> *const c_void;
+    fn CFUserNotificationDisplayAlert(
+        timeout: f64,
+        flags: usize,
+        icon_url: *const c_void,
+        sound_url: *const c_void,
+        localization_url: *const c_void,
+        title: *const c_void,
+        message: *const c_void,
+        default_button: *const c_void,
+        alternate_button: *const c_void,
+        other_button: *const c_void,
+        response: *mut usize,
+    ) -> i32;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -619,6 +652,46 @@ fn cf_str(text: &str) -> Option<CfGuard> {
         None
     } else {
         Some(CfGuard(raw))
+    }
+}
+
+/// Displays a recovery dialog from the installer, which has no application window of its own.
+/// Returns true when the user chooses to reveal the retained bundle.
+pub fn show_update_recovery_alert(title: &str, message: &str, reveal: &str) -> io::Result<bool> {
+    const CAUTION_ALERT_LEVEL: usize = 2;
+    const RESPONSE_MASK: usize = 3;
+    const ALTERNATE_RESPONSE: usize = 1;
+    let (Some(title), Some(message), Some(reveal)) =
+        (cf_str(title), cf_str(message), cf_str(reveal))
+    else {
+        return Err(io::Error::other(
+            "could not create update recovery dialog text",
+        ));
+    };
+    let mut response = 0;
+    // SAFETY: the three owned CFStrings and writable response out-parameter live throughout the
+    // synchronous call. Null is allowed for optional URLs and button titles.
+    let status = unsafe {
+        CFUserNotificationDisplayAlert(
+            0.0,
+            CAUTION_ALERT_LEVEL,
+            null(),
+            null(),
+            null(),
+            title.0,
+            message.0,
+            null(),
+            reveal.0,
+            null(),
+            &mut response,
+        )
+    };
+    if status == 0 {
+        Ok(response & RESPONSE_MASK == ALTERNATE_RESPONSE)
+    } else {
+        Err(io::Error::other(format!(
+            "update recovery dialog failed (OSStatus {status})"
+        )))
     }
 }
 

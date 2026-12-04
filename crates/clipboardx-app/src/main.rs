@@ -6,6 +6,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod history;
 mod icons;
+#[cfg(target_os = "macos")]
+mod macos_update;
 mod settings;
 mod shell;
 mod state;
@@ -16,6 +18,11 @@ use std::io::{Read, Write};
 
 use clipboardx_core::AppPaths;
 use clipboardx_ocr::native_provider;
+#[cfg(target_os = "macos")]
+use clipboardx_updater::macos::{
+    StartupState, active_staged_bundle, discard_abandoned_downloads, installed_bundle,
+    record_startup_error, set_startup_state, startup_state,
+};
 use gpui_kit::QuitMode;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
@@ -67,7 +74,29 @@ fn main() {
         run_native_ocr_worker_and_exit();
     }
 
-    let start_minimized = std::env::args().any(|arg| arg == "--minimized" || arg == "--silent");
+    #[cfg(target_os = "macos")]
+    let requested_stage = {
+        let mut args = std::env::args_os().skip(1);
+        let action = args.next();
+        if action.as_deref() == Some(std::ffi::OsStr::new(macos_update::INSTALL_ARG)) {
+            let _log_guard = init_logging();
+            if let Err(err) = macos_update::run_installer(
+                args.next().as_deref(),
+                args.next().as_deref(),
+                args.next().as_deref(),
+            ) {
+                tracing::error!(error = %err, "ClipboardX application update failed");
+            }
+            return;
+        }
+        if action.as_deref() == Some(std::ffi::OsStr::new(macos_update::START_ARG)) {
+            args.next().map(std::path::PathBuf::from)
+        } else {
+            None
+        }
+    };
+
+    let start_minimized = std::env::args_os().any(|arg| arg == "--minimized" || arg == "--silent");
 
     let Some(_instance_guard) = clipboardx_platform::try_acquire_single_instance() else {
         if let Ok(paths) = AppPaths::resolve_default() {
@@ -79,9 +108,61 @@ fn main() {
 
     let _log_guard = init_logging();
 
-    let runtime = match AppRuntime::bootstrap() {
+    #[cfg(target_os = "macos")]
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|exe| installed_bundle(&exe).ok());
+    #[cfg(target_os = "macos")]
+    if let Some(installed) = installed.as_deref()
+        && let Err(err) = discard_abandoned_downloads(installed)
+    {
+        tracing::warn!(error = %err, "could not check for abandoned ClipboardX updates");
+    }
+    #[cfg(target_os = "macos")]
+    let previous_app =
+        installed
+            .as_deref()
+            .and_then(|installed| match active_staged_bundle(installed) {
+                Ok(staged) => staged.filter(|staged| {
+                    matches!(
+                        startup_state(staged),
+                        Ok(StartupState::Waiting
+                            | StartupState::OpeningData
+                            | StartupState::FailedBeforeData)
+                    )
+                }),
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not locate the active ClipboardX update");
+                    None
+                }
+            });
+    #[cfg(target_os = "macos")]
+    if requested_stage.is_some() && requested_stage != previous_app {
+        tracing::error!("invalid ClipboardX update startup request");
+        return;
+    }
+
+    let runtime = match AppRuntime::bootstrap(|| {
+        #[cfg(target_os = "macos")]
+        if let Some(previous) = previous_app.as_deref() {
+            set_startup_state(previous, StartupState::OpeningData)?;
+        }
+        Ok(())
+    }) {
         Ok(rt) => rt,
         Err(err) => {
+            #[cfg(target_os = "macos")]
+            if let Some(previous) = previous_app.as_deref() {
+                if let Err(report_error) = record_startup_error(previous, &err.to_string()) {
+                    tracing::warn!(error = %report_error, "could not record ClipboardX startup error");
+                }
+                if matches!(startup_state(previous), Ok(StartupState::Waiting))
+                    && let Err(status_error) =
+                        set_startup_state(previous, StartupState::FailedBeforeData)
+                {
+                    tracing::error!(error = %status_error, "could not report ClipboardX startup failure");
+                }
+            }
             tracing::error!(error = %err, "ClipboardX runtime bootstrap failed");
             eprintln!("ClipboardX failed to initialize: {err}");
             return;
@@ -101,6 +182,12 @@ fn main() {
             crate::theme::register_embedded_fonts(cx);
             runtime.init_desktop_integrations();
             ShellController::start(runtime, start_minimized, cx);
+            #[cfg(target_os = "macos")]
+            if let Some(previous) = previous_app
+                && let Err(err) = set_startup_state(&previous, StartupState::Ready)
+            {
+                tracing::error!(error = %err, "could not confirm ClipboardX upgrade startup");
+            }
         });
 }
 
