@@ -522,6 +522,16 @@ mod tests {
     }
 
     #[test]
+    fn windows_capabilities_use_os_keyring_secret_policy() {
+        let caps = WindowsBackend::detect_capabilities();
+        assert_eq!(
+            caps.secret_store_policy,
+            clipboardx_model::SecretStorePolicy::OsKeyring
+        );
+        assert!(caps.supports_trusted_vault_keyring());
+    }
+
+    #[test]
     fn open_external_url_and_reveal_file_reject_invalid_inputs() {
         assert!(WindowsBackend::open_external_url("file:///C:/Windows/win.ini").is_err());
         assert!(WindowsBackend::open_external_url("javascript:alert(1)").is_err());

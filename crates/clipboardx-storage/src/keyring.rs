@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use clipboardx_model::{SecretStore, StorageError};
+use clipboardx_model::{SecretStore, SecretStorePolicy, StorageError};
 use keyring::Entry;
 use rand::Rng;
 use zeroize::Zeroizing;
@@ -10,34 +10,47 @@ const MASTER_KEY_ACCOUNT: &str = "master_key_v1";
 const VAULT_DEK_ACCOUNT: &str = "vault_trusted_dek_v1";
 const MASTER_KEY_LEN: usize = 32;
 
-/// Production `SecretStore` backed by the OS credential store
-/// (Windows Credential Manager, macOS Keychain, or Linux Secret Service).
+/// Production `SecretStore` driven entirely by the platform-detected [`SecretStorePolicy`].
 ///
-/// On macOS, when configured with a local data directory via [`Self::with_data_dir`],
-/// [`SecretStore::get_or_create_master_key`] persists the master key in a `0o600` file
-/// (`<data_dir>/.master.key`) after a one-time automatic migration from the legacy macOS
-/// Keychain item (`io.clipboardx.app / master_key_v1`). This eliminates repeated Keychain
-/// re-authorization dialogs across ad-hoc signed upgrades whose `cdhash` changes.
-#[derive(Debug, Default)]
+/// - [`SecretStorePolicy::OsKeyring`]: stores both the database master key and optional trusted
+///   vault DEK in the native OS credential store (Windows Credential Manager, Developer ID signed
+///   macOS Keychain, or Linux Secret Service).
+/// - [`SecretStorePolicy::LocalProtectedFileWithKeyringMigration`]: stores the database master key
+///   in a `0o600` local file (`<data_dir>/.master.key`) with one-time automatic migration from the
+///   legacy OS keyring entry (`io.clipboardx.app / master_key_v1`), and disables trusted
+///   passwordless vault DEK caching so startup never triggers spurious Keychain/keyring prompts.
+#[derive(Debug)]
 pub struct OsSecretStore {
+    policy: SecretStorePolicy,
     data_dir: Option<PathBuf>,
 }
 
+impl Default for OsSecretStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OsSecretStore {
-    /// Creates an OS credential-store backed `SecretStore` without a local data directory.
+    /// Creates an OS credential-store backed `SecretStore` using [`SecretStorePolicy::OsKeyring`].
     pub const fn new() -> Self {
-        Self { data_dir: None }
+        Self {
+            policy: SecretStorePolicy::OsKeyring,
+            data_dir: None,
+        }
     }
 
-    /// Creates an OS secret store bound to the application's local data directory.
-    ///
-    /// On macOS, the database master key is stored in `<data_dir>/.master.key` (`0o600`)
-    /// after a one-time migration from legacy macOS Keychain. Windows and Linux continue
-    /// using the native OS credential store.
-    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+    /// Creates a policy-driven `SecretStore` bound to the application's local data directory.
+    pub fn with_policy(policy: SecretStorePolicy, data_dir: impl Into<PathBuf>) -> Self {
         Self {
+            policy,
             data_dir: Some(data_dir.into()),
         }
+    }
+
+    /// Returns the active [`SecretStorePolicy`] governing this store.
+    pub const fn policy(&self) -> SecretStorePolicy {
+        self.policy
     }
 
     /// Returns the configured local data directory, if any.
@@ -73,46 +86,73 @@ impl OsSecretStore {
 
 impl SecretStore for OsSecretStore {
     fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-        #[cfg(target_os = "macos")]
-        if let Some(data_dir) = self.data_dir.as_deref() {
-            return file_migration::FileMasterKeyMigration::new(data_dir)
-                .resolve(read_legacy_keychain_master_key);
+        match self.policy {
+            SecretStorePolicy::OsKeyring => Self::get_or_create_os_keyring_master_key(),
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
+                let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+                    StorageError::Keyring(
+                        "local protected key file policy requires a configured data_dir".to_owned(),
+                    )
+                })?;
+                file_migration::FileMasterKeyMigration::new(data_dir)
+                    .resolve(read_legacy_keychain_master_key)
+            }
         }
-
-        Self::get_or_create_os_keyring_master_key()
     }
 
     fn save_vault_trusted_dek(&self, dek: &[u8]) -> Result<(), StorageError> {
-        let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
-        entry
-            .set_secret(dek)
-            .map_err(|err| StorageError::Keyring(format!("save trusted vault DEK failed: {err}")))
+        match self.policy {
+            SecretStorePolicy::OsKeyring => {
+                let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
+                entry.set_secret(dek).map_err(|err| {
+                    StorageError::Keyring(format!("save trusted vault DEK failed: {err}"))
+                })
+            }
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
+                Err(StorageError::Keyring(
+                    "trusted passwordless vault unlock is unavailable because the current \
+                     runtime does not provide a stable OS keyring; unlock the vault with your \
+                     master passphrase instead"
+                        .to_owned(),
+                ))
+            }
+        }
     }
 
-    /// Loads the optional cached trusted-device vault DEK from the OS credential store.
+    /// Loads the optional cached trusted-device vault DEK.
     ///
-    /// - Returns `Ok(None)` when no cached DEK exists (`keyring::Error::NoEntry`).
-    /// - Returns `Err(StorageError::Keyring(_))` when credential-store access fails (for example,
-    ///   when a macOS upgrade invalidates the Keychain ACL and the user denies authorization).
-    ///   This error is intentionally surfaced instead of silently downgraded to `Ok(None)` so
-    ///   storage callers never overwrite an existing vault; startup callers treat it as non-fatal,
-    ///   keeping the vault locked until the user unlocks it with their passphrase.
+    /// - Under [`SecretStorePolicy::LocalProtectedFileWithKeyringMigration`], returns `Ok(None)`
+    ///   directly without touching the OS credential store so startup never triggers spurious
+    ///   re-authorization dialogs.
+    /// - Under [`SecretStorePolicy::OsKeyring`], returns `Ok(None)` on `keyring::Error::NoEntry`,
+    ///   and surfaces credential-store access errors as `Err(StorageError::Keyring(_))` so callers
+    ///   never overwrite an existing vault.
     fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
-        let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
-        match entry.get_secret() {
-            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(format_trusted_dek_load_error(&err.to_string())),
+        match self.policy {
+            SecretStorePolicy::OsKeyring => {
+                let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
+                match entry.get_secret() {
+                    Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(err) => Err(format_trusted_dek_load_error(&err.to_string())),
+                }
+            }
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => Ok(None),
         }
     }
 
     fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
-        let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(StorageError::Keyring(format!(
-                "clear trusted vault DEK failed: {err}"
-            ))),
+        match self.policy {
+            SecretStorePolicy::OsKeyring => {
+                let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                    Err(err) => Err(StorageError::Keyring(format!(
+                        "clear trusted vault DEK failed: {err}"
+                    ))),
+                }
+            }
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => Ok(()),
         }
     }
 }
@@ -138,21 +178,13 @@ fn decode_master_key_bytes(raw: Zeroizing<Vec<u8>>) -> Option<Zeroizing<Vec<u8>>
 }
 
 fn format_trusted_dek_load_error(err_msg: &str) -> StorageError {
-    #[cfg(target_os = "macos")]
-    {
-        StorageError::Keyring(format!(
-            "load trusted vault DEK from macOS Keychain failed ({err_msg}); \
-             trusted passwordless unlock is unavailable until you unlock the vault \
-             with your master passphrase"
-        ))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        StorageError::Keyring(format!("load trusted vault DEK failed: {err_msg}"))
-    }
+    StorageError::Keyring(format!(
+        "load trusted vault DEK from OS credential store failed ({err_msg}); \
+         trusted passwordless unlock is unavailable until you unlock the vault \
+         with your master passphrase"
+    ))
 }
 
-#[cfg(target_os = "macos")]
 fn read_legacy_keychain_master_key() -> file_migration::LegacyKeyLookup {
     let entry = match OsSecretStore::entry(MASTER_KEY_ACCOUNT) {
         Ok(entry) => entry,
@@ -166,7 +198,6 @@ fn read_legacy_keychain_master_key() -> file_migration::LegacyKeyLookup {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 mod file_migration {
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
@@ -215,13 +246,13 @@ mod file_migration {
                 LegacyKeyLookup::Found(raw) => match decode_master_key_bytes(raw) {
                     Some(decoded) => {
                         tracing::info!(
-                            "migrated legacy macOS Keychain master key to local protected key file"
+                            "migrated legacy OS keyring master key to local protected key file"
                         );
                         decoded
                     }
                     None => {
                         return Err(StorageError::Keyring(
-                            "legacy Keychain master key has unexpected length or encoding"
+                            "legacy OS keyring master key has unexpected length or encoding"
                                 .to_owned(),
                         ));
                     }
@@ -229,10 +260,10 @@ mod file_migration {
                 LegacyKeyLookup::NotFound => generate_random_master_key(),
                 LegacyKeyLookup::Error(err) => {
                     return Err(StorageError::Keyring(format!(
-                        "read legacy macOS Keychain master key failed ({err}). \
-                         Please allow one-time Keychain access for ClipboardX so your existing \
-                         encryption key can be automatically migrated to the local protected key \
-                         file ({MASTER_KEY_FILE_NAME}) without data loss."
+                        "read legacy OS keyring master key failed ({err}). \
+                         Please allow one-time credential store access for ClipboardX so your \
+                         existing encryption key can be automatically migrated to the local \
+                         protected key file ({MASTER_KEY_FILE_NAME}) without data loss."
                     )));
                 }
             };
@@ -372,12 +403,53 @@ mod tests {
     }
 
     #[test]
-    fn os_secret_store_constructors_preserve_default_and_data_dir() {
-        assert!(OsSecretStore::new().data_dir().is_none());
+    fn os_secret_store_constructors_preserve_policy_and_data_dir() {
+        let default_store = OsSecretStore::new();
+        assert_eq!(default_store.policy(), SecretStorePolicy::OsKeyring);
+        assert!(default_store.data_dir().is_none());
+        assert_eq!(
+            OsSecretStore::default().policy(),
+            SecretStorePolicy::OsKeyring
+        );
         assert!(OsSecretStore::default().data_dir().is_none());
 
-        let store = OsSecretStore::with_data_dir(PathBuf::from("custom-data"));
-        assert_eq!(store.data_dir(), Some(Path::new("custom-data")));
+        let os_store =
+            OsSecretStore::with_policy(SecretStorePolicy::OsKeyring, PathBuf::from("os-data"));
+        assert_eq!(os_store.policy(), SecretStorePolicy::OsKeyring);
+        assert_eq!(os_store.data_dir(), Some(Path::new("os-data")));
+
+        let local_store = OsSecretStore::with_policy(
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
+            PathBuf::from("local-data"),
+        );
+        assert_eq!(
+            local_store.policy(),
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        );
+        assert_eq!(local_store.data_dir(), Some(Path::new("local-data")));
+    }
+
+    #[test]
+    fn local_file_policy_uses_existing_master_key_file_and_disables_trusted_vault_keyring()
+    -> TestResult {
+        let dir = TempDirGuard::new("local_policy")?;
+        let key_path = dir.path().join(MASTER_KEY_FILE_NAME);
+        let expected: Vec<u8> = (10u8..42u8).collect();
+        fs::write(&key_path, &expected)?;
+
+        let store = OsSecretStore::with_policy(
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
+            dir.path(),
+        );
+
+        let loaded_master = store.get_or_create_master_key()?;
+        assert_eq!(*loaded_master, expected);
+
+        assert!(store.load_vault_trusted_dek()?.is_none());
+        let save_res = store.save_vault_trusted_dek(&expected);
+        assert!(matches!(save_res, Err(StorageError::Keyring(_))));
+        store.clear_vault_trusted_dek()?;
+        Ok(())
     }
 
     #[test]
@@ -504,7 +576,7 @@ mod tests {
         if let Err(StorageError::Keyring(msg)) = result {
             assert!(msg.contains("errSecAuthFailed"));
             assert!(msg.contains(MASTER_KEY_FILE_NAME));
-            assert!(msg.contains("one-time Keychain access"));
+            assert!(msg.contains("one-time credential store access"));
         }
 
         let key_path = dir.path().join(MASTER_KEY_FILE_NAME);

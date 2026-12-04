@@ -1,6 +1,9 @@
 app:
   name: "ClipboardX"
   tagline: "跨平台离线极客剪贴板"
+  startup_failed_title: "ClipboardX 启动失败"
+  startup_failed_message: "ClipboardX 初始化失败，无法启动。\n\n原因：%{error}\n\n日志目录：%{logs_dir}"
+  startup_failed_open_logs: "打开日志目录"
 search:
   placeholder: "搜索剪贴板、账号或拼音..."
   placeholder_slim: "搜索历史 / 账号..."
@@ -156,6 +159,7 @@ vault:
   unlock_btn: "解锁保险箱"
   create_btn: "初始化并解锁"
   trusted_unlock_btn: "使用本机可信免密解锁"
+  trusted_unavailable_hint: "当前运行环境未启用稳定系统密钥链，账号保险箱需使用主口令解锁"
   trusted_active_hint: "本机免密已解锁 · 连填后自动还原原剪贴板"
   unlocked_hint: "会话已解锁 · 连填后自动还原原剪贴板"
   wrong_passphrase: "主口令错误，请重新输入"
@@ -294,6 +298,8 @@ settings:
     unlock_policy: "账号保险箱解锁策略（SQLCipher 信封加密）"
     policy_trusted: "信任本机 · 免输密码"
     policy_trusted_sub: "DEK 托管系统密钥环"
+    policy_trusted_unavailable_sub: "当前运行环境不可用"
+    policy_trusted_unavailable_hint: "当前运行环境未启用稳定系统密钥链（如非正式签名构建或无 Secret Service），账号保险箱将保持主口令加密保护。"
     policy_timeout: "按需解锁 · %{mins}分钟"
     policy_timeout_sub: "主密码 / Hello / Touch ID"
     policy_session: "单次会话解锁"

@@ -457,6 +457,7 @@ pub struct VaultPaneProps<'a> {
     pub vault_initialized: bool,
     pub has_passphrase: bool,
     pub policy: VaultUnlockPolicy,
+    pub supports_trusted_keyring: bool,
     pub selected_entry: Option<&'a VaultEntry>,
     pub editor_password_value: &'a str,
 }
@@ -477,6 +478,7 @@ pub fn render_vault_right_pane(
             props.vault_initialized,
             props.has_passphrase,
             props.policy,
+            props.supports_trusted_keyring,
             state,
             palette,
             callbacks,
@@ -540,6 +542,7 @@ fn render_locked_card(
     vault_initialized: bool,
     has_passphrase: bool,
     policy: VaultUnlockPolicy,
+    supports_trusted_keyring: bool,
     state: &VaultUiState,
     palette: &ThemePalette,
     callbacks: &VaultCallbacks,
@@ -561,8 +564,10 @@ fn render_locked_card(
         t!("vault.unlock_btn").to_string()
     };
 
-    let show_trusted_btn =
-        !vault_initialized || !has_passphrase || policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
+    let show_trusted_btn = supports_trusted_keyring
+        && (!vault_initialized
+            || !has_passphrase
+            || policy == VaultUnlockPolicy::TrustedDeviceNoPrompt);
     let on_unlock = Rc::clone(&callbacks.on_unlock_passphrase);
     let on_trusted = Rc::clone(&callbacks.on_unlock_trusted);
     let on_reset = Rc::clone(&callbacks.on_reset_vault);
@@ -771,6 +776,19 @@ fn render_locked_card(
                             .child(t!("vault.trusted_unlock_btn").to_string()),
                     )
                 })
+                .when(
+                    !supports_trusted_keyring && !state.unlock_key_mismatch,
+                    |el| {
+                        el.child(
+                            div()
+                                .text_size(px(9.5))
+                                .line_height(px(13.0))
+                                .text_color(palette.text_muted)
+                                .text_center()
+                                .child(t!("vault.trusted_unavailable_hint").to_string()),
+                        )
+                    },
+                )
                 .when(state.unlock_key_mismatch, |el| {
                     el.child(
                         div()

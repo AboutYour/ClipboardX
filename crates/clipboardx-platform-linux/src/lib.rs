@@ -30,7 +30,8 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use clipboardx_model::{
-        ClipboardWatchMode, DisplaySession, ForegroundWindowToken, PlatformError, SimulatedKey,
+        ClipboardWatchMode, DisplaySession, ForegroundWindowToken, PlatformError,
+        SecretStorePolicy, SimulatedKey,
     };
     use clipboardx_platform_shared::{
         DisplayBackend, DragBackend, FocusBackend, HoverPopupPlacement, InputBackend,
@@ -39,7 +40,10 @@ mod tests {
     };
 
     use crate::LinuxBackend;
-    use crate::system::{classify_linux_capabilities, swap_directories_with_rollback};
+    use crate::system::{
+        classify_linux_capabilities, has_dbus_secret_service_bus_with,
+        swap_directories_with_rollback,
+    };
 
     #[test]
     fn linux_backend_satisfies_full_platform_contract() {
@@ -48,7 +52,7 @@ mod tests {
 
     #[test]
     fn capability_classifier_distinguishes_x11_xwayland_and_pure_wayland() {
-        let x11_full = classify_linux_capabilities(false, false, true, true);
+        let x11_full = classify_linux_capabilities(false, false, true, true, true);
         assert_eq!(x11_full.session, DisplaySession::LinuxX11);
         assert_eq!(
             x11_full.clipboard_watch_mode,
@@ -60,14 +64,21 @@ mod tests {
         assert!(x11_full.global_hotkey_supported);
         assert!(x11_full.native_drag_out);
         assert!(x11_full.absolute_screen_coords);
+        assert_eq!(x11_full.secret_store_policy, SecretStorePolicy::OsKeyring);
+        assert!(x11_full.supports_trusted_vault_keyring());
         assert!(!x11_full.is_restricted_wayland());
 
-        let x11_no_xtst = classify_linux_capabilities(false, false, true, false);
+        let x11_no_xtst = classify_linux_capabilities(false, false, true, false, false);
         assert_eq!(x11_no_xtst.session, DisplaySession::LinuxX11);
         assert!(!x11_no_xtst.auto_paste);
         assert!(x11_no_xtst.native_drag_out);
+        assert_eq!(
+            x11_no_xtst.secret_store_policy,
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        );
+        assert!(!x11_no_xtst.supports_trusted_vault_keyring());
 
-        let xwayland = classify_linux_capabilities(true, true, true, true);
+        let xwayland = classify_linux_capabilities(true, true, true, true, true);
         assert_eq!(xwayland.session, DisplaySession::LinuxWaylandWithXWayland);
         assert_eq!(
             xwayland.clipboard_watch_mode,
@@ -78,8 +89,9 @@ mod tests {
         assert!(xwayland.confidential_marker_probe);
         assert!(xwayland.native_drag_out);
         assert!(xwayland.absolute_screen_coords);
+        assert_eq!(xwayland.secret_store_policy, SecretStorePolicy::OsKeyring);
 
-        let pure_wayland = classify_linux_capabilities(true, true, false, false);
+        let pure_wayland = classify_linux_capabilities(true, true, false, false, false);
         assert_eq!(pure_wayland.session, DisplaySession::LinuxWaylandPure);
         assert_eq!(
             pure_wayland.clipboard_watch_mode,
@@ -89,13 +101,58 @@ mod tests {
         assert!(!pure_wayland.confidential_marker_probe);
         assert!(!pure_wayland.native_drag_out);
         assert!(!pure_wayland.absolute_screen_coords);
+        assert_eq!(
+            pure_wayland.secret_store_policy,
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        );
 
-        let headless_wayland = classify_linux_capabilities(true, false, false, false);
+        let headless_wayland = classify_linux_capabilities(true, false, false, false, false);
         assert_eq!(headless_wayland.session, DisplaySession::LinuxWaylandPure);
         assert_eq!(
             headless_wayland.clipboard_watch_mode,
             ClipboardWatchMode::Unavailable
         );
+    }
+
+    #[test]
+    fn dbus_secret_service_probe_handles_socket_abstract_runtime_and_missing_env() {
+        let valid_bus = std::path::Path::new("/run/user/1000/bus");
+        assert!(has_dbus_secret_service_bus_with(
+            Some("unix:path=/run/user/1000/bus,guid=1234"),
+            None,
+            |p| p == valid_bus,
+        ));
+        assert!(!has_dbus_secret_service_bus_with(
+            Some("unix:path=/run/user/1000/missing"),
+            Some("/run/user/1000"),
+            |p| p == valid_bus,
+        ));
+        assert!(has_dbus_secret_service_bus_with(
+            Some("unix:path=/missing;unix:path=/run/user/1000/bus"),
+            None,
+            |p| p == valid_bus,
+        ));
+        assert!(has_dbus_secret_service_bus_with(
+            Some("unix:abstract=/tmp/dbus-session-xyz"),
+            None,
+            |_| false,
+        ));
+        assert!(has_dbus_secret_service_bus_with(
+            Some("unix:runtime=yes"),
+            Some("/run/user/1000"),
+            |p| p == valid_bus,
+        ));
+        assert!(has_dbus_secret_service_bus_with(
+            None,
+            Some("/run/user/1000"),
+            |p| p == valid_bus,
+        ));
+        assert!(!has_dbus_secret_service_bus_with(
+            None,
+            Some("/run/user/1000"),
+            |_| false,
+        ));
+        assert!(!has_dbus_secret_service_bus_with(None, None, |_| true));
     }
 
     #[test]

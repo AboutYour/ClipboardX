@@ -66,6 +66,7 @@ ClipboardX/
 | **Linux** | XDND v5 源协议跨应用原生拖出 | `crates/clipboardx-platform-linux/src/drag_xdnd.rs` |
 | **Linux** | EWMH 焦点/验靶、无边框拖放缩放与 XRandR 多屏工作区 | `crates/clipboardx-platform-linux/src/{focus,window,display}.rs` |
 | **Linux** | X11 / XWayland / 纯 Wayland 能力分级与 X11 `TARGETS` 保密探测 | `crates/clipboardx-platform-linux/src/system.rs` |
+| **三端凭据策略** | 三端凭据保管策略探测（`SecretStorePolicy`：Win 凭据库 / macOS 签名 `TeamIdentifier` / Linux D-Bus Secret Service） | `crates/clipboardx-platform-{win,macos,linux}/src/system.rs` |
 | **共享基座** | 6 大正交 Trait 契约、几何算法、角色互斥表、保密标记表、拖放编解码 | `crates/clipboardx-platform-shared/src/{traits,geometry,window_roles,privacy_markers,drag_codec,keymap,single_instance}.rs` |
 | **纯安全门面** | 序列号防自回环、Wayland 轻量防风暴、粘贴前验靶、双模热键状态机 | `crates/clipboardx-platform/src/{clipboard,privacy,bridge,hotkey}.rs` |
 | **UI 策略层** | 能力驱动的 UI 差异（阴影边距、缩放/贴纸拖动方式、快捷键文案） | `crates/clipboardx-model/src/capabilities.rs`、`crates/clipboardx-app/src/shell/policy.rs` |

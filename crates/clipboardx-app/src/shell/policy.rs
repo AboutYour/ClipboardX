@@ -37,6 +37,12 @@ pub fn is_windows() -> bool {
     os_kind().is_windows()
 }
 
+/// Returns `true` when the active runtime has a stable OS credential store capable of
+/// caching a trusted passwordless vault DEK.
+pub fn supports_trusted_vault_keyring() -> bool {
+    static_capabilities().supports_trusted_vault_keyring()
+}
+
 /// Returns the outer transparent shadow expansion margin in logical pixels
 /// (`52.0` on Windows transparent custom-shadow HWNDs; `0.0` on macOS/Linux).
 pub fn window_shadow_margin() -> f32 {

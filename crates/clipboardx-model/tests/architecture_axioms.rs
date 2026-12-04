@@ -1191,6 +1191,36 @@ fn axiom_no_target_os_leak_in_app() -> TestResult {
 }
 
 #[test]
+fn axiom_no_target_os_leak_in_storage() -> TestResult {
+    let root = workspace_root()?;
+    let storage_src_dir = root.join("crates/clipboardx-storage/src");
+    let mut files = Vec::new();
+    collect_files_recursive(&storage_src_dir, &mut files)?;
+
+    let mut violations = Vec::new();
+    for path in files {
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let rel = rel_posix(&root, &path)?;
+        let src = fs::read_to_string(&path)?;
+        let stripped = strip_rust_comments_and_literals(&src);
+        for line_no in find_ident_token_lines(&stripped, "target_os") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `target_os` conditional compilation in clipboardx-storage (use capability-driven `SecretStorePolicy` or POSIX `cfg(unix)` file permissions only)"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "clipboardx-storage zero-target_os axiom violated:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
 fn lexer_strips_comments_strings_and_cfg_test_accurately() {
     let sample = r##"
 // unsafe { comment_only() }

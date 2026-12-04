@@ -1,6 +1,9 @@
 app:
   name: "ClipboardX"
   tagline: "Cross-platform offline geek clipboard"
+  startup_failed_title: "ClipboardX Failed to Start"
+  startup_failed_message: "ClipboardX could not finish initializing and will exit.\n\nReason: %{error}\n\nLogs directory: %{logs_dir}"
+  startup_failed_open_logs: "Open Logs Folder"
 search:
   placeholder: "Search history / accounts / pinyin / /regex/"
   placeholder_slim: "Search history / accounts..."
@@ -156,6 +159,7 @@ vault:
   unlock_btn: "Unlock Vault"
   create_btn: "Create & Unlock"
   trusted_unlock_btn: "Unlock with Trusted OS Keyring"
+  trusted_unavailable_hint: "Trusted OS keyring unlock is unavailable in this runtime; use your master passphrase"
   trusted_active_hint: "Trusted Device Unlocked · Restores clipboard after autofill"
   unlocked_hint: "Session Unlocked · Restores clipboard after autofill"
   wrong_passphrase: "Incorrect master passphrase, please try again"
@@ -294,6 +298,8 @@ settings:
     unlock_policy: "Vault Unlock Policy (SQLCipher Envelope)"
     policy_trusted: "Trusted Keyring"
     policy_trusted_sub: "DEK stored in OS keyring"
+    policy_trusted_unavailable_sub: "Unavailable in this runtime"
+    policy_trusted_unavailable_hint: "Trusted passwordless keyring unlock is disabled because this runtime lacks a stable OS keyring (e.g. ad-hoc signed build or missing Secret Service); your vault remains protected by your master passphrase."
     policy_timeout: "Prompt · %{mins}m"
     policy_timeout_sub: "Passphrase / Hello / Touch ID"
     policy_session: "Once Per Session"

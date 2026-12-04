@@ -139,6 +139,29 @@ impl SelfUpdateStrategy {
     }
 }
 
+/// Credential storage strategy governing master-key persistence and trusted vault caching (SSOT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecretStorePolicy {
+    /// OS credential store has a stable application identity (Windows Credential Manager,
+    /// Developer ID signed macOS Keychain with `TeamIdentifier`, or Linux desktop with an active
+    /// D-Bus Secret Service). Both the database master key and optional trusted vault DEK use the
+    /// native OS keyring.
+    OsKeyring,
+    /// Current runtime lacks a stable OS credential store (ad-hoc signed macOS builds whose
+    /// `cdhash` changes across upgrades, or minimal Linux environments without a D-Bus Secret
+    /// Service). Stores the database master key in a `0o600` local file (`<data_dir>/.master.key`)
+    /// with one-time migration from legacy OS keyring, and disables trusted passwordless vault
+    /// DEK caching so startup never triggers spurious credential prompts.
+    LocalProtectedFileWithKeyringMigration,
+}
+
+impl SecretStorePolicy {
+    /// Returns `true` when the OS credential store is stable enough to cache a trusted vault DEK.
+    pub const fn supports_trusted_vault_keyring(self) -> bool {
+        matches!(self, Self::OsKeyring)
+    }
+}
+
 /// Cross-platform desktop capability matrix (SSOT).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlatformCapabilities {
@@ -174,6 +197,8 @@ pub struct PlatformCapabilities {
     pub atomic_window_transition: bool,
     /// Whether bold UI text should prefer `SEMIBOLD` weight (Windows DirectWrite `NotoSansSC-VF` compensation = `true`, others = `false`).
     pub prefer_semibold_for_ui_bold: bool,
+    /// Credential storage policy for database master keys and trusted-device vault caching.
+    pub secret_store_policy: SecretStorePolicy,
 }
 
 impl PlatformCapabilities {
@@ -196,6 +221,7 @@ impl PlatformCapabilities {
             toolkit_window_move_for_stickers: false,
             atomic_window_transition: true,
             prefer_semibold_for_ui_bold: true,
+            secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
 
@@ -218,6 +244,7 @@ impl PlatformCapabilities {
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
             prefer_semibold_for_ui_bold: false,
+            secret_store_policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
         }
     }
 
@@ -240,6 +267,7 @@ impl PlatformCapabilities {
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
             prefer_semibold_for_ui_bold: false,
+            secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
 
@@ -269,7 +297,19 @@ impl PlatformCapabilities {
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
             prefer_semibold_for_ui_bold: false,
+            secret_store_policy: SecretStorePolicy::OsKeyring,
         }
+    }
+
+    /// Overrides the credential storage policy detected for this runtime session.
+    pub const fn with_secret_store_policy(mut self, policy: SecretStorePolicy) -> Self {
+        self.secret_store_policy = policy;
+        self
+    }
+
+    /// Returns `true` when the active OS credential store supports trusted passwordless vault caching.
+    pub const fn supports_trusted_vault_keyring(&self) -> bool {
+        self.secret_store_policy.supports_trusted_vault_keyring()
     }
 
     /// Returns the operating system family derived from `session`.
@@ -367,6 +407,12 @@ mod tests {
         assert!(SelfUpdateStrategy::MacOsAppBundleTransaction.supports_in_app_update());
         assert!(SelfUpdateStrategy::LinuxAppImageSwap.supports_in_app_update());
         assert!(!SelfUpdateStrategy::ExternalManual.supports_in_app_update());
+
+        assert!(SecretStorePolicy::OsKeyring.supports_trusted_vault_keyring());
+        assert!(
+            !SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+                .supports_trusted_vault_keyring()
+        );
     }
 
     #[test]
@@ -393,6 +439,8 @@ mod tests {
         assert!(!caps.toolkit_window_move_for_stickers);
         assert!(caps.atomic_window_transition);
         assert!(caps.prefer_semibold_for_ui_bold);
+        assert_eq!(caps.secret_store_policy, SecretStorePolicy::OsKeyring);
+        assert!(caps.supports_trusted_vault_keyring());
         assert!(!caps.is_restricted_wayland());
         assert!(!caps.requires_accessibility_permission());
         assert!(!caps.requires_wayland_toggle_binding());
@@ -412,15 +460,23 @@ mod tests {
         assert!(untrusted.toolkit_window_move_for_stickers);
         assert!(!untrusted.atomic_window_transition);
         assert!(!untrusted.prefer_semibold_for_ui_bold);
+        assert_eq!(
+            untrusted.secret_store_policy,
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        );
+        assert!(!untrusted.supports_trusted_vault_keyring());
         assert!(!untrusted.is_restricted_wayland());
 
-        let trusted = PlatformCapabilities::macos_cocoa(true);
+        let trusted = PlatformCapabilities::macos_cocoa(true)
+            .with_secret_store_policy(SecretStorePolicy::OsKeyring);
         assert!(trusted.accessibility_granted);
         assert!(trusted.auto_paste);
         assert!(trusted.foreground_caret_tracking);
         assert!(!trusted.requires_accessibility_permission());
         assert!(trusted.global_hotkey_supported);
         assert!(!trusted.global_hotkey_capture_hook);
+        assert_eq!(trusted.secret_store_policy, SecretStorePolicy::OsKeyring);
+        assert!(trusted.supports_trusted_vault_keyring());
     }
 
     #[test]
@@ -432,6 +488,8 @@ mod tests {
         assert!(x11.global_hotkey_supported);
         assert!(x11.native_drag_out);
         assert!(x11.absolute_screen_coords);
+        assert_eq!(x11.secret_store_policy, SecretStorePolicy::OsKeyring);
+        assert!(x11.supports_trusted_vault_keyring());
         assert!(!x11.is_restricted_wayland());
         assert!(!x11.requires_wayland_toggle_binding());
 
@@ -461,7 +519,9 @@ mod tests {
         assert!(!pure_wayland.confidential_marker_probe);
 
         // If a Wayland compositor eventually supports auto-paste, restricted flag clears.
-        let mut capable_wayland = pure_wayland;
+        let mut capable_wayland = pure_wayland
+            .with_secret_store_policy(SecretStorePolicy::LocalProtectedFileWithKeyringMigration);
+        assert!(!capable_wayland.supports_trusted_vault_keyring());
         capable_wayland.auto_paste = true;
         assert!(!capable_wayland.is_restricted_wayland());
     }

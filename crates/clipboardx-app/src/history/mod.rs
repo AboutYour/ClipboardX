@@ -559,6 +559,7 @@ impl HistoryPanel {
         self.pointer_hovered_index = None;
 
         if tab == FilterTab::Accounts
+            && crate::shell::policy::supports_trusted_vault_keyring()
             && !self
                 .runtime
                 .vault
@@ -1125,7 +1126,8 @@ impl HistoryPanel {
         }
 
         let cfg = self.runtime.snapshot_config();
-        let cache_trusted = cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
+        let cache_trusted = crate::shell::policy::supports_trusted_vault_keyring()
+            && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
 
         let res = if !self.runtime.vault.exists() || !self.runtime.vault.has_passphrase_envelope() {
             if self
@@ -3434,7 +3436,9 @@ impl HistoryPanel {
                     });
                 }),
                 on_unlock_trusted: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed() {
+                    if was_blind_drag_consumed()
+                        || !crate::shell::policy::supports_trusted_vault_keyring()
+                    {
                         return;
                     }
                     let _ = weak_trusted.update(cx, |p, cx| {
@@ -3632,6 +3636,8 @@ impl HistoryPanel {
                     vault_initialized: self.vault_initialized,
                     has_passphrase: self.vault_has_passphrase,
                     policy: cfg.vault_unlock_policy,
+                    supports_trusted_keyring: crate::shell::policy::supports_trusted_vault_keyring(
+                    ),
                     selected_entry: self.selected_vault.as_ref(),
                     editor_password_value: &editor_password_snapshot,
                 },

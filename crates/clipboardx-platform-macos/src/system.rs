@@ -2,13 +2,14 @@
 //! file-backed single-instance locking, atomic APFS/HFS+ directory swap (`renamex_np`),
 //! native `CFUserNotificationDisplayAlert` prompts, and `open` shell integration (`SystemBackend`).
 
-use std::ffi::{CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::ptr::null;
+use std::sync::OnceLock;
 
-use clipboardx_model::{PlatformCapabilities, PlatformError};
+use clipboardx_model::{PlatformCapabilities, PlatformError, SecretStorePolicy};
 use clipboardx_platform_shared::{
     FileSingleInstanceLock, InputBackend, SystemBackend, is_macos_confidential_pasteboard_type,
     query_unix_utc_offset_seconds,
@@ -16,8 +17,12 @@ use clipboardx_platform_shared::{
 
 use crate::MacOsBackend;
 use crate::objc_bridge::{
-    AutoreleasePool, CFUserNotificationDisplayAlert, cf_str, cls, msg_isize0, msg_ptr0,
-    msg_ptr1_usize, msg_usize0, nsstring_to_rust, sel,
+    AutoreleasePool, CFDictionaryGetValue, CFGetTypeID, CFStringGetCString, CFStringGetLength,
+    CFStringGetTypeID, CFUserNotificationDisplayAlert, CfGuard, ERR_SEC_SUCCESS,
+    K_CF_STRING_ENCODING_UTF8, K_SEC_CS_DEFAULT_FLAGS, K_SEC_CS_SIGNING_INFORMATION,
+    SecCodeCopySelf, SecCodeCopySigningInformation, SecCodeCopyStaticCode, cf_str, cls,
+    kSecCodeInfoTeamIdentifier, msg_isize0, msg_ptr0, msg_ptr1_usize, msg_usize0, nsstring_to_rust,
+    sel,
 };
 
 /// Process-lifetime single-instance lock handle for macOS backed by [`FileSingleInstanceLock`].
@@ -36,11 +41,116 @@ fn open_directory_in_finder(dir: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 
+fn classify_macos_secret_store_policy(team_identifier: Option<&str>) -> SecretStorePolicy {
+    match team_identifier.map(str::trim) {
+        Some(id) if !id.is_empty() => SecretStorePolicy::OsKeyring,
+        _ => SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
+    }
+}
+
+/// Queries the current process's macOS code signing dictionary for `kSecCodeInfoTeamIdentifier`.
+///
+/// Official Apple Developer ID signed builds carry a stable `TeamIdentifier`, allowing macOS
+/// Keychain ACLs to survive upgrades cleanly. Ad-hoc or unsigned builds lack a `TeamIdentifier`
+/// and change `cdhash` on every rebuild/upgrade, so this returns `None`.
+fn query_process_team_identifier() -> Option<String> {
+    let mut code_raw: *const c_void = null();
+    // SAFETY: `SecCodeCopySelf` writes an owned `SecCodeRef` into `code_raw` on `errSecSuccess`,
+    // which is immediately transferred into `CfGuard` for unconditional `CFRelease`.
+    let status = unsafe { SecCodeCopySelf(K_SEC_CS_DEFAULT_FLAGS, &mut code_raw) };
+    if status != ERR_SEC_SUCCESS {
+        return None;
+    }
+    // SAFETY: `code_raw` was created by `SecCodeCopySelf` under the CoreFoundation Copy Rule.
+    let code = unsafe { CfGuard::from_owned(code_raw) }?;
+
+    let mut static_code_raw: *const c_void = null();
+    // SAFETY: `code` is a valid live `SecCodeRef`; on `errSecSuccess`, `static_code_raw` is an
+    // owned `SecStaticCodeRef` immediately wrapped in `CfGuard`.
+    let static_status = unsafe {
+        SecCodeCopyStaticCode(code.as_ptr(), K_SEC_CS_DEFAULT_FLAGS, &mut static_code_raw)
+    };
+    if static_status != ERR_SEC_SUCCESS {
+        return None;
+    }
+    // SAFETY: `static_code_raw` was created by `SecCodeCopyStaticCode` under the Copy Rule.
+    let static_code = unsafe { CfGuard::from_owned(static_code_raw) }?;
+
+    let mut info_raw: *const c_void = null();
+    // SAFETY: `static_code` is a valid live `SecStaticCodeRef`; `K_SEC_CS_SIGNING_INFORMATION`
+    // populates `kSecCodeInfoTeamIdentifier` into an owned `CFDictionaryRef` wrapped in `CfGuard`.
+    let info_status = unsafe {
+        SecCodeCopySigningInformation(
+            static_code.as_ptr(),
+            K_SEC_CS_SIGNING_INFORMATION,
+            &mut info_raw,
+        )
+    };
+    if info_status != ERR_SEC_SUCCESS {
+        return None;
+    }
+    // SAFETY: `info_raw` was created by `SecCodeCopySigningInformation` under the Copy Rule.
+    let info = unsafe { CfGuard::from_owned(info_raw) }?;
+
+    // SAFETY: `kSecCodeInfoTeamIdentifier` is an immutable exported `CFStringRef` symbol from
+    // `Security.framework`. `CFDictionaryGetValue` follows the Get Rule (borrowed, not released).
+    let team_val = unsafe {
+        let key = kSecCodeInfoTeamIdentifier;
+        if key.is_null() {
+            return None;
+        }
+        CFDictionaryGetValue(info.as_ptr(), key)
+    };
+    if team_val.is_null() {
+        return None;
+    }
+
+    // SAFETY: `team_val` is a non-null CoreFoundation object borrowed from `info`, which stays
+    // alive until the end of this function. We verify its type ID is `CFString` before reading.
+    unsafe {
+        if CFGetTypeID(team_val) != CFStringGetTypeID() {
+            return None;
+        }
+        if CFStringGetLength(team_val) <= 0 {
+            return None;
+        }
+        const BUF_LEN: usize = 128;
+        let mut buf = [0u8; BUF_LEN];
+        let ok = CFStringGetCString(
+            team_val,
+            buf.as_mut_ptr().cast::<c_char>(),
+            128,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if !ok {
+            return None;
+        }
+        let cstr = CStr::from_ptr(buf.as_ptr().cast::<c_char>());
+        let trimmed = cstr.to_str().ok()?.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+}
+
+fn detect_macos_secret_store_policy() -> SecretStorePolicy {
+    static POLICY: OnceLock<SecretStorePolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let team_id = query_process_team_identifier();
+        let policy = classify_macos_secret_store_policy(team_id.as_deref());
+        tracing::debug!(
+            has_team_identifier = team_id.is_some(),
+            ?policy,
+            "resolved macOS secret store policy from code signing identity"
+        );
+        policy
+    })
+}
+
 impl SystemBackend for MacOsBackend {
     type SingleInstanceHandle = SingleInstanceHandle;
 
     fn detect_capabilities() -> PlatformCapabilities {
         PlatformCapabilities::macos_cocoa(Self::is_accessibility_trusted())
+            .with_secret_store_policy(detect_macos_secret_store_policy())
     }
 
     fn has_confidential_clipboard_marker() -> bool {
@@ -186,5 +296,34 @@ impl SystemBackend for MacOsBackend {
             .spawn()
             .map_err(|err| PlatformError::Unsupported(format!("reveal file failed: {err}")))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn team_identifier_selects_stable_keyring_and_adhoc_selects_local_file() {
+        assert_eq!(
+            classify_macos_secret_store_policy(Some("ABCDE12345")),
+            SecretStorePolicy::OsKeyring
+        );
+        assert_eq!(
+            classify_macos_secret_store_policy(Some("  TEAM99  ")),
+            SecretStorePolicy::OsKeyring
+        );
+        assert_eq!(
+            classify_macos_secret_store_policy(Some("")),
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        );
+        assert_eq!(
+            classify_macos_secret_store_policy(Some("   ")),
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        );
+        assert_eq!(
+            classify_macos_secret_store_policy(None),
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        );
     }
 }

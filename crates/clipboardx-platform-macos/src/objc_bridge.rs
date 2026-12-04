@@ -16,6 +16,9 @@ pub(crate) const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 pub(crate) const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 pub(crate) const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 pub(crate) const K_AX_VALUE_TYPE_CGRECT: u32 = 3;
+pub(crate) const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
+pub(crate) const K_SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
+pub(crate) const ERR_SEC_SUCCESS: i32 = 0;
 
 pub(crate) const NS_NORMAL_WINDOW_LEVEL: isize = 0;
 pub(crate) const NS_FLOATING_WINDOW_LEVEL: isize = 3;
@@ -83,6 +86,19 @@ unsafe extern "C" {
 )]
 unsafe extern "C" {
     pub(crate) fn CFRelease(cf: *const c_void);
+    pub(crate) fn CFGetTypeID(cf: *const c_void) -> usize;
+    pub(crate) fn CFStringGetTypeID() -> usize;
+    pub(crate) fn CFStringGetLength(the_string: *const c_void) -> isize;
+    pub(crate) fn CFStringGetCString(
+        the_string: *const c_void,
+        buffer: *mut c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> bool;
+    pub(crate) fn CFDictionaryGetValue(
+        the_dict: *const c_void,
+        key: *const c_void,
+    ) -> *const c_void;
     pub(crate) fn CFStringCreateWithCString(
         alloc: *const c_void,
         c_str: *const c_char,
@@ -100,6 +116,22 @@ unsafe extern "C" {
         alternate_button: *const c_void,
         other_button: *const c_void,
         response: *mut usize,
+    ) -> i32;
+}
+
+#[cfg_attr(target_vendor = "apple", link(name = "Security", kind = "framework"))]
+unsafe extern "C" {
+    pub(crate) static kSecCodeInfoTeamIdentifier: *const c_void;
+    pub(crate) fn SecCodeCopySelf(flags: u32, self_code: *mut *const c_void) -> i32;
+    pub(crate) fn SecCodeCopyStaticCode(
+        code: *const c_void,
+        flags: u32,
+        static_code: *mut *const c_void,
+    ) -> i32;
+    pub(crate) fn SecCodeCopySigningInformation(
+        code: *const c_void,
+        flags: u32,
+        information: *mut *const c_void,
     ) -> i32;
 }
 

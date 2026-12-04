@@ -339,7 +339,11 @@ impl AppRuntime {
         let config = config_store.load_or_default()?;
         rust_i18n::set_locale(config.locale.code());
 
-        let secret_store = Arc::new(OsSecretStore::new());
+        let caps = clipboardx_platform::detect_capabilities();
+        let secret_store = Arc::new(OsSecretStore::with_policy(
+            caps.secret_store_policy,
+            paths.data_dir.as_path(),
+        ));
         let master_key = secret_store.get_or_create_master_key()?;
         let keys = CryptoKeys::derive_from_master(&master_key)?;
 
@@ -350,7 +354,9 @@ impl AppRuntime {
 
         let vault_store = VaultStore::new(paths.vault_db_path.clone());
         let vault = VaultService::new(vault_store, secret_store);
-        if let Err(err) = vault.try_unlock_trusted(config.vault_unlock_policy) {
+        if caps.supports_trusted_vault_keyring()
+            && let Err(err) = vault.try_unlock_trusted(config.vault_unlock_policy)
+        {
             tracing::warn!(error = %err, "trusted vault unlock skipped");
         }
 

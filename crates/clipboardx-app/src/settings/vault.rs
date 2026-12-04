@@ -49,7 +49,8 @@ impl SettingsView {
                 .change_passphrase(old_pass.as_bytes(), new_pass.as_bytes())
         } else {
             let cfg = self.runtime.snapshot_config();
-            let cache_trusted = cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
+            let cache_trusted = crate::shell::policy::supports_trusted_vault_keyring()
+                && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
             if self
                 .runtime
                 .vault
@@ -128,6 +129,7 @@ impl SettingsView {
         let rt_rest = Rc::clone(&self.runtime);
         let rt_mask = Rc::clone(&self.runtime);
         let rt_otp = Rc::clone(&self.runtime);
+        let supports_trusted = crate::shell::policy::supports_trusted_vault_keyring();
         let has_envelope = self.runtime.vault.has_passphrase_envelope();
         let pw_btn_label = if has_envelope {
             t!("settings.vault_privacy.change_pass").to_string()
@@ -200,11 +202,20 @@ impl SettingsView {
                     .gap(px(8.0))
                     .child(policy_option_card(
                         "pol-trusted",
-                        "信任本机",
-                        "免密 · 托管密钥环",
-                        cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
+                        &t!("settings.vault_privacy.policy_trusted"),
+                        &if supports_trusted {
+                            t!("settings.vault_privacy.policy_trusted_sub")
+                        } else {
+                            t!("settings.vault_privacy.policy_trusted_unavailable_sub")
+                        },
+                        supports_trusted
+                            && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
+                        !supports_trusted,
                         palette,
                         cx.listener(move |_, _, _, cx| {
+                            if !supports_trusted {
+                                return;
+                            }
                             if rt_pol_1
                                 .vault
                                 .is_unlocked(VaultUnlockPolicy::OncePerSession, 60)
@@ -222,6 +233,7 @@ impl SettingsView {
                         &format!("{} 分钟锁定", cfg.vault_timeout_minutes),
                         "按需主密码解锁",
                         cfg.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
+                        false,
                         palette,
                         cx.listener(move |_, _, _, cx| {
                             let _ = rt_pol_2.vault.clear_trusted_cache();
@@ -236,6 +248,7 @@ impl SettingsView {
                         "单次会话",
                         "每次开机仅输一次",
                         cfg.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
+                        false,
                         palette,
                         cx.listener(move |_, _, _, cx| {
                             let _ = rt_pol_3.vault.clear_trusted_cache();
@@ -246,6 +259,18 @@ impl SettingsView {
                         }),
                     )),
             )
+            .when(!supports_trusted, |el| {
+                el.child(
+                    div()
+                        .text_size(px(9.5))
+                        .line_height(px(13.5))
+                        .text_color(palette.text_muted)
+                        .child(
+                            t!("settings.vault_privacy.policy_trusted_unavailable_hint")
+                                .to_string(),
+                        ),
+                )
+            })
             .when(
                 cfg.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
                 |el| {
@@ -637,12 +662,13 @@ fn policy_option_card(
     title: &str,
     subtitle: &str,
     active: bool,
+    disabled: bool,
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
-        .cursor_pointer()
+        .when(!disabled, |el| el.cursor_pointer())
         .flex_1()
         .rounded(px(9.0))
         .bg(if active {
@@ -650,11 +676,14 @@ fn policy_option_card(
         } else {
             palette.bg_window
         })
-        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+        .when(!disabled && !active, |el| {
+            el.hover(|s| s.bg(palette.bg_hover))
+        })
+        .when(disabled, |el| el.opacity(0.55))
         .px(px(10.0))
         .py(px(9.0))
         .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
+            if !disabled && !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
             }
         })
@@ -670,7 +699,9 @@ fn policy_option_card(
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(if active {
+                .text_color(if disabled {
+                    palette.text_muted
+                } else if active {
                     palette.accent_blue
                 } else {
                     palette.text_primary

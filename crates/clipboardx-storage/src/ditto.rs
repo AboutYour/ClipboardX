@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags, Row};
 /// Auto-detects the default `Ditto.db` path on Windows (standard installer, LocalAppData,
 /// and Microsoft Store MSIX package sandbox). Returns `None` on non-Windows or if absent.
 pub fn detect_default_ditto_db_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
         let mut candidates = Vec::new();
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -43,7 +43,7 @@ pub fn detect_default_ditto_db_path() -> Option<PathBuf> {
         }
         candidates.into_iter().find(|p| p.is_file())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(windows))]
     {
         None
     }

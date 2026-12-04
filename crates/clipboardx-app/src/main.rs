@@ -13,6 +13,7 @@ mod theme;
 mod vault;
 
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use clipboardx_core::AppPaths;
@@ -85,6 +86,79 @@ fn present_update_recovery_notice(notice: &UpdateRecoveryNotice) {
     }
 }
 
+fn detect_saved_locale(config_path: &Path) -> &'static str {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return "zh-CN";
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "locale" {
+            let val = val.split('#').next().unwrap_or(val).trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(val);
+            if unquoted == "en-US" {
+                return "en-US";
+            }
+            if unquoted == "zh-CN" {
+                return "zh-CN";
+            }
+        }
+    }
+    "zh-CN"
+}
+
+fn format_bootstrap_failure_dialog(
+    locale: &str,
+    error_message: &str,
+    logs_dir: &Path,
+) -> (String, String, String) {
+    let logs_display = logs_dir.display().to_string();
+    let title = rust_i18n::t!("app.startup_failed_title", locale = locale).into_owned();
+    let message = rust_i18n::t!(
+        "app.startup_failed_message",
+        locale = locale,
+        error = error_message,
+        logs_dir = logs_display
+    )
+    .into_owned();
+    let open_logs = rust_i18n::t!("app.startup_failed_open_logs", locale = locale).into_owned();
+    (title, message, open_logs)
+}
+
+fn present_bootstrap_failure_dialog(paths: &AppPaths, error_message: &str) {
+    let locale = detect_saved_locale(&paths.config_path);
+    rust_i18n::set_locale(locale);
+    let (title, message, open_logs_label) =
+        format_bootstrap_failure_dialog(locale, error_message, &paths.logs_dir);
+    match clipboardx_platform::show_native_confirm_dialog(&title, &message, &open_logs_label) {
+        Ok(true) => {
+            let _ = std::fs::create_dir_all(&paths.logs_dir);
+            if let Err(err) =
+                clipboardx_platform::reveal_file_in_os(&paths.logs_dir.to_string_lossy())
+            {
+                tracing::warn!(error = %err, "could not open ClipboardX logs directory");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "could not display ClipboardX startup failure dialog");
+        }
+    }
+}
+
+fn is_update_handoff_launch(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| arg == "--start-macos-update")
+}
+
 fn should_preinit_logging_for_cli(args: &[String]) -> bool {
     args.iter()
         .skip(1)
@@ -130,8 +204,8 @@ fn main() -> ExitCode {
 
     let _log_guard = _helper_log_guard.or_else(init_logging);
 
-    let data_dir = match AppPaths::resolve_default() {
-        Ok(paths) => paths.data_dir,
+    let paths = match AppPaths::resolve_default() {
+        Ok(paths) => paths,
         Err(err) => {
             tracing::error!(error = %err, "failed to resolve ClipboardX data directory");
             eprintln!("ClipboardX failed to resolve data directory: {err}");
@@ -139,7 +213,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut startup_guard = begin_startup_session(&data_dir);
+    let mut startup_guard = begin_startup_session(&paths.data_dir);
     if startup_guard.should_abort_startup() {
         tracing::error!("invalid ClipboardX update startup request");
         return ExitCode::FAILURE;
@@ -152,9 +226,13 @@ fn main() -> ExitCode {
     }) {
         Ok(rt) => rt,
         Err(err) => {
-            startup_guard.mark_startup_failed(&err.to_string());
+            let err_text = err.to_string();
+            startup_guard.mark_startup_failed(&err_text);
             tracing::error!(error = %err, "ClipboardX runtime bootstrap failed");
             eprintln!("ClipboardX failed to initialize: {err}");
+            if !is_update_handoff_launch(&cli_args) {
+                present_bootstrap_failure_dialog(&paths, &err_text);
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -275,5 +353,57 @@ mod tests {
             "ClipboardX".to_owned(),
             "--install-macos-update".to_owned(),
         ]));
+    }
+
+    #[test]
+    fn format_bootstrap_failure_dialog_includes_error_and_logs_dir() {
+        let logs_dir = std::path::Path::new("/tmp/clipboardx/logs");
+        let err = "keyring access denied by user";
+
+        let (zh_title, zh_msg, zh_btn) =
+            super::format_bootstrap_failure_dialog("zh-CN", err, logs_dir);
+        assert_ne!(zh_title, "app.startup_failed_title");
+        assert!(zh_msg.contains(err), "zh message missing error: {zh_msg}");
+        assert!(
+            zh_msg.contains(&logs_dir.display().to_string()),
+            "zh message missing logs_dir: {zh_msg}"
+        );
+        assert_eq!(zh_btn, "打开日志目录");
+
+        let (en_title, en_msg, en_btn) =
+            super::format_bootstrap_failure_dialog("en-US", err, logs_dir);
+        assert_ne!(en_title, "app.startup_failed_title");
+        assert!(en_msg.contains(err), "en message missing error: {en_msg}");
+        assert!(
+            en_msg.contains(&logs_dir.display().to_string()),
+            "en message missing logs_dir: {en_msg}"
+        );
+        assert_eq!(en_btn, "Open Logs Folder");
+    }
+
+    #[test]
+    fn update_handoff_and_saved_locale_detection_work() {
+        assert!(!super::is_update_handoff_launch(&["ClipboardX".to_owned()]));
+        assert!(!super::is_update_handoff_launch(&[
+            "ClipboardX".to_owned(),
+            "--minimized".to_owned(),
+        ]));
+        assert!(super::is_update_handoff_launch(&[
+            "ClipboardX".to_owned(),
+            "--start-macos-update".to_owned(),
+            "/Applications/Previous.app".to_owned(),
+        ]));
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "clipboardx_startup_locale_{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&temp_path);
+        assert_eq!(super::detect_saved_locale(&temp_path), "zh-CN");
+
+        let write_ok = std::fs::write(&temp_path, "locale = \"en-US\" # preferred\n[retention]\n");
+        assert!(write_ok.is_ok());
+        assert_eq!(super::detect_saved_locale(&temp_path), "en-US");
+        let _ = std::fs::remove_file(&temp_path);
     }
 }

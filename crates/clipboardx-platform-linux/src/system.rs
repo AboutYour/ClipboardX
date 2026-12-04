@@ -12,7 +12,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clipboardx_model::{ClipboardWatchMode, PlatformCapabilities, PlatformError};
+use clipboardx_model::{
+    ClipboardWatchMode, PlatformCapabilities, PlatformError, SecretStorePolicy,
+};
 use clipboardx_platform_shared::{
     FileSingleInstanceLock, SystemBackend, is_http_url, is_wayland_env_from_process,
     query_unix_utc_offset_seconds,
@@ -20,14 +22,81 @@ use clipboardx_platform_shared::{
 
 use crate::{LinuxBackend, LinuxSingleInstanceHandle};
 
+/// Maps Linux D-Bus session-bus availability to the SSOT [`SecretStorePolicy`].
+pub(crate) const fn linux_secret_store_policy(has_secret_service_bus: bool) -> SecretStorePolicy {
+    if has_secret_service_bus {
+        SecretStorePolicy::OsKeyring
+    } else {
+        SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+    }
+}
+
+/// Lightweight, non-blocking probe checking whether a D-Bus session bus socket is reachable
+/// for Linux Secret Service (`org.freedesktop.secrets`).
+///
+/// Inspects `DBUS_SESSION_BUS_ADDRESS` first (verifying `unix:path=...` targets exist on disk,
+/// recognizing `unix:abstract=...` and `unix:runtime=yes`), and falls back to
+/// `$XDG_RUNTIME_DIR/bus` when `DBUS_SESSION_BUS_ADDRESS` is unset or empty.
+pub(crate) fn has_dbus_secret_service_bus_with<F>(
+    dbus_addr: Option<&str>,
+    xdg_runtime_dir: Option<&str>,
+    mut path_exists: F,
+) -> bool
+where
+    F: FnMut(&Path) -> bool,
+{
+    let check_xdg_bus = |xdg: Option<&str>, exists: &mut F| -> bool {
+        xdg.map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .is_some_and(|dir| exists(&Path::new(dir).join("bus")))
+    };
+
+    let trimmed_addr = dbus_addr.map(str::trim).filter(|s| !s.is_empty());
+    let Some(addr) = trimmed_addr else {
+        return check_xdg_bus(xdg_runtime_dir, &mut path_exists);
+    };
+
+    for entry in addr.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(params) = entry.strip_prefix("unix:") {
+            for param in params.split(',') {
+                if let Some(sock_path) = param.strip_prefix("path=") {
+                    if !sock_path.is_empty() && path_exists(Path::new(sock_path)) {
+                        return true;
+                    }
+                } else if let Some(abstract_name) = param.strip_prefix("abstract=") {
+                    if !abstract_name.is_empty() {
+                        return true;
+                    }
+                } else if param == "runtime=yes" && check_xdg_bus(xdg_runtime_dir, &mut path_exists)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn probe_dbus_secret_service_bus() -> bool {
+    let dbus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    let xdg_runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    has_dbus_secret_service_bus_with(dbus_addr.as_deref(), xdg_runtime_dir.as_deref(), |path| {
+        path.exists()
+    })
+}
+
 /// Pure capability classifier distinguishing native X11, Wayland+XWayland, and pure Wayland
-/// sessions while accurately reflecting live XTest availability for synthetic paste.
+/// sessions while accurately reflecting live XTest availability for synthetic paste and
+/// D-Bus Secret Service availability for credential storage.
 pub(crate) const fn classify_linux_capabilities(
     is_wayland: bool,
     has_wayland_display: bool,
     has_x11_bridge: bool,
     has_xtest: bool,
+    has_secret_service_bus: bool,
 ) -> PlatformCapabilities {
+    let secret_policy = linux_secret_store_policy(has_secret_service_bus);
     if is_wayland {
         let watch_mode = if has_wayland_display {
             ClipboardWatchMode::WaylandDataControlPolling
@@ -35,8 +104,9 @@ pub(crate) const fn classify_linux_capabilities(
             ClipboardWatchMode::Unavailable
         };
         PlatformCapabilities::linux_wayland(has_x11_bridge, watch_mode)
+            .with_secret_store_policy(secret_policy)
     } else {
-        let mut caps = PlatformCapabilities::linux_x11();
+        let mut caps = PlatformCapabilities::linux_x11().with_secret_store_policy(secret_policy);
         caps.auto_paste = has_x11_bridge && has_xtest;
         caps.foreground_window_capture = has_x11_bridge;
         caps.confidential_marker_probe = has_x11_bridge;
@@ -209,7 +279,14 @@ impl SystemBackend for LinuxBackend {
             false,
         );
 
-        classify_linux_capabilities(is_wayland, has_wayland_display, has_x11_bridge, has_xtest)
+        let has_secret_service_bus = probe_dbus_secret_service_bus();
+        classify_linux_capabilities(
+            is_wayland,
+            has_wayland_display,
+            has_x11_bridge,
+            has_xtest,
+            has_secret_service_bus,
+        )
     }
 
     fn has_confidential_clipboard_marker() -> bool {
