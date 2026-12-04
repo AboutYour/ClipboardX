@@ -57,6 +57,20 @@ const VK_OEM_7: u32 = 0xDE;
 /// global shortcut never stays permanently swallowed.
 const SWALLOWED_VK_TTL: Duration = Duration::from_secs(3);
 
+/// Win32 power-management broadcast message ID (`WM_POWERBROADCAST`).
+pub const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+/// System resumed from sleep/hibernation with user interaction (`PBT_APMRESUMESUSPEND`).
+pub const PBT_APMRESUMESUSPEND_PARAM: usize = 0x0007;
+/// System resumed automatically from sleep/hibernation (`PBT_APMRESUMEAUTOMATIC`).
+pub const PBT_APMRESUMEAUTOMATIC_PARAM: usize = 0x0012;
+
+/// Returns `true` when `(msg, wparam)` represents a Windows sleep/hibernate wake event that
+/// requires reinstalling `WH_KEYBOARD_LL` and clearing any latched key state.
+pub const fn is_power_resume_event(msg: u32, wparam: usize) -> bool {
+    msg == WM_POWERBROADCAST_MSG
+        && (wparam == PBT_APMRESUMESUSPEND_PARAM || wparam == PBT_APMRESUMEAUTOMATIC_PARAM)
+}
+
 /// One shortcut binding delegated to the Windows low-level keyboard hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookBinding {
@@ -252,6 +266,12 @@ impl HookDecisionEngine {
             bindings,
             swallowed_vks: Vec::new(),
         }
+    }
+
+    /// Clears all latched virtual-key entries (invoked on sleep/hibernate resume so any key
+    /// whose `KEYUP` was lost across power transitions never remains stuck).
+    pub fn reset_latched_state(&mut self) {
+        self.swallowed_vks.clear();
     }
 
     pub fn process(&mut self, input: RawKeyInput) -> HookDecision {
@@ -471,20 +491,25 @@ mod win32_ll {
 
     use clipboardx_model::{HotkeyEventKind, PlatformError};
     use clipboardx_platform_shared::HotkeyModifiers;
-    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE,
-        PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-        WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW,
+        PostThreadMessageW, RegisterClassW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+        WINDOW_EX_STYLE, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+        WS_POPUP,
     };
+    use windows::core::PCWSTR;
 
     use super::{
         CaptureDecisionEngine, CapturedHotkeyEvent, HookBinding, HookDecisionEngine, RawKeyInput,
+        is_power_resume_event,
     };
     use crate::input::is_vk_down;
 
@@ -492,10 +517,31 @@ mod win32_ll {
     const CLIPBOARDX_MASK_EXTRA_INFO: usize = 0x4342_584D;
     /// Microsoft-reserved unassigned virtual key used to suppress the Start menu after `Win+*`.
     const VK_WIN_MASK: u16 = 0xE8;
+    const POWER_WATCHER_CLASS_UTF16: &[u16] = &[
+        b'C' as u16,
+        b'l' as u16,
+        b'i' as u16,
+        b'p' as u16,
+        b'b' as u16,
+        b'o' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'd' as u16,
+        b'X' as u16,
+        b'H' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b'k' as u16,
+        b'P' as u16,
+        b'w' as u16,
+        b'r' as u16,
+        0,
+    ];
 
     struct RuntimeThreadState {
         engine: HookDecisionEngine,
         tx: SyncSender<HotkeyEventKind>,
+        hhook: Option<HHOOK>,
     }
 
     struct CaptureThreadState {
@@ -548,31 +594,49 @@ mod win32_ll {
                     *cell.borrow_mut() = Some(RuntimeThreadState {
                         engine: HookDecisionEngine::new(bindings),
                         tx: event_tx,
+                        hhook: None,
                     });
                 });
 
                 let hook_res = install_keyboard_hook(runtime_hook_proc);
-                let hhook = match hook_res {
+                match hook_res {
                     Ok(h) => {
+                        RUNTIME_STATE.with(|cell| {
+                            if let Some(state) = cell.borrow_mut().as_mut() {
+                                state.hhook = Some(h);
+                            }
+                        });
+                        // Create a hidden top-level (`WS_POPUP`, NOT `HWND_MESSAGE`) window on
+                        // this thread so Windows delivers `WM_POWERBROADCAST` resume notifications.
+                        let power_hwnd = create_power_watcher_window();
                         // SAFETY: `GetCurrentThreadId` has no preconditions.
                         let tid = unsafe { GetCurrentThreadId() };
                         let _ = ready_tx.send(Ok(tid));
-                        h
+
+                        run_message_loop();
+
+                        if let Some(hwnd) = power_hwnd {
+                            // SAFETY: `hwnd` was created on this thread by `create_power_watcher_window`.
+                            unsafe {
+                                let _ = DestroyWindow(hwnd);
+                            }
+                        }
+                        let active_hook = RUNTIME_STATE.with(|cell| {
+                            cell.borrow_mut()
+                                .take()
+                                .and_then(|mut state| state.hhook.take())
+                        });
+                        if let Some(hhook) = active_hook {
+                            uninstall_keyboard_hook(hhook);
+                        }
                     }
                     Err(err) => {
                         RUNTIME_STATE.with(|cell| {
                             *cell.borrow_mut() = None;
                         });
                         let _ = ready_tx.send(Err(err));
-                        return;
                     }
-                };
-
-                run_message_loop();
-                uninstall_keyboard_hook(hhook);
-                RUNTIME_STATE.with(|cell| {
-                    *cell.borrow_mut() = None;
-                });
+                }
             })
             .map_err(|err| {
                 PlatformError::Hotkey(format!("spawn hotkey hook thread failed: {err}"))
@@ -670,6 +734,78 @@ mod win32_ll {
         }
     }
 
+    fn create_power_watcher_window() -> Option<HWND> {
+        // SAFETY: Registers a process-wide hidden window class once (idempotent if already
+        // registered) and creates an invisible 0x0 top-level `WS_POPUP` window on the hook thread
+        // so `WM_POWERBROADCAST` wake broadcasts reach `power_watcher_wndproc`.
+        unsafe {
+            let hmodule = GetModuleHandleW(None).ok()?;
+            let hinstance = HINSTANCE(hmodule.0);
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(power_watcher_wndproc),
+                hInstance: hinstance,
+                lpszClassName: PCWSTR(POWER_WATCHER_CLASS_UTF16.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(POWER_WATCHER_CLASS_UTF16.as_ptr()),
+                PCWSTR(POWER_WATCHER_CLASS_UTF16.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+            .ok()
+        }
+    }
+
+    fn reinstall_runtime_hook_on_power_resume() {
+        RUNTIME_STATE.with(|cell| {
+            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                return;
+            };
+            let Some(state) = borrow.as_mut() else {
+                return;
+            };
+            state.engine.reset_latched_state();
+            if let Some(old_hook) = state.hhook.take() {
+                uninstall_keyboard_hook(old_hook);
+            }
+            match install_keyboard_hook(runtime_hook_proc) {
+                Ok(new_hook) => {
+                    state.hhook = Some(new_hook);
+                    tracing::debug!("reinstalled Windows WH_KEYBOARD_LL hook after power resume");
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to reinstall Windows WH_KEYBOARD_LL hook after power resume"
+                    );
+                }
+            }
+        });
+    }
+
+    unsafe extern "system" fn power_watcher_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if is_power_resume_event(msg, wparam.0) {
+            reinstall_runtime_hook_on_power_resume();
+        }
+        // SAFETY: Delegates default message handling to `DefWindowProcW`.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
     fn run_message_loop() {
         let mut msg = MSG::default();
         loop {
@@ -678,6 +814,11 @@ mod win32_ll {
             let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
             if res.0 <= 0 {
                 break;
+            }
+            // SAFETY: Dispatches window messages (including `WM_POWERBROADCAST`) to our hidden
+            // power-watcher `WndProc` on this thread.
+            unsafe {
+                let _ = DispatchMessageW(&msg);
             }
         }
     }
@@ -1000,5 +1141,65 @@ mod tests {
             win_e.event,
             Some(CapturedHotkeyEvent::Captured("Win+E".to_owned()))
         );
+    }
+
+    #[test]
+    fn power_resume_event_classifier_and_latch_reset_prevent_stuck_hotkeys() {
+        assert!(is_power_resume_event(
+            WM_POWERBROADCAST_MSG,
+            PBT_APMRESUMEAUTOMATIC_PARAM
+        ));
+        assert!(is_power_resume_event(
+            WM_POWERBROADCAST_MSG,
+            PBT_APMRESUMESUSPEND_PARAM
+        ));
+        // Suspend or unrelated messages must not trigger a hook reinstall.
+        assert!(!is_power_resume_event(WM_POWERBROADCAST_MSG, 0x0004));
+        assert!(!is_power_resume_event(0x0001, PBT_APMRESUMEAUTOMATIC_PARAM));
+
+        let mut engine = HookDecisionEngine::new(vec![HookBinding {
+            event: HotkeyEventKind::TogglePanelPressed,
+            modifiers: WIN_ONLY,
+            vk: 0x56,
+        }]);
+        let t0 = Instant::now();
+
+        // Latch Win+V without delivering KEYUP (simulates sleep while key is held).
+        let first = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                is_injected_self: false,
+                physical_mods: WIN_ONLY,
+            },
+            t0,
+        );
+        assert_eq!(first.emit, Some(HotkeyEventKind::TogglePanelPressed));
+
+        // Before reset, a rapid second press is suppressed as auto-repeat.
+        let blocked = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                is_injected_self: false,
+                physical_mods: WIN_ONLY,
+            },
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(blocked.emit, None);
+
+        // After power-resume latch reset, Win+V immediately fires again without waiting 3s TTL.
+        engine.reset_latched_state();
+        let after_resume = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                is_injected_self: false,
+                physical_mods: WIN_ONLY,
+            },
+            t0 + Duration::from_millis(60),
+        );
+        assert!(after_resume.suppress);
+        assert_eq!(after_resume.emit, Some(HotkeyEventKind::TogglePanelPressed));
     }
 }

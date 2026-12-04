@@ -258,6 +258,15 @@ pub struct AppConfig {
     pub hotkey_trigger_mode: HotkeyTriggerMode,
     pub hold_threshold_ms: u64,
     pub paste_mode: PasteActionMode,
+    /// Pastes plain text by default (`Ctrl+V` strips rich formatting) unless overridden.
+    #[serde(default)]
+    pub paste_plain_text_by_default: bool,
+    /// Displays the system tray / menu bar status icon (`true` by default).
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
+    /// Hides the right-edge floating mini-capsule automatically while a fullscreen app is active.
+    #[serde(default = "default_true")]
+    pub hide_capsule_in_fullscreen: bool,
     /// Automatically moves used non-pinned items to the top of the unpinned history list (CopyQ-style `move`).
     #[serde(default = "default_true")]
     pub move_to_top_on_use: bool,
@@ -306,6 +315,21 @@ pub struct AppConfig {
     pub vault_unlock_policy: VaultUnlockPolicy,
     pub vault_timeout_minutes: u32,
     pub ignore_confidential_clipboard: bool,
+    /// Excludes ClipboardX windows from OS screen capture / screen sharing (`false` by default).
+    #[serde(default)]
+    pub hide_from_screen_capture: bool,
+    /// Skips persisting detected high-risk credentials/secrets automatically (`false` by default).
+    #[serde(default)]
+    pub filter_sensitive_secrets: bool,
+    /// Automatically ignores clipboard copies originating from private/incognito browser windows.
+    #[serde(default = "default_true")]
+    pub ignore_private_browsing: bool,
+    /// Substring patterns matched against active window titles to skip clipboard capture.
+    #[serde(default)]
+    pub ignored_window_titles: Vec<String>,
+    /// Regular-expression patterns matched against copied text to skip clipboard capture.
+    #[serde(default)]
+    pub ignore_regex_rules: Vec<String>,
     pub restore_clipboard_after_autofill: bool,
     /// Optional auto-burn TTL (seconds) for detected OTP/verification codes (`0` = disabled).
     #[serde(default)]
@@ -339,6 +363,9 @@ impl Default for AppConfig {
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
             hold_threshold_ms: 260,
             paste_mode: PasteActionMode::AutoPaste,
+            paste_plain_text_by_default: false,
+            show_tray_icon: true,
+            hide_capsule_in_fullscreen: true,
             move_to_top_on_use: true,
             blur_behavior: WindowBlurBehavior::DockRightCapsule,
             popup_position: WindowPopupPosition::AutoEdge,
@@ -368,6 +395,11 @@ impl Default for AppConfig {
             vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
             vault_timeout_minutes: 10,
             ignore_confidential_clipboard: true,
+            hide_from_screen_capture: false,
+            filter_sensitive_secrets: false,
+            ignore_private_browsing: true,
+            ignored_window_titles: Vec::new(),
+            ignore_regex_rules: Vec::new(),
             restore_clipboard_after_autofill: true,
             auto_expire_otp_seconds: 0,
             mask_sensitive_preview: true,
@@ -375,8 +407,14 @@ impl Default for AppConfig {
                 "1Password".to_owned(),
                 "Bitwarden".to_owned(),
                 "KeePassXC".to_owned(),
+                "KeePass".to_owned(),
                 "Enpass".to_owned(),
                 "Keychain Access".to_owned(),
+                "Passwords".to_owned(),
+                "LastPass".to_owned(),
+                "Proton Pass".to_owned(),
+                "Dashlane".to_owned(),
+                "NordPass".to_owned(),
             ],
             retention: RetentionPolicy::default(),
             auto_ocr_native: true,
@@ -560,6 +598,32 @@ mod tests {
         assert_eq!(cfg.retention.max_days, 30);
         assert_eq!(cfg.retention.max_items, 2000);
         assert!(cfg.ignore_confidential_clipboard);
+        assert!(!cfg.hide_from_screen_capture);
+        assert!(!cfg.filter_sensitive_secrets);
+        assert!(cfg.ignore_private_browsing);
+        assert!(cfg.ignored_window_titles.is_empty());
+        assert!(cfg.ignore_regex_rules.is_empty());
+        assert!(!cfg.paste_plain_text_by_default);
+        assert!(cfg.show_tray_icon);
+        assert!(cfg.hide_capsule_in_fullscreen);
+        for app in [
+            "1Password",
+            "Bitwarden",
+            "KeePassXC",
+            "KeePass",
+            "Enpass",
+            "Keychain Access",
+            "Passwords",
+            "LastPass",
+            "Proton Pass",
+            "Dashlane",
+            "NordPass",
+        ] {
+            assert!(
+                cfg.app_blacklist.iter().any(|item| item == app),
+                "expected default app_blacklist to contain {app}"
+            );
+        }
         assert!(cfg.restore_clipboard_after_autofill);
         assert_eq!(cfg.auto_expire_otp_seconds, 0);
         assert!(cfg.mask_sensitive_preview);
@@ -630,5 +694,97 @@ mod tests {
         assert_eq!(AppConfig::step_ui_scale(100, 5), 105);
         assert_eq!(AppConfig::step_ui_scale(150, 5), 150);
         assert_eq!(AppConfig::step_ui_scale(90, -5), 90);
+    }
+
+    #[test]
+    fn legacy_serde_map_deserializes_new_defaults_without_overwriting_explicit_values() {
+        use serde::Deserialize;
+        use serde::de::IntoDeserializer;
+        use serde::de::value::{Error as DeError, MapDeserializer, SeqDeserializer};
+
+        #[derive(Clone)]
+        enum TestVal {
+            Bool(bool),
+            Str(&'static str),
+            StrList(&'static [&'static str]),
+        }
+
+        impl<'de> IntoDeserializer<'de, DeError> for TestVal {
+            type Deserializer = Self;
+            fn into_deserializer(self) -> Self::Deserializer {
+                self
+            }
+        }
+
+        impl<'de> serde::Deserializer<'de> for TestVal {
+            type Error = DeError;
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self {
+                    Self::Bool(b) => visitor.visit_bool(b),
+                    Self::Str(s) => visitor.visit_str(s),
+                    Self::StrList(list) => {
+                        visitor.visit_seq(SeqDeserializer::new(list.iter().copied()))
+                    }
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        // Legacy map omitting all newly added fields must populate safe SSOT defaults.
+        let legacy_entries = vec![
+            ("toggle_hotkey", TestVal::Str("Alt+V")),
+            ("ignore_confidential_clipboard", TestVal::Bool(true)),
+        ];
+        let parsed = AppConfig::deserialize(MapDeserializer::new(legacy_entries.into_iter()));
+        assert!(parsed.is_ok());
+        if let Ok(parsed) = parsed {
+            assert!(!parsed.hide_from_screen_capture);
+            assert!(!parsed.filter_sensitive_secrets);
+            assert!(parsed.ignore_private_browsing);
+            assert!(parsed.ignored_window_titles.is_empty());
+            assert!(parsed.ignore_regex_rules.is_empty());
+            assert!(!parsed.paste_plain_text_by_default);
+            assert!(parsed.show_tray_icon);
+            assert!(parsed.hide_capsule_in_fullscreen);
+        }
+
+        // Explicit user overrides must never be silently overwritten by defaults.
+        let custom_entries = vec![
+            ("hide_from_screen_capture", TestVal::Bool(true)),
+            ("filter_sensitive_secrets", TestVal::Bool(true)),
+            ("ignore_private_browsing", TestVal::Bool(false)),
+            (
+                "ignored_window_titles",
+                TestVal::StrList(&["Secret Admin", "Bank Portal"]),
+            ),
+            ("ignore_regex_rules", TestVal::StrList(&["^TOKEN-[0-9]+$"])),
+            ("paste_plain_text_by_default", TestVal::Bool(true)),
+            ("show_tray_icon", TestVal::Bool(false)),
+            ("hide_capsule_in_fullscreen", TestVal::Bool(false)),
+        ];
+        let custom = AppConfig::deserialize(MapDeserializer::new(custom_entries.into_iter()));
+        assert!(custom.is_ok());
+        if let Ok(custom) = custom {
+            assert!(custom.hide_from_screen_capture);
+            assert!(custom.filter_sensitive_secrets);
+            assert!(!custom.ignore_private_browsing);
+            assert_eq!(
+                custom.ignored_window_titles,
+                vec!["Secret Admin".to_owned(), "Bank Portal".to_owned()]
+            );
+            assert_eq!(custom.ignore_regex_rules, vec!["^TOKEN-[0-9]+$".to_owned()]);
+            assert!(custom.paste_plain_text_by_default);
+            assert!(!custom.show_tray_icon);
+            assert!(!custom.hide_capsule_in_fullscreen);
+        }
     }
 }

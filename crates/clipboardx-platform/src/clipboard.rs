@@ -14,6 +14,9 @@ use clipboard_rs::{
 use clipboardx_model::{
     CapturedClipboardEvent, ClipboardEventHandler, ClipboardPayload, PlatformError,
 };
+use clipboardx_platform_shared::{
+    clipboard_read_backoff_ms_for_app, has_delay_saving_format, is_heavy_deferred_design_format,
+};
 use image::ImageFormat;
 use sha2::{Digest, Sha256};
 
@@ -23,6 +26,7 @@ const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;
 const CLIPBOARD_LOCK_RETRY_DELAY: Duration = Duration::from_millis(15);
 const SEQUENCE_SUPPRESS_TTL: Duration = Duration::from_secs(5);
 const FALLBACK_FINGERPRINT_TTL: Duration = Duration::from_millis(900);
+const DELAY_SAVING_BACKOFF_MS: u64 = 100;
 
 /// Hard byte ceiling (`16 MiB`) for text, HTML, and RTF clipboard payloads so huge Office /
 /// Excel selections cannot stall the watcher thread or bloat SQLite (Ditto #181).
@@ -119,6 +123,53 @@ impl Drop for ClipboardWatcherHandle {
     }
 }
 
+/// Synchronizes the clipboard baseline upon resuming from a paused state so items copied while
+/// paused are never retroactively ingested into history (`CopyQ #3787`).
+pub fn sync_resume_baseline(gate: &CaptureGate, suppressor: &SelfWriteSuppressor) {
+    gate.sync_resume_baseline(suppressor);
+}
+
+fn clipboard_backoff_ms_for_window(app_name: Option<&str>, app_id: Option<&str>) -> u64 {
+    let from_name = app_name.map(clipboard_read_backoff_ms_for_app).unwrap_or(0);
+    let from_id = app_id.map(clipboard_read_backoff_ms_for_app).unwrap_or(0);
+    from_name.max(from_id)
+}
+
+const fn is_clipboard_sequence_superseded(
+    entry_seq: Option<u64>,
+    current_seq: Option<u64>,
+) -> bool {
+    match (entry_seq, current_seq) {
+        (Some(before), Some(after)) => after != before,
+        _ => false,
+    }
+}
+
+fn should_skip_deferred_image_read(deferred_word_link_object: bool, formats: &[String]) -> bool {
+    deferred_word_link_object
+        || formats
+            .iter()
+            .any(|fmt| is_heavy_deferred_design_format(fmt))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn write_windows_png_with_fallback<E, MultiFn, FallbackFn>(
+    mut write_multi: MultiFn,
+    mut write_fallback: FallbackFn,
+) -> Result<bool, E>
+where
+    MultiFn: FnMut() -> Result<(), E>,
+    FallbackFn: FnMut() -> Result<(), E>,
+{
+    match write_multi() {
+        Ok(()) => Ok(true),
+        Err(_) => {
+            write_fallback()?;
+            Ok(false)
+        }
+    }
+}
+
 #[derive(Clone)]
 struct HandlerAdapter {
     gate: CaptureGate,
@@ -128,20 +179,65 @@ struct HandlerAdapter {
 
 impl ClipboardHandler for HandlerAdapter {
     fn on_clipboard_change(&mut self) {
-        // Fast-path: check exact OS clipboard sequence number before opening the clipboard or
+        // Fast-path 0: zero clipboard I/O while capture is paused.
+        if self.gate.is_paused() {
+            return;
+        }
+
+        // Fast-path 1: check exact OS clipboard sequence number before opening the clipboard or
         // decoding any large image payload so self-writes cost zero I/O or PNG work.
         let entry_seq = crate::clipboard_sequence_number();
         if self.suppressor.should_ignore_sequence(entry_seq) {
             return;
         }
 
+        // Fast-path 2: honor one-shot "ignore next copy" armed by the user before reading payloads.
+        if self.gate.take_ignore_next_once() {
+            if let Some(seq) = entry_seq {
+                self.suppressor
+                    .suppress_sequence(seq, SEQUENCE_SUPPRESS_TTL);
+            }
+            return;
+        }
+
         let win_info = crate::foreground_window_info();
+        let app_backoff_ms = clipboard_backoff_ms_for_window(
+            win_info.app_name.as_deref(),
+            win_info.app_id.as_deref(),
+        );
+        if app_backoff_ms > 0 {
+            thread::sleep(Duration::from_millis(app_backoff_ms));
+            let after_seq = crate::clipboard_sequence_number();
+            if is_clipboard_sequence_superseded(entry_seq, after_seq)
+                || self.suppressor.should_ignore_sequence(after_seq)
+            {
+                return;
+            }
+        }
+
+        let mut delay_saving_backed_off = app_backoff_ms > 0;
         let captured = retry_clipboard_op(|| {
+            if self.gate.is_paused() {
+                return Ok(None);
+            }
             let ctx = ClipboardContext::new().map_err(|err| err.to_string())?;
             let formats = ctx.available_formats().unwrap_or_default();
-            if self.gate.should_skip_capture(
+            if !delay_saving_backed_off && has_delay_saving_format(&formats) {
+                delay_saving_backed_off = true;
+                drop(ctx);
+                thread::sleep(Duration::from_millis(DELAY_SAVING_BACKOFF_MS));
+                let after_seq = crate::clipboard_sequence_number();
+                if is_clipboard_sequence_superseded(entry_seq, after_seq)
+                    || self.suppressor.should_ignore_sequence(after_seq)
+                {
+                    return Ok(None);
+                }
+                return Err("delay-saving clipboard format backoff".to_owned());
+            }
+            if self.gate.should_skip_capture_for_window(
                 win_info.app_name.as_deref(),
                 win_info.app_id.as_deref(),
+                win_info.window_title.as_deref(),
                 &formats,
             ) {
                 return Ok(None);
@@ -150,6 +246,7 @@ impl ClipboardHandler for HandlerAdapter {
                 &ctx,
                 win_info.app_name.as_deref(),
                 win_info.app_id.as_deref(),
+                &formats,
             ) {
                 ClipboardReadOutcome::Captured(payload, hash) => Ok(Some((payload, hash))),
                 ClipboardReadOutcome::Skipped => Ok(None),
@@ -167,11 +264,12 @@ impl ClipboardHandler for HandlerAdapter {
             return;
         };
 
-        // Re-check sequence after reading in case a self-write completed concurrently, and check
+        // Re-check pause/sequence after reading in case state changed concurrently, and check
         // content fingerprints for platforms without OS sequence counters (Linux).
-        if self
-            .suppressor
-            .should_ignore_sequence(crate::clipboard_sequence_number())
+        if self.gate.is_paused()
+            || self
+                .suppressor
+                .should_ignore_sequence(crate::clipboard_sequence_number())
         {
             return;
         }
@@ -356,6 +454,15 @@ impl WaylandImagePollThrottle {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+const fn should_resync_wayland_baseline(
+    was_paused: bool,
+    seen_epoch: u64,
+    current_epoch: u64,
+) -> bool {
+    was_paused || current_epoch != seen_epoch
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WaylandProbeSnapshot {
@@ -390,7 +497,13 @@ fn start_wayland_polling_watcher(
             const POLL_INTERVAL_MS: u64 = 350;
 
             let mut throttle = WaylandImagePollThrottle::default();
-            let mut last_snapshot = probe_wayland_snapshot(&initial_ctx, None, &mut throttle);
+            let mut was_paused = handler.gate.is_paused();
+            let mut seen_resume_epoch = handler.gate.resume_baseline_epoch();
+            let mut last_snapshot = if was_paused {
+                None
+            } else {
+                probe_wayland_snapshot(&initial_ctx, None, &mut throttle)
+            };
             drop(initial_ctx);
 
             while !stop_worker.load(Ordering::Acquire) {
@@ -398,9 +511,24 @@ fn start_wayland_polling_watcher(
                     return;
                 }
 
+                // Zero clipboard I/O while paused.
+                if handler.gate.is_paused() {
+                    was_paused = true;
+                    continue;
+                }
+
+                let current_epoch = handler.gate.resume_baseline_epoch();
                 let Ok(ctx) = ClipboardContext::new() else {
                     continue;
                 };
+                if should_resync_wayland_baseline(was_paused, seen_resume_epoch, current_epoch) {
+                    throttle.reset();
+                    last_snapshot = probe_wayland_snapshot(&ctx, None, &mut throttle);
+                    was_paused = false;
+                    seen_resume_epoch = current_epoch;
+                    continue;
+                }
+
                 let next_snapshot =
                     probe_wayland_snapshot(&ctx, last_snapshot.as_ref(), &mut throttle);
                 if next_snapshot != last_snapshot {
@@ -645,10 +773,44 @@ pub fn write_clipboard_payload(
                 })?;
             }
             ClipboardPayload::Image { png_bytes, .. } => {
-                let img = RustImageData::from_bytes(png_bytes)
-                    .map_err(|err| PlatformError::Clipboard(format!("decode png failed: {err}")))?;
-                ctx.set_image(img)
-                    .map_err(|err| PlatformError::Clipboard(format!("set image failed: {err}")))?;
+                #[cfg(target_os = "windows")]
+                {
+                    let img = RustImageData::from_bytes(png_bytes).map_err(|err| {
+                        PlatformError::Clipboard(format!("decode png failed: {err}"))
+                    })?;
+                    let mut multi_contents = Some(vec![
+                        clipboard_rs::ClipboardContent::Other("PNG".to_owned(), png_bytes.clone()),
+                        clipboard_rs::ClipboardContent::Image(img),
+                    ]);
+                    write_windows_png_with_fallback(
+                        || {
+                            let contents = multi_contents.take().ok_or_else(|| {
+                                PlatformError::Clipboard("missing image payload".to_owned())
+                            })?;
+                            ctx.set(contents).map_err(|err| {
+                                PlatformError::Clipboard(format!("set png+dib failed: {err}"))
+                            })
+                        },
+                        || {
+                            let fallback_img =
+                                RustImageData::from_bytes(png_bytes).map_err(|err| {
+                                    PlatformError::Clipboard(format!("decode png failed: {err}"))
+                                })?;
+                            ctx.set_image(fallback_img).map_err(|err| {
+                                PlatformError::Clipboard(format!("set image failed: {err}"))
+                            })
+                        },
+                    )?;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let img = RustImageData::from_bytes(png_bytes).map_err(|err| {
+                        PlatformError::Clipboard(format!("decode png failed: {err}"))
+                    })?;
+                    ctx.set_image(img).map_err(|err| {
+                        PlatformError::Clipboard(format!("set image failed: {err}"))
+                    })?;
+                }
             }
             ClipboardPayload::Files { paths } => {
                 ctx.set_files(paths.clone())
@@ -1600,7 +1762,8 @@ fn read_clipboard_payload(
     source_app_name: Option<&str>,
     source_app_id: Option<&str>,
 ) -> Option<(ClipboardPayload, String)> {
-    match read_clipboard_payload_outcome(ctx, source_app_name, source_app_id) {
+    let formats = ctx.available_formats().unwrap_or_default();
+    match read_clipboard_payload_outcome(ctx, source_app_name, source_app_id, &formats) {
         ClipboardReadOutcome::Captured(payload, hash) => Some((payload, hash)),
         ClipboardReadOutcome::Skipped | ClipboardReadOutcome::Empty => None,
     }
@@ -1610,8 +1773,10 @@ fn read_clipboard_payload_outcome(
     ctx: &ClipboardContext,
     source_app_name: Option<&str>,
     source_app_id: Option<&str>,
+    formats: &[String],
 ) -> ClipboardReadOutcome {
-    let deferred_word_link_object = crate::has_deferred_word_link_object();
+    let skip_deferred_image =
+        should_skip_deferred_image_read(crate::has_deferred_word_link_object(), formats);
 
     // 1. Files copied from Explorer/Finder or IM apps (WeChat/QQ/Feishu/DingTalk/Telegram).
     // Only promote a single local image file into `ClipboardPayload::Image` when it originates
@@ -1635,8 +1800,7 @@ fn read_clipboard_payload_outcome(
                 let hash = payload_hash(&payload);
                 return ClipboardReadOutcome::Captured(payload, hash);
             }
-            if !deferred_word_link_object
-                && let Some((payload, hash)) = read_clipboard_image_payload(ctx)
+            if !skip_deferred_image && let Some((payload, hash)) = read_clipboard_image_payload(ctx)
             {
                 return ClipboardReadOutcome::Captured(payload, hash);
             }
@@ -1671,7 +1835,7 @@ fn read_clipboard_payload_outcome(
         html,
         rtf,
         has_image,
-        deferred_word_link_object,
+        skip_deferred_image,
         MAX_CLIP_TEXT_BYTES,
         || read_clipboard_image_payload(ctx),
     )
@@ -2778,5 +2942,103 @@ mod tests {
         // Ordinary HTML (even mentioning Version:0.9 in text) passes through untouched.
         let plain_html = "<p>Version:0.9 StartHTML:0000000105</p>";
         assert_eq!(normalize_html_for_clipboard_write(plain_html), plain_html);
+    }
+
+    #[test]
+    fn heavy_deferred_design_formats_skip_bitmap_rasterization_while_keeping_valid_text() {
+        let ps_formats = vec!["Adobe Photoshop Image".to_owned(), "CF_DIB".to_owned()];
+        assert!(should_skip_deferred_image_read(false, &ps_formats));
+
+        let mut img_called = false;
+        let ps_object_only = resolve_clipboard_text_or_image_payload(
+            None,
+            None,
+            None,
+            true,
+            should_skip_deferred_image_read(false, &ps_formats),
+            MAX_CLIP_TEXT_BYTES,
+            || {
+                img_called = true;
+                None
+            },
+        );
+        assert!(!img_called);
+        assert_eq!(ps_object_only, ClipboardReadOutcome::Skipped);
+
+        // Copying text from a Photoshop/AutoCAD text box still captures the plain text cleanly.
+        let cad_formats = vec!["AutoCAD.r24".to_owned(), "CF_UNICODETEXT".to_owned()];
+        let mut cad_img_called = false;
+        let cad_text = resolve_clipboard_text_or_image_payload(
+            Some("DIMENSION_LABEL_42".to_owned()),
+            None,
+            None,
+            true,
+            should_skip_deferred_image_read(false, &cad_formats),
+            MAX_CLIP_TEXT_BYTES,
+            || {
+                cad_img_called = true;
+                None
+            },
+        );
+        assert!(!cad_img_called);
+        assert!(matches!(
+            cad_text,
+            ClipboardReadOutcome::Captured(ClipboardPayload::Text { ref plain }, _)
+                if plain == "DIMENSION_LABEL_42"
+        ));
+    }
+
+    #[test]
+    fn windows_png_alpha_write_prefers_multi_format_and_falls_back_cleanly() {
+        let mut fallback_called = false;
+        let ok_multi = write_windows_png_with_fallback::<&str, _, _>(
+            || Ok(()),
+            || {
+                fallback_called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(ok_multi, Ok(true));
+        assert!(!fallback_called);
+
+        let mut fallback_called_2 = false;
+        let ok_fallback = write_windows_png_with_fallback::<&str, _, _>(
+            || Err("multi-format unsupported"),
+            || {
+                fallback_called_2 = true;
+                Ok(())
+            },
+        );
+        assert_eq!(ok_fallback, Ok(false));
+        assert!(fallback_called_2);
+
+        let both_failed = write_windows_png_with_fallback::<&str, _, _>(
+            || Err("multi failed"),
+            || Err("fallback failed"),
+        );
+        assert_eq!(both_failed, Err("fallback failed"));
+    }
+
+    #[test]
+    fn backoff_sequence_supersede_and_wayland_resume_resync_behave_accurately() {
+        assert_eq!(clipboard_backoff_ms_for_window(Some("mstsc.exe"), None), 80);
+        assert_eq!(
+            clipboard_backoff_ms_for_window(None, Some(r"C:\Windows\System32\SnippingTool.exe")),
+            100
+        );
+        assert_eq!(
+            clipboard_backoff_ms_for_window(Some("soffice.bin"), None),
+            60
+        );
+        assert_eq!(clipboard_backoff_ms_for_window(Some("Notepad"), None), 0);
+
+        assert!(is_clipboard_sequence_superseded(Some(10), Some(11)));
+        assert!(!is_clipboard_sequence_superseded(Some(10), Some(10)));
+        assert!(!is_clipboard_sequence_superseded(None, Some(11)));
+
+        // Resuming from pause or advancing baseline epoch forces silent Wayland resync.
+        assert!(!should_resync_wayland_baseline(false, 2, 2));
+        assert!(should_resync_wayland_baseline(true, 2, 2));
+        assert!(should_resync_wayland_baseline(false, 2, 3));
     }
 }

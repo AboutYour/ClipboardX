@@ -33,6 +33,12 @@ pub trait SystemBackend {
         false
     }
 
+    /// Returns `true` when OS-level Secure Event Input is currently enabled
+    /// (e.g. macOS password fields or terminal Secure Keyboard Entry blocking synthetic input).
+    fn is_secure_event_input_enabled() -> bool {
+        false
+    }
+
     /// Returns the monotonic OS clipboard change sequence counter when supported
     /// (Win32 `GetClipboardSequenceNumber` / macOS `NSPasteboard.changeCount`).
     fn clipboard_sequence_number() -> Option<u64>;
@@ -93,6 +99,12 @@ pub trait FocusBackend {
 
     /// Queries the foreground native text caret rectangle in physical screen pixels, if available.
     fn foreground_caret_screen_rect() -> Option<ScreenRect>;
+
+    /// Returns `true` when another process currently owns a fullscreen window
+    /// (game, video playback, or presentation mode) so floating overlays avoid interrupting it.
+    fn is_fullscreen_app_active() -> bool {
+        false
+    }
 }
 
 /// Physical keyboard/mouse polling, accessibility trust checks, and native atomic key injection.
@@ -300,6 +312,7 @@ pub fn assert_platform_backend_contract<T: PlatformBackend>() {
     let _: fn() -> PlatformCapabilities = T::detect_capabilities;
     let _: fn() -> bool = T::has_confidential_clipboard_marker;
     let _: fn() -> bool = T::has_deferred_word_link_object;
+    let _: fn() -> bool = T::is_secure_event_input_enabled;
     let _: fn() -> Option<u64> = T::clipboard_sequence_number;
     let _: fn() -> i32 = T::local_utc_offset_seconds;
     let _: fn() = T::trim_process_working_set;
@@ -319,6 +332,7 @@ pub fn assert_platform_backend_contract<T: PlatformBackend>() {
     let _: fn() -> bool = T::is_own_process_foreground;
     let _: fn() -> Vec<String> = T::list_running_desktop_apps;
     let _: fn() -> Option<ScreenRect> = T::foreground_caret_screen_rect;
+    let _: fn() -> bool = T::is_fullscreen_app_active;
 
     // InputBackend
     let _: fn(&str) -> bool = T::is_hotkey_modifier_held;

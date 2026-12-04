@@ -17,9 +17,11 @@ pub use clipboardx_platform_shared::{
     FocusBackend, HoverPopupPlacement, InputBackend, NATIVE_DRAG_STALE_TIMEOUT_MS, NativeDragData,
     NativeDragOutcome, PasteShortcut, PlatformBackend, ScreenPoint, ScreenRect, SystemBackend,
     WindowBackend, WindowResizeEdge, WindowRole, WindowRoleRegistry, cleanup_stale_temp_drag_pngs,
-    cleanup_temp_drag_dir_older_than, encode_drop_files, encode_unicode_text, encode_uri_list,
-    is_http_url, is_native_drag_active, preferred_paste_shortcut_for_app, temp_drag_dir,
-    write_temp_drag_png, write_temp_drag_png_in,
+    cleanup_temp_drag_dir_older_than, clipboard_read_backoff_ms_for_app, encode_drop_files,
+    encode_unicode_text, encode_uri_list, has_delay_saving_format, is_heavy_deferred_design_format,
+    is_http_url, is_native_drag_active, is_private_browser_window_title,
+    preferred_paste_shortcut_for_app, rect_covers_display, temp_drag_dir, write_temp_drag_png,
+    write_temp_drag_png_in,
 };
 
 pub mod autofill;
@@ -35,7 +37,7 @@ pub use bridge::{DesktopPlatformBridge, restore_and_verify_foreground};
 pub use clipboard::{
     ClipboardWatcherHandle, MAX_CLIP_TEXT_BYTES, is_supported_image_file_path,
     load_image_file_as_png_bytes, normalize_html_for_clipboard_write,
-    single_image_file_path_from_payload, start_clipboard_watcher,
+    single_image_file_path_from_payload, start_clipboard_watcher, sync_resume_baseline,
 };
 pub use hotkey::{
     CapturedHotkeyEvent, HotkeyCaptureGuard, HotkeyService, HotkeyTriggerStateMachine,
@@ -96,6 +98,12 @@ pub fn has_confidential_clipboard_marker() -> bool {
 /// whose eager image/PDF materialization can hang Word (macOS Maccy #613/#770).
 pub fn has_deferred_word_link_object() -> bool {
     ActiveBackend::has_deferred_word_link_object()
+}
+
+/// Returns `true` when OS-level Secure Event Input is currently enabled
+/// (e.g. macOS password input fields or terminal Secure Keyboard Entry).
+pub fn is_secure_event_input_enabled() -> bool {
+    ActiveBackend::is_secure_event_input_enabled()
 }
 
 /// Returns the monotonic OS clipboard change sequence number when supported
@@ -196,6 +204,12 @@ pub fn foreground_caret_screen_rect() -> Option<ScreenRect> {
 /// Queries the foreground native text caret anchor rectangle in physical screen pixels.
 pub fn caret_anchor_screen_rect() -> Option<ScreenRect> {
     foreground_caret_screen_rect()
+}
+
+/// Returns `true` when another process currently owns a fullscreen window
+/// (game, video, or presentation mode) so floating overlays can stay out of the way.
+pub fn is_fullscreen_app_active() -> bool {
+    ActiveBackend::is_fullscreen_app_active()
 }
 
 // ============================================================================
@@ -590,6 +604,7 @@ mod tests {
             assert!(!caps.uses_native_tray_menu);
             assert!(clipboard_sequence_number().is_some());
             assert!(!has_deferred_word_link_object());
+            assert!(!is_secure_event_input_enabled());
             assert!(!is_foreground_target_elevated(ForegroundWindowToken(0)));
         }
 

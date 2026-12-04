@@ -28,12 +28,14 @@ pub enum AutofillAction {
 
 /// RAII guard that snapshots the full OS clipboard (text, rich text, image, or files)
 /// before credential autofill, silences self-capture during credential writes, and restores
-/// the exact prior clipboard on scope exit so secret strings never persist or overwrite screenshots.
+/// the exact prior clipboard (or forcibly clears plaintext secrets) on scope exit so secret
+/// strings never persist or overwrite screenshots.
 pub struct ClipboardRestoreGuard<'a> {
     platform: &'a dyn PlatformBridge,
     suppressor: &'a SelfWriteSuppressor,
     previous_payload: Option<ClipboardPayload>,
     restore_enabled: bool,
+    wrote_sensitive_secret: bool,
 }
 
 impl<'a> ClipboardRestoreGuard<'a> {
@@ -41,6 +43,15 @@ impl<'a> ClipboardRestoreGuard<'a> {
         platform: &'a dyn PlatformBridge,
         suppressor: &'a SelfWriteSuppressor,
         restore_enabled: bool,
+    ) -> Self {
+        Self::enter_with_secret_tracking(platform, suppressor, restore_enabled, false)
+    }
+
+    pub fn enter_with_secret_tracking(
+        platform: &'a dyn PlatformBridge,
+        suppressor: &'a SelfWriteSuppressor,
+        restore_enabled: bool,
+        wrote_sensitive_secret: bool,
     ) -> Self {
         let previous_payload = if restore_enabled {
             platform.read_clipboard_snapshot().ok().flatten()
@@ -55,27 +66,38 @@ impl<'a> ClipboardRestoreGuard<'a> {
             suppressor,
             previous_payload,
             restore_enabled,
+            wrote_sensitive_secret,
         }
     }
 }
 
 impl Drop for ClipboardRestoreGuard<'_> {
     fn drop(&mut self) {
-        if !self.restore_enabled {
+        if !self.restore_enabled && !self.wrote_sensitive_secret {
             return;
         }
         // Wait for the target application to finish consuming the last simulated paste.
         thread::sleep(Duration::from_millis(150));
         self.suppressor.suppress_all_for(Duration::from_millis(600));
-        match &self.previous_payload {
-            Some(prev) => {
-                if let Err(err) = self.platform.write_clipboard(prev) {
-                    tracing::warn!(error = %err, "failed to restore previous clipboard after autofill");
+        if self.restore_enabled {
+            match &self.previous_payload {
+                Some(prev) => {
+                    if let Err(err) = self.platform.write_clipboard(prev) {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to restore previous clipboard after autofill; clearing clipboard to prevent secret retention"
+                        );
+                        // Extend suppression window and forcibly clear so plaintext secrets never linger.
+                        self.suppressor.suppress_all_for(Duration::from_millis(900));
+                        let _ = self.platform.clear_clipboard();
+                    }
+                }
+                None => {
+                    let _ = self.platform.clear_clipboard();
                 }
             }
-            None => {
-                let _ = self.platform.clear_clipboard();
-            }
+        } else if self.wrote_sensitive_secret {
+            let _ = self.platform.clear_clipboard();
         }
     }
 }
@@ -122,7 +144,16 @@ pub fn execute_account_autofill(
         return Ok(());
     }
 
-    let _guard = ClipboardRestoreGuard::enter(platform, suppressor, restore_clipboard);
+    let wrote_sensitive_secret = matches!(
+        action,
+        AutofillAction::FullSequence | AutofillAction::PasswordOnly
+    );
+    let _guard = ClipboardRestoreGuard::enter_with_secret_tracking(
+        platform,
+        suppressor,
+        restore_clipboard,
+        wrote_sensitive_secret,
+    );
 
     if let Some(target) = foreground {
         restore_and_verify_foreground(
@@ -147,6 +178,9 @@ pub fn execute_account_autofill(
             simulate_paste_for_foreground(platform, os)?;
         }
         AutofillAction::PasswordOnly => {
+            // Refresh suppression window right before writing the plaintext password so slower
+            // machines never self-capture the password into history if focus/Tab took longer.
+            suppressor.suppress_all_for(Duration::from_millis(1200));
             platform.write_clipboard(&ClipboardPayload::Text {
                 plain: entry.password.clone(),
             })?;
@@ -167,6 +201,9 @@ pub fn execute_account_autofill(
             platform.simulate_key_tap(SimulatedKey::Tab)?;
             thread::sleep(Duration::from_millis(65));
 
+            // Refresh suppression window right before writing the plaintext password so slower
+            // machines never self-capture the password into history if focus/Tab took longer.
+            suppressor.suppress_all_for(Duration::from_millis(1200));
             platform.write_clipboard(&ClipboardPayload::Text {
                 plain: entry.password.clone(),
             })?;
@@ -200,6 +237,7 @@ mod tests {
         caps: PlatformCapabilities,
         foreground_checks: Mutex<VecDeque<bool>>,
         default_foreground_match: bool,
+        fail_write_matching: Option<String>,
     }
 
     impl FakeBridge {
@@ -210,11 +248,17 @@ mod tests {
                 caps: PlatformCapabilities::windows_desktop(),
                 foreground_checks: Mutex::new(VecDeque::new()),
                 default_foreground_match: true,
+                fail_write_matching: None,
             }
         }
 
         fn with_caps(mut self, caps: PlatformCapabilities) -> Self {
             self.caps = caps;
+            self
+        }
+
+        fn with_fail_write_matching(mut self, plain_text: impl Into<String>) -> Self {
+            self.fail_write_matching = Some(plain_text.into());
             self
         }
 
@@ -235,6 +279,17 @@ mod tests {
         }
 
         fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
+            if let (Some(needle), ClipboardPayload::Text { plain }) =
+                (self.fail_write_matching.as_deref(), payload)
+                && plain == needle
+            {
+                if let Ok(mut ops) = self.ops.lock() {
+                    ops.push(format!("write_fail:{plain}"));
+                }
+                return Err(PlatformError::Clipboard(
+                    "simulated write failure".to_owned(),
+                ));
+            }
             if let Ok(mut g) = self.clipboard.lock() {
                 *g = Some(payload.clone());
             }
@@ -480,6 +535,114 @@ mod tests {
         assert_eq!(
             bridge.read_clipboard_snapshot().ok().flatten(),
             Some(orig_img)
+        );
+    }
+
+    #[test]
+    fn autofill_forcibly_clears_clipboard_when_restore_write_fails() {
+        let bridge = FakeBridge::new(Some(ClipboardPayload::Text {
+            plain: "prior-text-cannot-restore".to_owned(),
+        }))
+        .with_fail_write_matching("prior-text-cannot-restore");
+        let suppressor = SelfWriteSuppressor::new();
+        let entry = sample_entry(false);
+
+        let res = execute_account_autofill(
+            &bridge,
+            &suppressor,
+            Some(ForegroundWindowToken(55)),
+            &entry,
+            AutofillAction::PasswordOnly,
+            true,
+        );
+        assert!(res.is_ok());
+
+        // Plaintext password MUST NOT linger in clipboard when restoring previous content fails.
+        assert_eq!(bridge.read_clipboard_snapshot().ok().flatten(), None);
+        assert!(suppressor.should_ignore("any-post-clear-hash"));
+        let ops = bridge.ops.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            ops,
+            vec![
+                "focus",
+                "write:s3cr3t-password",
+                "paste",
+                "write_fail:prior-text-cannot-restore",
+                "clear",
+            ]
+        );
+    }
+
+    #[test]
+    fn autofill_forcibly_clears_secret_even_when_restore_clipboard_is_disabled() {
+        let bridge = FakeBridge::new(Some(ClipboardPayload::Text {
+            plain: "unrelated-old-text".to_owned(),
+        }));
+        let suppressor = SelfWriteSuppressor::new();
+        let entry = sample_entry(false);
+
+        // PasswordOnly with restore_clipboard = false MUST still clear the plaintext password.
+        let res_pw = execute_account_autofill(
+            &bridge,
+            &suppressor,
+            None,
+            &entry,
+            AutofillAction::PasswordOnly,
+            false,
+        );
+        assert!(res_pw.is_ok());
+        assert_eq!(bridge.read_clipboard_snapshot().ok().flatten(), None);
+        assert!(suppressor.should_ignore("post-secret-clear"));
+        let ops_pw = bridge.ops.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(ops_pw, vec!["write:s3cr3t-password", "paste", "clear"]);
+
+        // FullSequence with restore_clipboard = false MUST also clear the password after pasting.
+        let bridge_full = FakeBridge::new(None);
+        let suppressor_full = SelfWriteSuppressor::new();
+        let res_full = execute_account_autofill(
+            &bridge_full,
+            &suppressor_full,
+            None,
+            &entry,
+            AutofillAction::FullSequence,
+            false,
+        );
+        assert!(res_full.is_ok());
+        assert_eq!(bridge_full.read_clipboard_snapshot().ok().flatten(), None);
+        let ops_full = bridge_full
+            .ops
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            ops_full,
+            vec![
+                "write:dev@clipboardx.io",
+                "paste",
+                "key:Tab",
+                "write:s3cr3t-password",
+                "paste",
+                "clear",
+            ]
+        );
+
+        // UsernameOnly with restore_clipboard = false has no sensitive password and does not clear.
+        let bridge_user = FakeBridge::new(None);
+        let suppressor_user = SelfWriteSuppressor::new();
+        let res_user = execute_account_autofill(
+            &bridge_user,
+            &suppressor_user,
+            None,
+            &entry,
+            AutofillAction::UsernameOnly,
+            false,
+        );
+        assert!(res_user.is_ok());
+        assert_eq!(
+            bridge_user.read_clipboard_snapshot().ok().flatten(),
+            Some(ClipboardPayload::Text {
+                plain: "dev@clipboardx.io".to_owned(),
+            })
         );
     }
 }

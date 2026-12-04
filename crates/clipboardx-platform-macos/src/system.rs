@@ -69,10 +69,10 @@ mod macos_impl {
     use crate::objc_bridge::{
         AutoreleasePool, CFDictionaryGetValue, CFGetTypeID, CFStringGetCString, CFStringGetLength,
         CFStringGetTypeID, CFUserNotificationDisplayAlert, CfGuard, ERR_SEC_SUCCESS,
-        K_CF_STRING_ENCODING_UTF8, K_SEC_CS_DEFAULT_FLAGS, K_SEC_CS_SIGNING_INFORMATION,
-        SecCodeCopySelf, SecCodeCopySigningInformation, SecCodeCopyStaticCode, cf_str, cls,
-        kSecCodeInfoTeamIdentifier, msg_isize0, msg_ptr0, msg_ptr1_usize, msg_usize0,
-        nsstring_to_rust, sel,
+        IsSecureEventInputEnabled, K_CF_STRING_ENCODING_UTF8, K_SEC_CS_DEFAULT_FLAGS,
+        K_SEC_CS_SIGNING_INFORMATION, SecCodeCopySelf, SecCodeCopySigningInformation,
+        SecCodeCopyStaticCode, cf_str, cls, kSecCodeInfoTeamIdentifier, msg_isize0, msg_ptr0,
+        msg_ptr1_usize, msg_usize0, nsstring_to_rust, sel,
     };
 
     /// Process-lifetime single-instance lock handle for macOS backed by [`FileSingleInstanceLock`].
@@ -253,6 +253,12 @@ mod macos_impl {
 
         fn has_deferred_word_link_object() -> bool {
             has_deferred_word_link_object()
+        }
+
+        fn is_secure_event_input_enabled() -> bool {
+            // SAFETY: `IsSecureEventInputEnabled` is a thread-safe, read-only Carbon query
+            // returning C `Boolean` (`0` = disabled, non-zero = active).
+            unsafe { IsSecureEventInputEnabled() != 0 }
         }
 
         fn clipboard_sequence_number() -> Option<u64> {

@@ -44,6 +44,23 @@ pub const fn point_in_rect(rect: ScreenRect, px: i32, py: i32) -> bool {
     px >= rect.0 && px < rect.2 && py >= rect.1 && py < rect.3
 }
 
+/// Returns `true` when `window` covers the entire `display` bounds within `tolerance` pixels
+/// (used by macOS/Linux fullscreen app detection to hide transient overlays cleanly).
+pub const fn rect_covers_display(window: ScreenRect, display: ScreenRect, tolerance: i32) -> bool {
+    let dw = display.2.saturating_sub(display.0);
+    let dh = display.3.saturating_sub(display.1);
+    let ww = window.2.saturating_sub(window.0);
+    let wh = window.3.saturating_sub(window.1);
+    if dw <= 0 || dh <= 0 || ww <= 0 || wh <= 0 {
+        return false;
+    }
+    let tol = if tolerance < 0 { 0 } else { tolerance };
+    window.0 <= display.0.saturating_add(tol)
+        && window.1 <= display.1.saturating_add(tol)
+        && window.2 >= display.2.saturating_sub(tol)
+        && window.3 >= display.3.saturating_sub(tol)
+}
+
 /// Axis-aligned screen box with uniform corner radius for hit-testing custom transparent windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoundedBox {
@@ -554,6 +571,11 @@ impl CocoaMultiDisplaySpace {
         self.screens.iter().map(|s| s.frame_phys).collect()
     }
 
+    /// Returns the per-display top-left logical point full frames for all monitors.
+    pub fn all_frames_pts(&self) -> Vec<ScreenRect> {
+        self.screens.iter().map(|s| s.frame_pts).collect()
+    }
+
     fn screen_for_point_pts(&self, pt_x: f64, pt_y: f64) -> Option<&MappedCocoaScreen> {
         let rx = pt_x.round() as i32;
         let ry = pt_y.round() as i32;
@@ -882,5 +904,20 @@ mod tests {
         assert_eq!(sanitize_backing_scale(-2.0), 1.0);
         assert_eq!(sanitize_backing_scale(f64::NAN), 1.0);
         assert_eq!(sanitize_backing_scale(f64::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn rect_covers_display_matches_fullscreen_within_tolerance_and_rejects_partial_windows() {
+        let display = (0, 0, 1920, 1080);
+        assert!(rect_covers_display((0, 0, 1920, 1080), display, 2));
+        assert!(rect_covers_display((1, 1, 1919, 1079), display, 2));
+        assert!(rect_covers_display((-8, -8, 1928, 1088), display, 2));
+        // Maximized window below a 40px taskbar or 25px menu bar is NOT fullscreen.
+        assert!(!rect_covers_display((0, 0, 1920, 1040), display, 2));
+        assert!(!rect_covers_display((0, 25, 1920, 1080), display, 2));
+        assert!(!rect_covers_display((100, 100, 1200, 800), display, 2));
+        // Degenerate rects always return false.
+        assert!(!rect_covers_display((0, 0, 0, 0), display, 2));
+        assert!(!rect_covers_display(display, (0, 0, 0, 0), 2));
     }
 }

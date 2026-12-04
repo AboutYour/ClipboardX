@@ -1,17 +1,19 @@
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clipboardx_model::AppConfig;
 use clipboardx_platform_shared::{
     is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,
-    is_windows_presence_confidential_format,
+    is_private_browser_window_title, is_windows_presence_confidential_format,
 };
 
 const MAX_TRACKED_SEQUENCES: usize = 32;
 const MAX_TRACKED_FINGERPRINTS: usize = 16;
 const MAX_SEQUENCE_SPAN: u64 = 16;
+const DEFAULT_RESUME_SEQUENCE_SUPPRESS_TTL: Duration = Duration::from_secs(5);
 
 /// Prevents self-capture infinite loops when ClipboardX writes a history item
 /// or autofill credential back to the OS clipboard.
@@ -84,6 +86,19 @@ impl SelfWriteSuppressor {
                 }
                 guard.sequences.push((seq, expires_at));
             }
+        }
+    }
+
+    /// Registers the current live OS clipboard sequence number as suppressed so content copied
+    /// while capture was paused is not retroactively ingested upon resuming (`CopyQ #3787`).
+    pub fn suppress_current_sequence(&self) {
+        self.suppress_current_sequence_for(DEFAULT_RESUME_SEQUENCE_SUPPRESS_TTL);
+    }
+
+    /// Registers the current live OS clipboard sequence number as suppressed for `ttl`.
+    pub fn suppress_current_sequence_for(&self, ttl: Duration) {
+        if let Some(seq) = crate::clipboard_sequence_number() {
+            self.suppress_sequence(seq, ttl);
         }
     }
 
@@ -196,6 +211,10 @@ pub struct CaptureGate {
     paused_until: Arc<Mutex<Option<PausedState>>>,
     blacklist: Arc<Mutex<Vec<String>>>,
     ignore_confidential: Arc<Mutex<bool>>,
+    ignore_private_browsing: Arc<Mutex<bool>>,
+    ignored_window_titles: Arc<Mutex<Vec<String>>>,
+    ignore_next_once: Arc<AtomicBool>,
+    resume_baseline_epoch: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -210,6 +229,10 @@ impl CaptureGate {
             paused_until: Arc::new(Mutex::new(None)),
             blacklist: Arc::new(Mutex::new(config.app_blacklist.clone())),
             ignore_confidential: Arc::new(Mutex::new(config.ignore_confidential_clipboard)),
+            ignore_private_browsing: Arc::new(Mutex::new(config.ignore_private_browsing)),
+            ignored_window_titles: Arc::new(Mutex::new(config.ignored_window_titles.clone())),
+            ignore_next_once: Arc::new(AtomicBool::new(false)),
+            resume_baseline_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -220,6 +243,41 @@ impl CaptureGate {
         if let Ok(mut ic) = self.ignore_confidential.lock() {
             *ic = config.ignore_confidential_clipboard;
         }
+        if let Ok(mut ipb) = self.ignore_private_browsing.lock() {
+            *ipb = config.ignore_private_browsing;
+        }
+        if let Ok(mut titles) = self.ignored_window_titles.lock() {
+            *titles = config.ignored_window_titles.clone();
+        }
+    }
+
+    /// Arms a one-shot bypass that skips the next external clipboard change and automatically
+    /// resumes normal capture thereafter.
+    pub fn ignore_next_once(&self) {
+        self.ignore_next_once.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when the one-shot ignore flag is currently armed without consuming it.
+    pub fn is_ignore_next_once_armed(&self) -> bool {
+        self.ignore_next_once.load(Ordering::Acquire)
+    }
+
+    /// Atomically consumes and returns the one-shot ignore flag.
+    pub fn take_ignore_next_once(&self) -> bool {
+        self.ignore_next_once.swap(false, Ordering::AcqRel)
+    }
+
+    /// Monotonic baseline epoch incremented whenever capture resumes from a paused state so
+    /// polling watchers (Wayland) silently refresh their fingerprint baseline without emitting.
+    pub fn resume_baseline_epoch(&self) -> u64 {
+        self.resume_baseline_epoch.load(Ordering::Acquire)
+    }
+
+    /// Synchronizes the post-pause baseline by suppressing the current OS clipboard sequence
+    /// number and advancing the polling baseline epoch so anything copied while paused is ignored.
+    pub fn sync_resume_baseline(&self, suppressor: &SelfWriteSuppressor) {
+        suppressor.suppress_current_sequence();
+        self.resume_baseline_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn pause_indefinitely(&self) {
@@ -238,6 +296,16 @@ impl CaptureGate {
         if let Ok(mut guard) = self.paused_until.lock() {
             *guard = None;
         }
+        self.resume_baseline_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Resumes clipboard capture and immediately synchronizes the current OS clipboard sequence
+    /// and Wayland polling baseline so items copied during the pause are never captured.
+    pub fn resume_and_sync(&self, suppressor: &SelfWriteSuppressor) {
+        self.sync_resume_baseline(suppressor);
+        if let Ok(mut guard) = self.paused_until.lock() {
+            *guard = None;
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -250,6 +318,7 @@ impl CaptureGate {
             Some(PausedState::Until(until)) => {
                 if Instant::now() >= until {
                     *guard = None;
+                    self.resume_baseline_epoch.fetch_add(1, Ordering::AcqRel);
                     false
                 } else {
                     true
@@ -266,9 +335,22 @@ impl CaptureGate {
         source_app_id: Option<&str>,
         formats: &[String],
     ) -> bool {
+        self.should_skip_capture_for_window(source_app_name, source_app_id, None, formats)
+    }
+
+    /// Evaluates whether capture should be skipped due to pause, OS confidentiality,
+    /// private/incognito browser windows, ignored window titles, or application blacklist rules.
+    pub fn should_skip_capture_for_window(
+        &self,
+        source_app_name: Option<&str>,
+        source_app_id: Option<&str>,
+        window_title: Option<&str>,
+        formats: &[String],
+    ) -> bool {
         self.should_skip_capture_with_os_marker(
             source_app_name,
             source_app_id,
+            window_title,
             formats,
             crate::has_confidential_clipboard_marker(),
         )
@@ -278,6 +360,7 @@ impl CaptureGate {
         &self,
         source_app_name: Option<&str>,
         source_app_id: Option<&str>,
+        window_title: Option<&str>,
         formats: &[String],
         os_confidential: bool,
     ) -> bool {
@@ -304,10 +387,48 @@ impl CaptureGate {
                 if low.contains("concealedtype")
                     || low.contains("transienttype")
                     || low.contains("autogeneratedtype")
+                    || low.contains("modifiedtype")
                     || low.contains("onepassword")
+                    || low.contains("keeweb")
+                    || low.contains("copyq-secret")
+                    || low.contains("copyq-hidden")
+                    || low.contains("gnome-password")
                     || low.contains("passwordmanagerhint")
                     || low.contains("excludeclipboardcontent")
                 {
+                    return true;
+                }
+            }
+        }
+
+        let check_private_browsing = self
+            .ignore_private_browsing
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(true);
+        if check_private_browsing && let Some(title) = window_title {
+            let matched_private = match (source_app_name, source_app_id) {
+                (Some(name), Some(id)) => {
+                    is_private_browser_window_title(name, Some(title))
+                        || is_private_browser_window_title(id, Some(title))
+                }
+                (Some(name), None) => is_private_browser_window_title(name, Some(title)),
+                (None, Some(id)) => is_private_browser_window_title(id, Some(title)),
+                (None, None) => is_private_browser_window_title("", Some(title)),
+            };
+            if matched_private {
+                return true;
+            }
+        }
+
+        if let Some(title) = window_title
+            && let Ok(ignored_titles) = self.ignored_window_titles.lock()
+            && !ignored_titles.is_empty()
+        {
+            let title_lower = title.to_lowercase();
+            for pattern in ignored_titles.iter() {
+                let p_low = pattern.trim().to_lowercase();
+                if !p_low.is_empty() && title_lower.contains(&p_low) {
                     return true;
                 }
             }
@@ -381,9 +502,16 @@ mod tests {
             ..Default::default()
         };
         let gate = CaptureGate::from_config(&cfg);
-        assert!(gate.should_skip_capture_with_os_marker(Some("SecretVaultApp"), None, &[], false));
+        assert!(gate.should_skip_capture_with_os_marker(
+            Some("SecretVaultApp"),
+            None,
+            None,
+            &[],
+            false
+        ));
         assert!(gate.should_skip_capture_with_os_marker(
             Some("Notes"),
+            None,
             None,
             &["org.nspasteboard.ConcealedType".to_owned()],
             false
@@ -391,11 +519,13 @@ mod tests {
         assert!(gate.should_skip_capture_with_os_marker(
             Some("Notes"),
             None,
+            None,
             &["de.petermaurer.TransientPasteboardType".to_owned()],
             false
         ));
         assert!(gate.should_skip_capture_with_os_marker(
             Some("Notes"),
+            None,
             None,
             &["x-kde-passwordManagerHint".to_owned()],
             false
@@ -403,12 +533,120 @@ mod tests {
         assert!(gate.should_skip_capture_with_os_marker(
             Some("Editor"),
             None,
+            None,
             &["CF_UNICODETEXT".to_owned()],
             true
         ));
         assert!(!gate.should_skip_capture_with_os_marker(
             Some("Editor"),
             None,
+            None,
+            &["CF_UNICODETEXT".to_owned()],
+            false
+        ));
+    }
+
+    #[test]
+    fn capture_gate_supports_ignore_next_once_and_resume_baseline_sync() {
+        let gate = CaptureGate::from_config(&AppConfig::default());
+        assert!(!gate.is_ignore_next_once_armed());
+        assert!(!gate.take_ignore_next_once());
+
+        gate.ignore_next_once();
+        assert!(gate.is_ignore_next_once_armed());
+        // Consumed exactly once, automatically re-enabling subsequent captures.
+        assert!(gate.take_ignore_next_once());
+        assert!(!gate.is_ignore_next_once_armed());
+        assert!(!gate.take_ignore_next_once());
+
+        let suppressor = SelfWriteSuppressor::new();
+        let epoch_before = gate.resume_baseline_epoch();
+        gate.pause_indefinitely();
+        assert!(gate.is_paused());
+        gate.resume_and_sync(&suppressor);
+        assert!(!gate.is_paused());
+        assert!(gate.resume_baseline_epoch() > epoch_before);
+        if let Some(current_seq) = crate::clipboard_sequence_number() {
+            assert!(suppressor.should_ignore_sequence(Some(current_seq)));
+        }
+    }
+
+    #[test]
+    fn capture_gate_blocks_private_browsers_custom_titles_and_new_secret_formats() {
+        let cfg = AppConfig {
+            ignore_private_browsing: true,
+            ignored_window_titles: vec!["Corp Admin Console".to_owned(), "银行网银".to_owned()],
+            ..Default::default()
+        };
+        let gate = CaptureGate::from_config(&cfg);
+
+        // Private / Incognito browser window titles are blocked when enabled.
+        assert!(gate.should_skip_capture_with_os_marker(
+            Some("msedge"),
+            None,
+            Some("Sign in - [InPrivate] - Microsoft\u{200B} Edge"),
+            &["CF_UNICODETEXT".to_owned()],
+            false
+        ));
+        assert!(gate.should_skip_capture_with_os_marker(
+            Some("chrome"),
+            None,
+            Some("Bitwarden - Extension"),
+            &["CF_UNICODETEXT".to_owned()],
+            false
+        ));
+        // Custom ignored window titles match case-insensitively (ASCII & Unicode).
+        assert!(gate.should_skip_capture_with_os_marker(
+            Some("chrome"),
+            None,
+            Some("Production - corp admin console - Dashboard"),
+            &["CF_UNICODETEXT".to_owned()],
+            false
+        ));
+        assert!(gate.should_skip_capture_with_os_marker(
+            Some("msedge"),
+            None,
+            Some("个人银行网银登录"),
+            &["CF_UNICODETEXT".to_owned()],
+            false
+        ));
+        // Newly added confidential / transient formats are blocked.
+        for fmt in [
+            "net.antelle.keeweb",
+            "Pasteboard generator type",
+            "x.nspasteboard.ModifiedType",
+            "application/x-copyq-secret",
+            "application/x-copyq-hidden",
+            "application/x-gnome-password",
+        ] {
+            assert!(
+                gate.should_skip_capture_with_os_marker(
+                    Some("Notes"),
+                    None,
+                    Some("Notes"),
+                    &[fmt.to_owned()],
+                    false
+                ),
+                "expected confidential format to be skipped: {fmt}"
+            );
+        }
+
+        // Disabling ignore_private_browsing via update_from_config allows normal capture for
+        // private browser titles while still honoring explicit ignored_window_titles.
+        let mut updated = cfg;
+        updated.ignore_private_browsing = false;
+        gate.update_from_config(&updated);
+        assert!(!gate.should_skip_capture_with_os_marker(
+            Some("msedge"),
+            None,
+            Some("Sign in - [InPrivate] - Microsoft Edge"),
+            &["CF_UNICODETEXT".to_owned()],
+            false
+        ));
+        assert!(gate.should_skip_capture_with_os_marker(
+            Some("chrome"),
+            None,
+            Some("Corp Admin Console"),
             &["CF_UNICODETEXT".to_owned()],
             false
         ));

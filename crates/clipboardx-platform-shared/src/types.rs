@@ -15,6 +15,8 @@ pub struct ActiveWindowInfo {
     pub app_name: Option<String>,
     /// Platform-specific application identifier (e.g. Windows exe path, macOS bundle ID, X11 WM_CLASS).
     pub app_id: Option<String>,
+    /// Current foreground window title when available (never logged at info/warn level).
+    pub window_title: Option<String>,
 }
 
 /// Eight-directional resize handle edge for borderless floating windows.
@@ -72,6 +74,7 @@ mod tests {
         let info = ActiveWindowInfo::default();
         assert_eq!(info.app_name, None);
         assert_eq!(info.app_id, None);
+        assert_eq!(info.window_title, None);
 
         let placement = HoverPopupPlacement {
             phys_canvas_w: 360,

@@ -64,6 +64,10 @@ impl SystemBackend for WindowsBackend {
         has_confidential_marker()
     }
 
+    fn is_secure_event_input_enabled() -> bool {
+        false
+    }
+
     fn clipboard_sequence_number() -> Option<u64> {
         // SAFETY: `GetClipboardSequenceNumber` is a lock-free, thread-safe Win32 query.
         // Returns 0 only when the caller lacks `WINSTA_ACCESSCLIPBOARD` access.

@@ -28,7 +28,8 @@ pub use geometry::{
     BASE_DPI, CocoaMultiDisplaySpace, CocoaScreenMetrics, RoundedBox, clamp_origin_in_work_area,
     cocoa_rect_to_top_left, compute_hover_popup_layout, compute_transient_popup_origin,
     intersect_monitor_with_workarea, logical_x100_to_phys, phys_to_logical_x100, point_in_rect,
-    sanitize_backing_scale, select_work_area_for_point, top_left_to_cocoa_origin,
+    rect_covers_display, sanitize_backing_scale, select_work_area_for_point,
+    top_left_to_cocoa_origin,
 };
 pub use keymap::{
     CanonicalKey, HotkeyModifiers, ParsedHotkeySpec, PasteShortcut, is_wayland_env,
@@ -42,10 +43,11 @@ pub use privacy_markers::{
     WIN_FORMAT_CAN_INCLUDE_IN_HISTORY, WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
     WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE, WIN_FORMAT_EXCLUDE_MONITOR,
     WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS, WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS,
-    WindowsPrivacyRuleKind, is_linux_confidential_target_name,
-    is_macos_confidential_pasteboard_type, is_windows_confidential_format_value,
-    is_windows_dword_flag_confidential_format, is_windows_presence_confidential_format,
-    windows_privacy_rule_kind,
+    WindowsPrivacyRuleKind, clipboard_read_backoff_ms_for_app, has_delay_saving_format,
+    is_heavy_deferred_design_format, is_linux_confidential_target_name,
+    is_macos_confidential_pasteboard_type, is_private_browser_window_title,
+    is_windows_confidential_format_value, is_windows_dword_flag_confidential_format,
+    is_windows_presence_confidential_format, windows_privacy_rule_kind,
 };
 pub use single_instance::FileSingleInstanceLock;
 pub use traits::{

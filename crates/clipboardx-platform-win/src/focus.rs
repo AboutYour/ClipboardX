@@ -16,9 +16,14 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Shell::{
+    QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    EnumWindows, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+    SetForegroundWindow, ShowWindow,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -57,6 +62,47 @@ impl FocusBackend for WindowsBackend {
     fn foreground_caret_screen_rect() -> Option<ScreenRect> {
         foreground_caret_screen_rect()
     }
+
+    fn is_fullscreen_app_active() -> bool {
+        is_fullscreen_app_active_impl()
+    }
+}
+
+fn read_window_title(hwnd: HWND) -> Option<String> {
+    const MAX_TITLE_UNITS: usize = 512;
+    // SAFETY: `GetWindowTextLengthW` is a read-only query that does not send `WM_GETTEXT`
+    // across process boundaries, avoiding cross-process deadlocks.
+    let raw_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if raw_len <= 0 {
+        return None;
+    }
+    let cap = (raw_len as usize).min(MAX_TITLE_UNITS) + 1;
+    let mut buf = vec![0u16; cap];
+    // SAFETY: `buf` has space for `cap` UTF-16 code units including the trailing NUL.
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return None;
+    }
+    let title = String::from_utf16_lossy(&buf[..copied as usize]);
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn is_fullscreen_notification_state(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+    state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
+}
+
+fn is_fullscreen_app_active_impl() -> bool {
+    // SAFETY: `SHQueryUserNotificationState` is a read-only Windows Shell query returning
+    // whether a fullscreen D3D app, presentation, or busy fullscreen mode is active.
+    let Ok(state) = (unsafe { SHQueryUserNotificationState() }) else {
+        return false;
+    };
+    is_fullscreen_notification_state(state)
 }
 
 fn active_window_info() -> ActiveWindowInfo {
@@ -66,18 +112,28 @@ fn active_window_info() -> ActiveWindowInfo {
         return ActiveWindowInfo::default();
     }
 
+    let window_title = read_window_title(hwnd);
+
     let mut pid: u32 = 0;
     // SAFETY: `hwnd` is a valid foreground handle and `pid` is a mutable stack u32.
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
     if pid == 0 {
-        return ActiveWindowInfo::default();
+        return ActiveWindowInfo {
+            app_name: None,
+            app_id: None,
+            window_title,
+        };
     }
 
     // SAFETY: Requests read-only limited process information for `pid`.
     let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return ActiveWindowInfo::default();
+        return ActiveWindowInfo {
+            app_name: None,
+            app_id: None,
+            window_title,
+        };
     };
 
     let mut buf = vec![0u16; 512];
@@ -96,7 +152,11 @@ fn active_window_info() -> ActiveWindowInfo {
     let _ = unsafe { CloseHandle(handle) };
 
     if !ok || len == 0 {
-        return ActiveWindowInfo::default();
+        return ActiveWindowInfo {
+            app_name: None,
+            app_id: None,
+            window_title,
+        };
     }
 
     let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
@@ -108,6 +168,7 @@ fn active_window_info() -> ActiveWindowInfo {
     ActiveWindowInfo {
         app_name,
         app_id: Some(exe_path),
+        window_title,
     }
 }
 
@@ -564,5 +625,25 @@ mod tests {
             probe_process_elevation(0),
             TargetElevationProbe::Unavailable
         );
+    }
+
+    #[test]
+    fn fullscreen_notification_state_matches_busy_d3d_and_presentation_only() {
+        use windows::Win32::UI::Shell::{
+            QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_NOT_PRESENT, QUNS_QUIET_TIME,
+        };
+
+        assert!(is_fullscreen_notification_state(QUNS_BUSY));
+        assert!(is_fullscreen_notification_state(
+            QUNS_RUNNING_D3D_FULL_SCREEN
+        ));
+        assert!(is_fullscreen_notification_state(QUNS_PRESENTATION_MODE));
+
+        assert!(!is_fullscreen_notification_state(
+            QUNS_ACCEPTS_NOTIFICATIONS
+        ));
+        assert!(!is_fullscreen_notification_state(QUNS_NOT_PRESENT));
+        assert!(!is_fullscreen_notification_state(QUNS_APP));
+        assert!(!is_fullscreen_notification_state(QUNS_QUIET_TIME));
     }
 }

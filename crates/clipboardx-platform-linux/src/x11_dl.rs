@@ -984,6 +984,44 @@ impl SharedX11Conn {
             .filter(|&pid| pid > 0)
     }
 
+    pub(crate) fn read_window_title(&mut self, win: c_ulong) -> Option<String> {
+        let net_wm_name = self.atom("_NET_WM_NAME");
+        let bytes = self.read_bytes_prop(win, net_wm_name);
+        if !bytes.is_empty() {
+            let text = String::from_utf8_lossy(&bytes);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        let wm_name = self.atom("WM_NAME");
+        let fallback = self.read_bytes_prop(win, wm_name);
+        if !fallback.is_empty() {
+            let text = String::from_utf8_lossy(&fallback);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn window_has_net_wm_state(
+        &mut self,
+        win: c_ulong,
+        state_name: &'static str,
+    ) -> bool {
+        let wm_state = self.atom("_NET_WM_STATE");
+        let target_atom = self.atom(state_name);
+        if wm_state == NONE || target_atom == NONE {
+            return false;
+        }
+        let target_u64 = ulong_to_u64(target_atom);
+        self.read_u64_prop(win, wm_state, XA_ATOM)
+            .into_iter()
+            .any(|atom| atom == target_u64)
+    }
+
     pub(crate) fn window_rect(&self, win: c_ulong) -> Option<ScreenRect> {
         let mut geom_root: c_ulong = 0;
         let mut x: c_int = 0;

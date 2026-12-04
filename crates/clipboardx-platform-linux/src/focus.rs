@@ -14,7 +14,7 @@ mod imp {
     use std::collections::BTreeSet;
 
     use clipboardx_model::{ForegroundWindowToken, PlatformError};
-    use clipboardx_platform_shared::{ActiveWindowInfo, parse_wm_class_bytes};
+    use clipboardx_platform_shared::{ActiveWindowInfo, parse_wm_class_bytes, rect_covers_display};
 
     use crate::x11_dl::{XA_WINDOW, u64_to_ulong, ulong_to_usize, usize_to_ulong, with_x11};
 
@@ -41,7 +41,12 @@ mod imp {
                 .or_else(|| proc_name.clone())
                 .or(instance.clone());
             let app_id = instance.or(proc_name);
-            ActiveWindowInfo { app_name, app_id }
+            let window_title = conn.read_window_title(win);
+            ActiveWindowInfo {
+                app_name,
+                app_id,
+                window_title,
+            }
         })
         .unwrap_or_default()
     }
@@ -125,6 +130,33 @@ mod imp {
         })
         .unwrap_or_default()
     }
+
+    pub(super) fn is_fullscreen_app_active() -> bool {
+        with_x11(|conn| {
+            let Some(win) = conn.active_window() else {
+                return false;
+            };
+            if conn.window_pid(win) == Some(std::process::id()) {
+                return false;
+            }
+            if conn.window_has_net_wm_state(win, "_NET_WM_STATE_FULLSCREEN") {
+                return true;
+            }
+            let Some(win_rect) = conn.window_rect(win) else {
+                return false;
+            };
+            if let Some(monitors) = conn.query_xrandr_monitors() {
+                return monitors
+                    .into_iter()
+                    .any(|mon| rect_covers_display(win_rect, mon, 2));
+            }
+            if let Some((w, h)) = conn.default_screen_dimensions() {
+                return rect_covers_display(win_rect, (0, 0, w, h), 2);
+            }
+            false
+        })
+        .unwrap_or(false)
+    }
 }
 
 impl FocusBackend for LinuxBackend {
@@ -202,5 +234,16 @@ impl FocusBackend for LinuxBackend {
 
     fn foreground_caret_screen_rect() -> Option<ScreenRect> {
         None
+    }
+
+    fn is_fullscreen_app_active() -> bool {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            imp::is_fullscreen_app_active()
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            false
+        }
     }
 }

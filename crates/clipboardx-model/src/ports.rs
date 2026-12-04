@@ -44,6 +44,12 @@ pub trait PlatformBridge: Send + Sync {
         false
     }
 
+    /// Returns `true` when OS-level Secure Event Input is currently active (e.g. macOS password
+    /// fields or terminal Secure Keyboard Entry blocking synthetic input).
+    fn is_secure_event_input_enabled(&self) -> bool {
+        false
+    }
+
     /// Returns the currently focused external application's executable or display name when known.
     fn foreground_app_name(&self) -> Option<String> {
         None

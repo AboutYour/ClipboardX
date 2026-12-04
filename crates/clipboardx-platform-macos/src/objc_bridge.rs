@@ -14,6 +14,8 @@ pub(crate) const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
 pub(crate) const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 pub(crate) const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 pub(crate) const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+pub(crate) const K_AX_VALUE_TYPE_CGPOINT: u32 = 1;
+pub(crate) const K_AX_VALUE_TYPE_CGSIZE: u32 = 2;
 pub(crate) const K_AX_VALUE_TYPE_CGRECT: u32 = 3;
 pub(crate) const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
 pub(crate) const K_SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
@@ -52,6 +54,11 @@ unsafe extern "C" {}
 #[cfg_attr(target_vendor = "apple", link(name = "Foundation", kind = "framework"))]
 unsafe extern "C" {}
 
+#[cfg_attr(target_vendor = "apple", link(name = "Carbon", kind = "framework"))]
+unsafe extern "C" {
+    pub(crate) fn IsSecureEventInputEnabled() -> u8;
+}
+
 #[cfg_attr(
     target_vendor = "apple",
     link(name = "ApplicationServices", kind = "framework")
@@ -59,6 +66,7 @@ unsafe extern "C" {}
 unsafe extern "C" {
     pub(crate) fn AXIsProcessTrusted() -> bool;
     pub(crate) fn AXUIElementCreateSystemWide() -> *mut c_void;
+    pub(crate) fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
     pub(crate) fn AXUIElementCopyAttributeValue(
         element: *mut c_void,
         attribute: *const c_void,
@@ -84,6 +92,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub(crate) fn CFRelease(cf: *const c_void);
     pub(crate) fn CFGetTypeID(cf: *const c_void) -> usize;
+    pub(crate) fn CFBooleanGetTypeID() -> usize;
+    pub(crate) fn CFBooleanGetValue(boolean: *const c_void) -> bool;
     pub(crate) fn CFStringGetTypeID() -> usize;
     pub(crate) fn CFStringGetLength(the_string: *const c_void) -> isize;
     pub(crate) fn CFStringGetCString(

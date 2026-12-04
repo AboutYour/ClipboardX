@@ -51,7 +51,13 @@ impl DesktopPlatformBridge {
     }
 
     fn simulate_paste_with_shortcut(&self, shortcut: PasteShortcut) -> Result<(), PlatformError> {
+        if self.is_secure_event_input_enabled() {
+            return Err(PlatformError::SecureInputBlocked);
+        }
         let caps = self.capabilities();
+        if !caps.accessibility_granted {
+            return Err(PlatformError::AccessibilityPermissionDenied);
+        }
         if !caps.auto_paste {
             return Err(auto_paste_unavailable_error(&caps));
         }
@@ -93,7 +99,21 @@ fn restore_and_paste_with(
     poll_interval: Duration,
     settle_delay: Duration,
 ) -> Result<(), PlatformError> {
+    if platform.is_secure_event_input_enabled() {
+        tracing::warn!(
+            target_token = target.0,
+            "OS Secure Event Input is enabled; aborting simulated paste"
+        );
+        return Err(PlatformError::SecureInputBlocked);
+    }
     let caps = platform.capabilities();
+    if !caps.accessibility_granted {
+        tracing::warn!(
+            target_token = target.0,
+            "OS Accessibility permission denied; aborting simulated paste"
+        );
+        return Err(PlatformError::AccessibilityPermissionDenied);
+    }
     if !caps.auto_paste {
         return Err(auto_paste_unavailable_error(&caps));
     }
@@ -163,10 +183,8 @@ pub fn restore_and_verify_foreground(
 fn auto_paste_unavailable_error(caps: &PlatformCapabilities) -> PlatformError {
     if caps.is_restricted_wayland() {
         PlatformError::Unsupported("Wayland session blocks synthetic input".to_owned())
-    } else if caps.requires_accessibility_permission() {
-        PlatformError::Unsupported(
-            "macOS Accessibility permission required for synthetic input".to_owned(),
-        )
+    } else if caps.requires_accessibility_permission() || !caps.accessibility_granted {
+        PlatformError::AccessibilityPermissionDenied
     } else {
         PlatformError::Unsupported("synthetic input unavailable in current session".to_owned())
     }
@@ -201,6 +219,10 @@ impl PlatformBridge for DesktopPlatformBridge {
         crate::is_foreground_target_elevated(token)
     }
 
+    fn is_secure_event_input_enabled(&self) -> bool {
+        crate::is_secure_event_input_enabled()
+    }
+
     fn foreground_app_name(&self) -> Option<String> {
         let info = crate::foreground_window_info();
         info.app_name.or(info.app_id)
@@ -215,7 +237,13 @@ impl PlatformBridge for DesktopPlatformBridge {
     }
 
     fn simulate_key_tap(&self, key: SimulatedKey) -> Result<(), PlatformError> {
+        if self.is_secure_event_input_enabled() {
+            return Err(PlatformError::SecureInputBlocked);
+        }
         let caps = self.capabilities();
+        if !caps.accessibility_granted {
+            return Err(PlatformError::AccessibilityPermissionDenied);
+        }
         if !caps.auto_paste {
             return Err(auto_paste_unavailable_error(&caps));
         }
@@ -251,6 +279,7 @@ mod tests {
         caps: PlatformCapabilities,
         foreground_checks: Mutex<VecDeque<bool>>,
         target_elevated: bool,
+        secure_input_enabled: bool,
         foreground_app: Option<String>,
         paste_calls: AtomicUsize,
         ctrl_shift_paste_calls: AtomicUsize,
@@ -262,6 +291,7 @@ mod tests {
                 caps,
                 foreground_checks: Mutex::new(checks.into_iter().collect()),
                 target_elevated: false,
+                secure_input_enabled: false,
                 foreground_app: None,
                 paste_calls: AtomicUsize::new(0),
                 ctrl_shift_paste_calls: AtomicUsize::new(0),
@@ -270,6 +300,11 @@ mod tests {
 
         fn with_elevated_target(mut self, elevated: bool) -> Self {
             self.target_elevated = elevated;
+            self
+        }
+
+        fn with_secure_input(mut self, enabled: bool) -> Self {
+            self.secure_input_enabled = enabled;
             self
         }
 
@@ -312,6 +347,9 @@ mod tests {
         }
         fn is_foreground_target_elevated(&self, _: ForegroundWindowToken) -> bool {
             self.target_elevated
+        }
+        fn is_secure_event_input_enabled(&self) -> bool {
+            self.secure_input_enabled
         }
         fn foreground_app_name(&self) -> Option<String> {
             self.foreground_app.clone()
@@ -487,5 +525,34 @@ mod tests {
         );
         assert_eq!(mac_kitty.paste_call_count(), 1);
         assert_eq!(mac_kitty.ctrl_shift_paste_call_count(), 0);
+    }
+
+    #[test]
+    fn restore_and_paste_blocks_secure_input_and_missing_accessibility_permission() {
+        let secure_input = MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true])
+            .with_secure_input(true);
+        let err_secure = restore_and_paste_with(
+            &secure_input,
+            ForegroundWindowToken(88),
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            Duration::from_millis(0),
+        );
+        assert!(matches!(err_secure, Err(PlatformError::SecureInputBlocked)));
+        assert_eq!(secure_input.paste_call_count(), 0);
+
+        let no_ax = MockBridge::new(PlatformCapabilities::macos_cocoa(false), [true, true]);
+        let err_ax = restore_and_paste_with(
+            &no_ax,
+            ForegroundWindowToken(89),
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            Duration::from_millis(0),
+        );
+        assert!(matches!(
+            err_ax,
+            Err(PlatformError::AccessibilityPermissionDenied)
+        ));
+        assert_eq!(no_ax.paste_call_count(), 0);
     }
 }

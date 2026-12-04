@@ -69,6 +69,12 @@ pub enum PlatformError {
     #[error("target window is elevated (UAC); copied to clipboard without simulated paste")]
     ElevatedTargetBlocked,
 
+    #[error("macOS Secure Event Input is active; copied to clipboard without simulated paste")]
+    SecureInputBlocked,
+
+    #[error("OS Accessibility permission denied; copied to clipboard without simulated paste")]
+    AccessibilityPermissionDenied,
+
     #[error("operation unsupported in current desktop session: {0}")]
     Unsupported(String),
 }

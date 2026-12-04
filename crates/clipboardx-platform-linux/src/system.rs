@@ -300,6 +300,10 @@ impl SystemBackend for LinuxBackend {
         }
     }
 
+    fn is_secure_event_input_enabled() -> bool {
+        false
+    }
+
     fn clipboard_sequence_number() -> Option<u64> {
         None
     }
