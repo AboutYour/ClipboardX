@@ -5,13 +5,16 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use clipboardx_model::{ForegroundWindowToken, PlatformError};
 use clipboardx_platform_shared::{ActiveWindowInfo, FocusBackend, ScreenRect, WindowRole};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
@@ -20,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR};
 
 use crate::WindowsBackend;
-use crate::window::{WINDOW_ROLES, is_substantial_visible_hwnd};
+use crate::window::{WINDOW_ROLES, is_substantial_visible_hwnd, register_main_hwnd};
 
 impl FocusBackend for WindowsBackend {
     fn query_active_window_info() -> ActiveWindowInfo {
@@ -37,6 +40,10 @@ impl FocusBackend for WindowsBackend {
 
     fn is_foreground_window(token: ForegroundWindowToken) -> bool {
         is_foreground_hwnd(token)
+    }
+
+    fn is_foreground_target_elevated(token: ForegroundWindowToken) -> bool {
+        is_foreground_hwnd_elevated(token)
     }
 
     fn is_own_process_foreground() -> bool {
@@ -144,6 +151,167 @@ fn is_foreground_hwnd(token: ForegroundWindowToken) -> bool {
     !fg.0.is_null() && (fg.0 as isize) == token.0
 }
 
+/// RAII ownership guard closing a Win32 `HANDLE` unconditionally on scope exit.
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    fn from_raw(handle: HANDLE) -> Option<Self> {
+        if handle.0.is_null() {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    fn as_raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0` is a valid Win32 handle uniquely owned by `OwnedHandle`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE(std::ptr::null_mut());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetElevationProbe {
+    Elevated,
+    NotElevated,
+    AccessDenied,
+    Unavailable,
+}
+
+/// Pure UIPI decision rule combining the current process elevation state with the target probe.
+///
+/// Returns `true` only when the current process is confirmed unprivileged (`Some(false)`) and
+/// the target window either has an elevated UAC token (`Elevated`) or belongs to a higher-integrity
+/// / PPL process that denied limited token inspection (`AccessDenied`).
+const fn should_block_for_uac_elevation(
+    self_elevated: Option<bool>,
+    target_probe: TargetElevationProbe,
+) -> bool {
+    match self_elevated {
+        Some(false) => matches!(
+            target_probe,
+            TargetElevationProbe::Elevated | TargetElevationProbe::AccessDenied
+        ),
+        Some(true) | None => false,
+    }
+}
+
+fn query_token_elevation(token_handle: HANDLE) -> Option<bool> {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned_len: u32 = 0;
+    let buf_len = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+    // SAFETY: `token_handle` is an open `TOKEN_QUERY` handle; `elevation` is a writable stack
+    // `TOKEN_ELEVATION` whose exact byte size is passed in `buf_len`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token_handle,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            buf_len,
+            &mut returned_len,
+        )
+        .is_ok()
+    };
+    if ok && (returned_len as usize) >= std::mem::size_of::<TOKEN_ELEVATION>() {
+        Some(elevation.TokenIsElevated != 0)
+    } else {
+        None
+    }
+}
+
+fn current_process_is_elevated() -> Option<bool> {
+    static SELF_ELEVATED: OnceLock<Option<bool>> = OnceLock::new();
+    *SELF_ELEVATED.get_or_init(|| {
+        let mut raw_token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle (never closed);
+        // on success `raw_token` is an owned token handle immediately wrapped in `OwnedHandle`.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token).is_err() } {
+            return None;
+        }
+        let token = OwnedHandle::from_raw(raw_token)?;
+        query_token_elevation(token.as_raw())
+    })
+}
+
+fn probe_process_elevation(pid: u32) -> TargetElevationProbe {
+    if pid == 0 {
+        return TargetElevationProbe::Unavailable;
+    }
+
+    // SAFETY: Requests read-only limited process access for `pid`; handle is closed via `OwnedHandle`.
+    let proc_handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => match OwnedHandle::from_raw(h) {
+            Some(owned) => owned,
+            None => return TargetElevationProbe::Unavailable,
+        },
+        Err(err) => {
+            return if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                TargetElevationProbe::AccessDenied
+            } else {
+                TargetElevationProbe::Unavailable
+            };
+        }
+    };
+
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `proc_handle` is a live process handle opened with `PROCESS_QUERY_LIMITED_INFORMATION`;
+    // on success `raw_token` is owned and unconditionally closed via `OwnedHandle`.
+    if let Err(err) = unsafe { OpenProcessToken(proc_handle.as_raw(), TOKEN_QUERY, &mut raw_token) }
+    {
+        return if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+            TargetElevationProbe::AccessDenied
+        } else {
+            TargetElevationProbe::Unavailable
+        };
+    }
+
+    let Some(token) = OwnedHandle::from_raw(raw_token) else {
+        return TargetElevationProbe::Unavailable;
+    };
+    match query_token_elevation(token.as_raw()) {
+        Some(true) => TargetElevationProbe::Elevated,
+        Some(false) => TargetElevationProbe::NotElevated,
+        None => TargetElevationProbe::Unavailable,
+    }
+}
+
+fn is_foreground_hwnd_elevated(token: ForegroundWindowToken) -> bool {
+    if token.0 == 0 {
+        return false;
+    }
+    let hwnd = HWND(token.0 as *mut core::ffi::c_void);
+    // SAFETY: `IsWindow` and `GetWindowThreadProcessId` are read-only Win32 queries on `hwnd`.
+    let pid = unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+
+    let self_elevated = current_process_is_elevated();
+    if self_elevated != Some(false) {
+        return false;
+    }
+
+    let target_probe = probe_process_elevation(pid);
+    should_block_for_uac_elevation(self_elevated, target_probe)
+}
+
 pub(crate) fn is_own_process_foreground() -> bool {
     // SAFETY: `GetForegroundWindow` and `GetWindowThreadProcessId` are read-only Win32 queries.
     unsafe {
@@ -166,7 +334,7 @@ pub(crate) fn is_own_process_foreground() -> bool {
             && !WINDOW_ROLES.is_reserved_for_other_role(raw, WindowRole::Main)
             && is_substantial_visible_hwnd(hwnd).is_some()
         {
-            WINDOW_ROLES.register(WindowRole::Main, raw);
+            register_main_hwnd(raw);
         }
         is_own
     }
@@ -338,5 +506,63 @@ mod tests {
             ForegroundWindowToken(-1)
         ));
         assert!(WindowsBackend::restore_foreground_window(ForegroundWindowToken(0)).is_err());
+        assert!(!WindowsBackend::is_foreground_target_elevated(
+            ForegroundWindowToken(0)
+        ));
+        assert!(!WindowsBackend::is_foreground_target_elevated(
+            ForegroundWindowToken(-1)
+        ));
+    }
+
+    #[test]
+    fn uac_elevation_decision_matrix_blocks_only_higher_privilege_targets() {
+        // Unprivileged ClipboardX -> elevated or access-denied higher-integrity target must block.
+        assert!(should_block_for_uac_elevation(
+            Some(false),
+            TargetElevationProbe::Elevated
+        ));
+        assert!(should_block_for_uac_elevation(
+            Some(false),
+            TargetElevationProbe::AccessDenied
+        ));
+        // Same-privilege normal process or unavailable probe must never be false-positived.
+        assert!(!should_block_for_uac_elevation(
+            Some(false),
+            TargetElevationProbe::NotElevated
+        ));
+        assert!(!should_block_for_uac_elevation(
+            Some(false),
+            TargetElevationProbe::Unavailable
+        ));
+        // Already-elevated ClipboardX can inject into elevated targets without UIPI block.
+        assert!(!should_block_for_uac_elevation(
+            Some(true),
+            TargetElevationProbe::Elevated
+        ));
+        assert!(!should_block_for_uac_elevation(
+            Some(true),
+            TargetElevationProbe::AccessDenied
+        ));
+        // Unknown self elevation fails open rather than blocking all normal pastes.
+        assert!(!should_block_for_uac_elevation(
+            None,
+            TargetElevationProbe::Elevated
+        ));
+    }
+
+    #[test]
+    fn self_process_token_elevation_probe_succeeds_without_false_access_denied() {
+        let self_elevated = current_process_is_elevated();
+        assert!(self_elevated.is_some());
+        let expected_probe = if self_elevated == Some(true) {
+            TargetElevationProbe::Elevated
+        } else {
+            TargetElevationProbe::NotElevated
+        };
+        assert_eq!(probe_process_elevation(std::process::id()), expected_probe);
+        assert_eq!(
+            probe_process_elevation(0),
+            TargetElevationProbe::Unavailable
+        );
     }
 }

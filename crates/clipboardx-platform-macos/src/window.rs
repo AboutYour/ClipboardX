@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clipboardx_platform_shared::{
     DisplayBackend, FocusBackend, HoverPopupPlacement, ScreenPoint, ScreenRect, WindowBackend,
@@ -16,13 +17,15 @@ use crate::display::{cocoa_frame_to_phys_rect, phys_rect_to_cocoa_frame};
 use crate::objc_bridge::{
     AutoreleasePool, NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL,
     NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES,
-    NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY, ensure_accessory_activation_policy,
-    msg_bool0, msg_ptr0, msg_ptr1_usize, msg_rect0, msg_usize0, msg_void_set_frame, msg_void1_bool,
-    msg_void1_isize, msg_void1_ptr, msg_void1_usize, sel, shared_application,
+    NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY, NS_WINDOW_SHARING_NONE,
+    NS_WINDOW_SHARING_READ_ONLY, ensure_accessory_activation_policy, msg_bool0, msg_ptr0,
+    msg_ptr1_usize, msg_rect0, msg_usize0, msg_void_set_frame, msg_void1_bool, msg_void1_isize,
+    msg_void1_ptr, msg_void1_usize, sel, shared_application,
 };
 
 static WINDOW_ROLES: WindowRoleRegistry = WindowRoleRegistry::new();
 static HOVER_CARD_RECT_PHYS: Mutex<Option<ScreenRect>> = Mutex::new(None);
+static DESIRED_CAPTURE_PROTECTION: AtomicBool = AtomicBool::new(false);
 
 const MULTI_SPACE_AUXILIARY_BEHAVIOR: usize = NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
     | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY;
@@ -46,6 +49,29 @@ unsafe fn is_nswindow_live(ptr: *mut c_void) -> bool {
     }
 }
 
+const fn sharing_type_for_capture_protection(enabled: bool) -> usize {
+    if enabled {
+        NS_WINDOW_SHARING_NONE
+    } else {
+        NS_WINDOW_SHARING_READ_ONLY
+    }
+}
+
+unsafe fn apply_sharing_type_to_nswindow(win: *mut c_void, enabled: bool) {
+    if win.is_null() {
+        return;
+    }
+    // SAFETY: Caller verified `win` is a live `NSWindow*`; `setSharingType:` accepts
+    // `NSWindowSharingType` (`NSUInteger`: `0` = `NSWindowSharingNone`, `1` = `NSWindowSharingReadOnly`).
+    unsafe {
+        msg_void1_usize(
+            win,
+            sel(c"setSharingType:"),
+            sharing_type_for_capture_protection(enabled),
+        );
+    }
+}
+
 unsafe fn register_role_window(role: WindowRole, win: *mut c_void) {
     if win.is_null() {
         return;
@@ -57,6 +83,12 @@ unsafe fn register_role_window(role: WindowRole, win: *mut c_void) {
         });
     } else {
         WINDOW_ROLES.register(role, win as usize);
+        if role == WindowRole::Main && DESIRED_CAPTURE_PROTECTION.load(Ordering::Acquire) {
+            // SAFETY: `win` is a newly registered live main `NSWindow*`.
+            unsafe {
+                apply_sharing_type_to_nswindow(win, true);
+            }
+        }
     }
 }
 
@@ -197,6 +229,25 @@ impl WindowBackend for MacOsBackend {
                     MULTI_SPACE_AUXILIARY_BEHAVIOR,
                 );
             }
+        }
+    }
+
+    fn set_own_window_capture_protection(enabled: bool) -> bool {
+        DESIRED_CAPTURE_PROTECTION.store(enabled, Ordering::Release);
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Applies `NSWindow.setSharingType:` to the registered main window (falling back
+        // to `[NSApp mainWindow]` when available).
+        unsafe {
+            let target = resolve_role_window(WindowRole::Main).or_else(|| {
+                let app = shared_application();
+                let main_win = msg_ptr0(app, sel(c"mainWindow"));
+                (!main_win.is_null()).then_some(main_win)
+            });
+            let Some(win) = target else {
+                return false;
+            };
+            apply_sharing_type_to_nswindow(win, enabled);
+            true
         }
     }
 
@@ -522,5 +573,22 @@ impl WindowBackend for MacOsBackend {
             let rect = window_visual_rect_phys(win);
             Some(point_in_rect(rect, cx, cy))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_protection_maps_to_nswindow_sharing_types() {
+        assert_eq!(
+            sharing_type_for_capture_protection(true),
+            NS_WINDOW_SHARING_NONE
+        );
+        assert_eq!(
+            sharing_type_for_capture_protection(false),
+            NS_WINDOW_SHARING_READ_ONLY
+        );
     }
 }

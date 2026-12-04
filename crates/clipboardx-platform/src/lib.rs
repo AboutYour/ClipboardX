@@ -164,6 +164,12 @@ pub fn is_foreground_window(token: ForegroundWindowToken) -> bool {
     ActiveBackend::is_foreground_window(token)
 }
 
+/// Returns `true` when `token` belongs to a higher-privilege (UAC-elevated) process
+/// that blocks synthetic input from this unprivileged process.
+pub fn is_foreground_target_elevated(token: ForegroundWindowToken) -> bool {
+    ActiveBackend::is_foreground_target_elevated(token)
+}
+
 /// Returns `true` when the currently focused OS foreground window belongs to this process.
 pub fn is_own_process_foreground() -> bool {
     ActiveBackend::is_own_process_foreground()
@@ -302,6 +308,12 @@ pub fn reset_transient_popup_hwnd() {
 /// Updates the always-on-top z-order of the main floating window without stealing focus.
 pub fn set_own_window_topmost(topmost: bool) {
     ActiveBackend::set_own_window_topmost(topmost);
+}
+
+/// Enables or disables OS-level screen-capture / screen-sharing exclusion on the main window.
+/// Returns `true` when applied to a live native window, or `false` when unsupported or unavailable.
+pub fn set_own_window_capture_protection(enabled: bool) -> bool {
+    ActiveBackend::set_own_window_capture_protection(enabled)
 }
 
 /// Raises the main floating window to the visual front and requests foreground activation.
@@ -555,20 +567,36 @@ mod tests {
             assert_eq!(caps.session, clipboardx_model::DisplaySession::WindowsWin32);
             assert!(caps.auto_paste);
             assert!(caps.foreground_window_capture);
+            assert!(caps.capture_protection_supported);
+            assert!(caps.strict_os_foreground_focus);
+            assert!(!caps.remember_window_on_launch);
+            assert!(!caps.primary_modifier_is_command);
             assert!(clipboard_sequence_number().is_some());
+            assert!(!is_foreground_target_elevated(ForegroundWindowToken(0)));
         }
 
         #[cfg(target_os = "macos")]
         {
             assert_eq!(caps.session, clipboardx_model::DisplaySession::MacOsCocoa);
             assert!(caps.foreground_window_capture);
+            assert!(caps.capture_protection_supported);
+            assert!(!caps.strict_os_foreground_focus);
+            assert!(caps.remember_window_on_launch);
+            assert!(caps.primary_modifier_is_command);
             assert!(clipboard_sequence_number().is_some());
+            assert!(!is_foreground_target_elevated(ForegroundWindowToken(0)));
         }
 
         #[cfg(target_os = "linux")]
         {
             assert_eq!(caps.os_kind(), clipboardx_model::OsKind::Linux);
+            assert!(!caps.capture_protection_supported);
+            assert!(!caps.strict_os_foreground_focus);
+            assert!(!caps.remember_window_on_launch);
+            assert!(!caps.primary_modifier_is_command);
             assert_eq!(clipboard_sequence_number(), None);
+            assert!(!is_foreground_target_elevated(ForegroundWindowToken(0)));
+            assert!(!set_own_window_capture_protection(true));
         }
     }
 

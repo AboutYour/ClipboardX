@@ -38,6 +38,12 @@ pub trait PlatformBridge: Send + Sync {
     /// Verifies whether `token` is genuinely the currently focused external OS window.
     fn is_foreground_window(&self, token: ForegroundWindowToken) -> bool;
 
+    /// Returns `true` when `token` belongs to a higher-privilege (UAC-elevated) process
+    /// that prevents synthetic input from this unprivileged process.
+    fn is_foreground_target_elevated(&self, _token: ForegroundWindowToken) -> bool {
+        false
+    }
+
     /// Simulates the platform paste shortcut (Ctrl+V / Cmd+V).
     fn simulate_paste(&self) -> Result<(), PlatformError>;
 

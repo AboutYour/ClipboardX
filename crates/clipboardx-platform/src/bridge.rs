@@ -36,23 +36,33 @@ impl DesktopPlatformBridge {
     }
 
     /// Restores focus to `target`, verifies that `target` genuinely became the active foreground
-    /// window (when supported by `capabilities().foreground_window_capture`), and only then
-    /// dispatches the native paste shortcut. Aborts safely with a warning if the user switched to
-    /// a different window mid-flight so clipboard contents never land in the wrong target.
+    /// window (when supported by `capabilities().foreground_window_capture`), aborts safely when
+    /// `target` belongs to a higher-privilege UAC-elevated process, and only then dispatches the
+    /// native paste shortcut.
     pub fn restore_and_paste(&self, target: ForegroundWindowToken) -> Result<(), PlatformError> {
-        let caps = self.capabilities();
-        if !caps.auto_paste {
-            return Err(auto_paste_unavailable_error(&caps));
-        }
-        restore_and_verify_foreground(
+        restore_and_paste_with(
             self,
             target,
             FOCUS_VERIFY_MAX_WAIT,
             FOCUS_VERIFY_POLL_INTERVAL,
             FOCUS_SETTLE_DELAY,
-        )?;
-        self.simulate_paste()
+        )
     }
+}
+
+fn restore_and_paste_with(
+    platform: &dyn PlatformBridge,
+    target: ForegroundWindowToken,
+    max_wait: Duration,
+    poll_interval: Duration,
+    settle_delay: Duration,
+) -> Result<(), PlatformError> {
+    let caps = platform.capabilities();
+    if !caps.auto_paste {
+        return Err(auto_paste_unavailable_error(&caps));
+    }
+    restore_and_verify_foreground(platform, target, max_wait, poll_interval, settle_delay)?;
+    platform.simulate_paste()
 }
 
 /// Restores focus to `target` and verifies that `target` is genuinely the active OS foreground
@@ -103,6 +113,14 @@ pub fn restore_and_verify_foreground(
         thread::sleep(settle_delay);
     }
 
+    if platform.is_foreground_target_elevated(target) {
+        tracing::warn!(
+            target_token = target.0,
+            "target foreground window is elevated (UAC); aborting simulated input"
+        );
+        return Err(PlatformError::ElevatedTargetBlocked);
+    }
+
     Ok(())
 }
 
@@ -141,6 +159,10 @@ impl PlatformBridge for DesktopPlatformBridge {
 
     fn is_foreground_window(&self, token: ForegroundWindowToken) -> bool {
         crate::is_foreground_window(token)
+    }
+
+    fn is_foreground_target_elevated(&self, token: ForegroundWindowToken) -> bool {
+        crate::is_foreground_target_elevated(token)
     }
 
     fn simulate_paste(&self) -> Result<(), PlatformError> {
@@ -191,6 +213,7 @@ impl PlatformBridge for DesktopPlatformBridge {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use clipboardx_model::ClipboardWatchMode;
 
@@ -199,6 +222,8 @@ mod tests {
     struct MockBridge {
         caps: PlatformCapabilities,
         foreground_checks: Mutex<VecDeque<bool>>,
+        target_elevated: bool,
+        paste_calls: AtomicUsize,
     }
 
     impl MockBridge {
@@ -206,7 +231,18 @@ mod tests {
             Self {
                 caps,
                 foreground_checks: Mutex::new(checks.into_iter().collect()),
+                target_elevated: false,
+                paste_calls: AtomicUsize::new(0),
             }
+        }
+
+        fn with_elevated_target(mut self, elevated: bool) -> Self {
+            self.target_elevated = elevated;
+            self
+        }
+
+        fn paste_call_count(&self) -> usize {
+            self.paste_calls.load(Ordering::Acquire)
         }
     }
 
@@ -233,7 +269,11 @@ mod tests {
                 .and_then(|mut q| q.pop_front())
                 .unwrap_or(false)
         }
+        fn is_foreground_target_elevated(&self, _: ForegroundWindowToken) -> bool {
+            self.target_elevated
+        }
         fn simulate_paste(&self) -> Result<(), PlatformError> {
+            self.paste_calls.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
         fn simulate_key_tap(&self, _: SimulatedKey) -> Result<(), PlatformError> {
@@ -304,5 +344,36 @@ mod tests {
             Duration::from_millis(0),
         );
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn restore_and_paste_blocks_elevated_uac_target_without_simulating_paste() {
+        let elevated = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true])
+            .with_elevated_target(true);
+        let err = restore_and_paste_with(
+            &elevated,
+            ForegroundWindowToken(77),
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            Duration::from_millis(0),
+        );
+        assert!(matches!(err, Err(PlatformError::ElevatedTargetBlocked)));
+        assert_eq!(elevated.paste_call_count(), 0);
+        assert_eq!(
+            PlatformError::ElevatedTargetBlocked.to_string(),
+            "target window is elevated (UAC); copied to clipboard without simulated paste"
+        );
+
+        let normal = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true])
+            .with_elevated_target(false);
+        let ok = restore_and_paste_with(
+            &normal,
+            ForegroundWindowToken(78),
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            Duration::from_millis(0),
+        );
+        assert!(ok.is_ok());
+        assert_eq!(normal.paste_call_count(), 1);
     }
 }

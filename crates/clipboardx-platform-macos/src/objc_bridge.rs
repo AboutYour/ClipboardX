@@ -27,6 +27,8 @@ pub(crate) const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: usize = 1 
 pub(crate) const NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
 pub(crate) const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
 pub(crate) const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: isize = 1;
+pub(crate) const NS_WINDOW_SHARING_NONE: usize = 0;
+pub(crate) const NS_WINDOW_SHARING_READ_ONLY: usize = 1;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]

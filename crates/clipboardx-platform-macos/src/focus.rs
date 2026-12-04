@@ -94,6 +94,10 @@ impl FocusBackend for MacOsBackend {
         frontmost_application_pid() == Some(target_pid)
     }
 
+    fn is_foreground_target_elevated(_token: ForegroundWindowToken) -> bool {
+        false
+    }
+
     fn is_own_process_foreground() -> bool {
         let self_pid = std::process::id() as i32;
         frontmost_application_pid() == Some(self_pid)

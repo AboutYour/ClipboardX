@@ -197,6 +197,18 @@ pub struct PlatformCapabilities {
     pub atomic_window_transition: bool,
     /// Whether bold UI text should prefer `SEMIBOLD` weight (Windows DirectWrite `NotoSansSC-VF` compensation = `true`, others = `false`).
     pub prefer_semibold_for_ui_bold: bool,
+    /// Whether the OS supports excluding our own window from screen capture / screen sharing
+    /// (Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `NSWindowSharingNone` = `true`, Linux = `false`).
+    pub capture_protection_supported: bool,
+    /// Whether panel focus tracking relies strictly on OS foreground window identity without
+    /// merging toolkit window activation flags (Windows = `true`, macOS/Linux = `false`).
+    pub strict_os_foreground_focus: bool,
+    /// Whether the main native window handle should be remembered immediately on launch
+    /// (macOS Cocoa panel tracking = `true`, Windows/Linux = `false`).
+    pub remember_window_on_launch: bool,
+    /// Whether the platform's primary shortcut modifier key is Command (`Cmd`) rather than Control (`Ctrl`)
+    /// (macOS = `true`, Windows/Linux = `false`).
+    pub primary_modifier_is_command: bool,
     /// Credential storage policy for database master keys and trusted-device vault caching.
     pub secret_store_policy: SecretStorePolicy,
 }
@@ -221,6 +233,10 @@ impl PlatformCapabilities {
             toolkit_window_move_for_stickers: false,
             atomic_window_transition: true,
             prefer_semibold_for_ui_bold: true,
+            capture_protection_supported: true,
+            strict_os_foreground_focus: true,
+            remember_window_on_launch: false,
+            primary_modifier_is_command: false,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -244,6 +260,10 @@ impl PlatformCapabilities {
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
             prefer_semibold_for_ui_bold: false,
+            capture_protection_supported: true,
+            strict_os_foreground_focus: false,
+            remember_window_on_launch: true,
+            primary_modifier_is_command: true,
             secret_store_policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
         }
     }
@@ -267,6 +287,10 @@ impl PlatformCapabilities {
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
             prefer_semibold_for_ui_bold: false,
+            capture_protection_supported: false,
+            strict_os_foreground_focus: false,
+            remember_window_on_launch: false,
+            primary_modifier_is_command: false,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -297,6 +321,10 @@ impl PlatformCapabilities {
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
             prefer_semibold_for_ui_bold: false,
+            capture_protection_supported: false,
+            strict_os_foreground_focus: false,
+            remember_window_on_launch: false,
+            primary_modifier_is_command: false,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -439,6 +467,10 @@ mod tests {
         assert!(!caps.toolkit_window_move_for_stickers);
         assert!(caps.atomic_window_transition);
         assert!(caps.prefer_semibold_for_ui_bold);
+        assert!(caps.capture_protection_supported);
+        assert!(caps.strict_os_foreground_focus);
+        assert!(!caps.remember_window_on_launch);
+        assert!(!caps.primary_modifier_is_command);
         assert_eq!(caps.secret_store_policy, SecretStorePolicy::OsKeyring);
         assert!(caps.supports_trusted_vault_keyring());
         assert!(!caps.is_restricted_wayland());
@@ -460,6 +492,10 @@ mod tests {
         assert!(untrusted.toolkit_window_move_for_stickers);
         assert!(!untrusted.atomic_window_transition);
         assert!(!untrusted.prefer_semibold_for_ui_bold);
+        assert!(untrusted.capture_protection_supported);
+        assert!(!untrusted.strict_os_foreground_focus);
+        assert!(untrusted.remember_window_on_launch);
+        assert!(untrusted.primary_modifier_is_command);
         assert_eq!(
             untrusted.secret_store_policy,
             SecretStorePolicy::LocalProtectedFileWithKeyringMigration
@@ -488,6 +524,11 @@ mod tests {
         assert!(x11.global_hotkey_supported);
         assert!(x11.native_drag_out);
         assert!(x11.absolute_screen_coords);
+        assert!(!x11.prefer_semibold_for_ui_bold);
+        assert!(!x11.capture_protection_supported);
+        assert!(!x11.strict_os_foreground_focus);
+        assert!(!x11.remember_window_on_launch);
+        assert!(!x11.primary_modifier_is_command);
         assert_eq!(x11.secret_store_policy, SecretStorePolicy::OsKeyring);
         assert!(x11.supports_trusted_vault_keyring());
         assert!(!x11.is_restricted_wayland());
@@ -507,6 +548,10 @@ mod tests {
         assert!(xwayland.native_drag_out);
         assert!(xwayland.absolute_screen_coords);
         assert!(xwayland.confidential_marker_probe);
+        assert!(!xwayland.capture_protection_supported);
+        assert!(!xwayland.strict_os_foreground_focus);
+        assert!(!xwayland.remember_window_on_launch);
+        assert!(!xwayland.primary_modifier_is_command);
 
         let pure_wayland =
             PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable);
@@ -517,6 +562,10 @@ mod tests {
         assert!(!pure_wayland.native_drag_out);
         assert!(!pure_wayland.absolute_screen_coords);
         assert!(!pure_wayland.confidential_marker_probe);
+        assert!(!pure_wayland.capture_protection_supported);
+        assert!(!pure_wayland.strict_os_foreground_focus);
+        assert!(!pure_wayland.remember_window_on_launch);
+        assert!(!pure_wayland.primary_modifier_is_command);
 
         // If a Wayland compositor eventually supports auto-paste, restricted flag clears.
         let mut capable_wayland = pure_wayland

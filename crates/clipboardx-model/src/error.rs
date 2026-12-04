@@ -66,6 +66,9 @@ pub enum PlatformError {
     #[error("input simulation failed: {0}")]
     InputSimulation(String),
 
+    #[error("target window is elevated (UAC); copied to clipboard without simulated paste")]
+    ElevatedTargetBlocked,
+
     #[error("operation unsupported in current desktop session: {0}")]
     Unsupported(String),
 }

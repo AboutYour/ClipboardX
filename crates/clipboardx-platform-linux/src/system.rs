@@ -408,3 +408,32 @@ impl SystemBackend for LinuxBackend {
         open_directory_with_xdg(dir)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use clipboardx_model::ForegroundWindowToken;
+    use clipboardx_platform_shared::{FocusBackend, WindowBackend};
+
+    use super::*;
+
+    #[test]
+    fn linux_capabilities_and_degraded_probes_match_semantic_contract() {
+        for caps in [
+            classify_linux_capabilities(false, false, true, true, true),
+            classify_linux_capabilities(true, true, true, false, true),
+            classify_linux_capabilities(true, false, false, false, false),
+        ] {
+            assert!(!caps.capture_protection_supported);
+            assert!(!caps.strict_os_foreground_focus);
+            assert!(!caps.remember_window_on_launch);
+            assert!(!caps.primary_modifier_is_command);
+            assert!(!caps.prefer_semibold_for_ui_bold);
+        }
+
+        assert!(!LinuxBackend::is_foreground_target_elevated(
+            ForegroundWindowToken(1)
+        ));
+        assert!(!LinuxBackend::set_own_window_capture_protection(true));
+        assert!(!LinuxBackend::set_own_window_capture_protection(false));
+    }
+}

@@ -174,6 +174,10 @@ impl FocusBackend for LinuxBackend {
         }
     }
 
+    fn is_foreground_target_elevated(_token: ForegroundWindowToken) -> bool {
+        false
+    }
+
     fn is_own_process_foreground() -> bool {
         #[cfg(all(unix, not(target_os = "macos")))]
         {

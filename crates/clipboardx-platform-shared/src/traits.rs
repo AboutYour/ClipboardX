@@ -74,6 +74,10 @@ pub trait FocusBackend {
     /// Verifies whether `token` is genuinely the current OS foreground window prior to pasting.
     fn is_foreground_window(token: ForegroundWindowToken) -> bool;
 
+    /// Returns `true` when `token` belongs to a higher-privilege (UAC-elevated) process
+    /// than the current process, meaning OS UIPI will drop synthetic input injection.
+    fn is_foreground_target_elevated(token: ForegroundWindowToken) -> bool;
+
     /// Returns `true` when the currently focused OS foreground window belongs to this process.
     fn is_own_process_foreground() -> bool;
 
@@ -134,6 +138,11 @@ pub trait WindowBackend {
 
     /// Updates the always-on-top z-order of the main floating window without stealing focus.
     fn set_own_window_topmost(topmost: bool);
+
+    /// Enables or disables OS-level screen-capture / screen-sharing exclusion on the main window
+    /// (Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `NSWindowSharingNone`).
+    /// Returns `true` when applied to a live native window, or `false` when unsupported or unavailable.
+    fn set_own_window_capture_protection(enabled: bool) -> bool;
 
     /// Raises the main floating window to the visual front and requests foreground activation.
     fn bring_own_window_to_front(keep_topmost: bool);
@@ -288,6 +297,7 @@ pub fn assert_platform_backend_contract<T: PlatformBackend>() {
     let _: fn() -> Option<ForegroundWindowToken> = T::capture_foreground_window;
     let _: fn(ForegroundWindowToken) -> Result<(), PlatformError> = T::restore_foreground_window;
     let _: fn(ForegroundWindowToken) -> bool = T::is_foreground_window;
+    let _: fn(ForegroundWindowToken) -> bool = T::is_foreground_target_elevated;
     let _: fn() -> bool = T::is_own_process_foreground;
     let _: fn() -> Vec<String> = T::list_running_desktop_apps;
     let _: fn() -> Option<ScreenRect> = T::foreground_caret_screen_rect;
@@ -310,6 +320,7 @@ pub fn assert_platform_backend_contract<T: PlatformBackend>() {
     let _: fn() = T::register_tray_popup_hwnd;
     let _: fn() = T::reset_transient_popup_hwnd;
     let _: fn(bool) = T::set_own_window_topmost;
+    let _: fn(bool) -> bool = T::set_own_window_capture_protection;
     let _: fn(bool) = T::bring_own_window_to_front;
     let _: fn(i32, i32) = T::configure_custom_shadow_window;
     let _: fn(i32, i32, i32, i32, i32) = T::configure_transient_popup_window;
@@ -403,6 +414,9 @@ mod tests {
         fn is_foreground_window(_token: ForegroundWindowToken) -> bool {
             false
         }
+        fn is_foreground_target_elevated(_token: ForegroundWindowToken) -> bool {
+            false
+        }
         fn is_own_process_foreground() -> bool {
             false
         }
@@ -449,6 +463,9 @@ mod tests {
         fn register_tray_popup_hwnd() {}
         fn reset_transient_popup_hwnd() {}
         fn set_own_window_topmost(_topmost: bool) {}
+        fn set_own_window_capture_protection(_enabled: bool) -> bool {
+            false
+        }
         fn bring_own_window_to_front(_keep_topmost: bool) {}
         fn configure_custom_shadow_window(_phys_shadow_margin: i32, _phys_corner_radius: i32) {}
         fn configure_transient_popup_window(

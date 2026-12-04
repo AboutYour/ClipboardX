@@ -446,6 +446,11 @@ impl WindowBackend for LinuxBackend {
         }
     }
 
+    fn set_own_window_capture_protection(enabled: bool) -> bool {
+        let _ = enabled;
+        false
+    }
+
     fn bring_own_window_to_front(keep_topmost: bool) {
         #[cfg(all(unix, not(target_os = "macos")))]
         imp::bring_own_window_to_front(keep_topmost);

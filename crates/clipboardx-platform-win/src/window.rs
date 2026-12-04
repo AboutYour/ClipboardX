@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Ordering};
 
 use clipboardx_platform_shared::{
     BASE_DPI, HoverPopupPlacement, RoundedBox, ScreenPoint, ScreenRect, WindowBackend,
@@ -31,7 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO,
     PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCHITTEST,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCHITTEST,
     WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
 };
@@ -60,6 +61,7 @@ static SHADOW_MARGIN_LOGICAL_X100: AtomicI32 = AtomicI32::new(-1);
 static CORNER_RADIUS_LOGICAL_X100: AtomicI32 = AtomicI32::new(-1);
 static SHADOW_MARGIN_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
 static CORNER_RADIUS_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
+static DESIRED_CAPTURE_PROTECTION: AtomicBool = AtomicBool::new(false);
 
 impl WindowBackend for WindowsBackend {
     fn remember_own_window_hwnd() {
@@ -88,6 +90,10 @@ impl WindowBackend for WindowsBackend {
 
     fn set_own_window_topmost(topmost: bool) {
         set_own_window_topmost(topmost);
+    }
+
+    fn set_own_window_capture_protection(enabled: bool) -> bool {
+        set_own_window_capture_protection(enabled)
     }
 
     fn bring_own_window_to_front(keep_topmost: bool) {
@@ -317,6 +323,37 @@ fn is_layered_window(hwnd: HWND) -> bool {
     unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize) != 0 }
 }
 
+const fn display_affinity_for_capture_protection(enabled: bool) -> WINDOW_DISPLAY_AFFINITY {
+    if enabled {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    }
+}
+
+fn apply_capture_protection_to_hwnd(hwnd: HWND, enabled: bool) -> bool {
+    let affinity = display_affinity_for_capture_protection(enabled);
+    // SAFETY: `hwnd` is a live top-level window belonging to the current process;
+    // `SetWindowDisplayAffinity` atomically updates OS screen-capture exclusion.
+    unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() }
+}
+
+pub(crate) fn register_main_hwnd(raw: usize) {
+    WINDOW_ROLES.register(WindowRole::Main, raw);
+    if DESIRED_CAPTURE_PROTECTION.load(Ordering::Acquire) {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        let _ = apply_capture_protection_to_hwnd(hwnd, true);
+    }
+}
+
+fn set_own_window_capture_protection(enabled: bool) -> bool {
+    DESIRED_CAPTURE_PROTECTION.store(enabled, Ordering::Release);
+    let Some(hwnd) = resolve_own_hwnd() else {
+        return false;
+    };
+    apply_capture_protection_to_hwnd(hwnd, enabled)
+}
+
 pub(crate) fn reset_own_window_hwnd() {
     transition::hide_freeze_curtain();
     WINDOW_ROLES.unregister(WindowRole::Main);
@@ -351,7 +388,7 @@ fn remember_own_window_hwnd() {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 if pid == self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
-                    WINDOW_ROLES.register(WindowRole::Main, raw);
+                    register_main_hwnd(raw);
                     return;
                 }
             }
@@ -403,7 +440,7 @@ fn remember_own_window_hwnd() {
         )
     };
     if finder.best_hwnd != 0 {
-        WINDOW_ROLES.register(WindowRole::Main, finder.best_hwnd);
+        register_main_hwnd(finder.best_hwnd);
     }
 }
 
@@ -1454,5 +1491,22 @@ mod tests {
         assert!(!point_inside_preview_card_rect(&rect, 110, 260));
         // Exterior corner pixel outside the 14px corner arc passes through.
         assert!(!point_inside_preview_card_rect(&rect, 120, 210));
+    }
+
+    #[test]
+    fn capture_protection_maps_affinity_and_remembers_desired_state_without_window() {
+        assert_eq!(
+            display_affinity_for_capture_protection(true),
+            WDA_EXCLUDEFROMCAPTURE
+        );
+        assert_eq!(display_affinity_for_capture_protection(false), WDA_NONE);
+
+        // In headless unit tests without a GUI HWND, setting protection remembers desired state
+        // cleanly and returns `false` without panicking.
+        reset_own_window_hwnd();
+        assert!(!WindowsBackend::set_own_window_capture_protection(true));
+        assert!(DESIRED_CAPTURE_PROTECTION.load(Ordering::Acquire));
+        assert!(!WindowsBackend::set_own_window_capture_protection(false));
+        assert!(!DESIRED_CAPTURE_PROTECTION.load(Ordering::Acquire));
     }
 }
