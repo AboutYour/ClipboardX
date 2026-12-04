@@ -18,12 +18,15 @@ pub mod semantic;
 pub mod service;
 pub mod vault_service;
 
-pub use archive::{CbxArchive, CbxExportStats, CbxImportStats};
+pub use archive::{CbxArchive, CbxExportStats, CbxImportStats, sanitize_config_for_archive};
 pub use clipboardx_storage::detect_default_ditto_db_path;
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use config::ConfigStore;
 pub use ditto::{DittoImportStats, import_ditto_database};
 pub use paths::AppPaths;
 pub use search::SearchContext;
-pub use service::ClipboardService;
+pub use service::{
+    ClipboardService, is_high_confidence_secret_text, matches_any_ignore_regex,
+    sanitize_preview_text,
+};
 pub use vault_service::VaultService;

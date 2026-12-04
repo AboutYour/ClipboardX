@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use clipboardx_model::{ClipboardPayload, StorageError};
 use image::ImageFormat;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, Row};
+use rusqlite::{Connection, OpenFlags, Row, params};
 
 /// Auto-detects the default `Ditto.db` path on Windows (standard installer, LocalAppData,
 /// and Microsoft Store MSIX package sandbox). Returns `None` on non-Windows or if absent.
@@ -77,15 +77,28 @@ pub struct DittoDatabaseExport {
     pub skipped_unsupported: usize,
 }
 
+/// Item yielded sequentially by [`stream_ditto_database`] (all groups first, then each clip).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DittoStreamItem {
+    Group(DittoGroup),
+    Clip(DittoClip),
+}
+
 /// Opens a Ditto SQLite database strictly in read-only mode (never mutating the source file)
-/// and extracts groups, text/rich-text, PNG/CF_DIB images, file drops, sticky/pinned status,
-/// and quick-paste aliases.
-pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageError> {
+/// and streams groups first, then each clipboard item by querying `Data` per `lParentID` on
+/// demand so multi-gigabyte `Ditto.db` files never load the full `Data` table into memory.
+/// Returns the number of skipped unsupported rows.
+pub fn stream_ditto_database<F, E>(path: &Path, mut on_item: F) -> Result<usize, E>
+where
+    F: FnMut(DittoStreamItem) -> Result<(), E>,
+    E: From<StorageError>,
+{
     if !path.is_file() {
         return Err(StorageError::NotFound(format!(
             "Ditto database file not found: {}",
             path.display()
-        )));
+        ))
+        .into());
     }
 
     let conn = Connection::open_with_flags(
@@ -101,7 +114,8 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
         return Err(StorageError::Database(
             "selected file is not a valid Ditto SQLite database (missing Main/Data tables)"
                 .to_owned(),
-        ));
+        )
+        .into());
     }
 
     let sel_text = col_or_default(&main_cols, "mText", "''");
@@ -115,34 +129,7 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
     let sel_sticky_order = col_or_default(&main_cols, "stickyClipOrder", "0.0");
     let sel_sticky_group_order = col_or_default(&main_cols, "stickyClipGroupOrder", "0.0");
 
-    // 1. Load all format payloads from `Data` grouped by `lParentID`.
-    let mut format_map: HashMap<i64, Vec<(String, Vec<u8>)>> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT lParentID, strClipBoardFormat, ooData FROM Data")
-            .map_err(|err| StorageError::Database(format!("query Ditto Data failed: {err}")))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let parent_id = row_i64(row, 0, -1);
-                let fmt_name = row_string(row, 1);
-                let bytes = row_blob(row, 2);
-                Ok((parent_id, fmt_name, bytes))
-            })
-            .map_err(|err| StorageError::Database(format!("read Ditto Data rows failed: {err}")))?;
-
-        for row in rows {
-            let (parent_id, fmt_name, bytes) =
-                row.map_err(|err| StorageError::Database(err.to_string()))?;
-            if parent_id >= 0 && !bytes.is_empty() {
-                format_map
-                    .entry(parent_id)
-                    .or_default()
-                    .push((fmt_name, bytes));
-            }
-        }
-    }
-
-    // 2. Load `Main` rows and split into groups vs. clipboard clips.
+    // 1. Read lightweight `Main` metadata rows first without touching any `Data` blobs.
     let main_sql = format!(
         "SELECT lID, {sel_text}, {sel_date}, {sel_last_paste}, {sel_parent},
                 {sel_is_group}, {sel_dont_del}, {sel_quick_paste},
@@ -151,59 +138,88 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
          ORDER BY lID ASC"
     );
 
-    let mut export = DittoDatabaseExport::default();
-    let mut stmt = conn
-        .prepare(&main_sql)
-        .map_err(|err| StorageError::Database(format!("query Ditto Main failed: {err}")))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(RawDittoMainRow {
-                id: row_i64(row, 0, 0),
-                text: row_string(row, 1),
-                date_raw: row_i64(row, 2, 0),
-                last_paste_raw: row_i64(row, 3, 0),
-                parent_id: row_i64(row, 4, -1),
-                is_group: row_i64(row, 5, 0) != 0,
-                dont_auto_delete: row_i64(row, 6, 0),
-                quick_paste: row_string(row, 7),
-                sticky_pos: row_f64(row, 8, 0.0),
-                sticky_order: row_f64(row, 9, 0.0),
-                sticky_group_order: row_f64(row, 10, 0.0),
+    let mut clip_rows = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(&main_sql)
+            .map_err(|err| StorageError::Database(format!("query Ditto Main failed: {err}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RawDittoMainRow {
+                    id: row_i64(row, 0, 0),
+                    text: row_string(row, 1),
+                    date_raw: row_i64(row, 2, 0),
+                    last_paste_raw: row_i64(row, 3, 0),
+                    parent_id: row_i64(row, 4, -1),
+                    is_group: row_i64(row, 5, 0) != 0,
+                    dont_auto_delete: row_i64(row, 6, 0),
+                    quick_paste: row_string(row, 7),
+                    sticky_pos: row_f64(row, 8, 0.0),
+                    sticky_order: row_f64(row, 9, 0.0),
+                    sticky_group_order: row_f64(row, 10, 0.0),
+                })
             })
-        })
-        .map_err(|err| StorageError::Database(format!("read Ditto Main rows failed: {err}")))?;
+            .map_err(|err| StorageError::Database(format!("read Ditto Main rows failed: {err}")))?;
 
-    for row in rows {
-        let r = row.map_err(|err| StorageError::Database(err.to_string()))?;
+        for row in rows {
+            let r = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            if r.is_group {
+                let name = r.text.trim();
+                if !name.is_empty() {
+                    let created_at_ms = normalize_ditto_timestamp_ms(r.date_raw);
+                    on_item(DittoStreamItem::Group(DittoGroup {
+                        id: r.id,
+                        name: name.to_owned(),
+                        created_at_ms,
+                    }))?;
+                }
+            } else {
+                clip_rows.push(r);
+            }
+        }
+    }
+
+    // 2. Stream `Data` payloads per `lID` one clip at a time to keep peak memory bounded.
+    let mut data_stmt = conn
+        .prepare("SELECT strClipBoardFormat, ooData FROM Data WHERE lParentID = ?1")
+        .map_err(|err| StorageError::Database(format!("query Ditto Data failed: {err}")))?;
+
+    let mut skipped_unsupported = 0usize;
+    for r in clip_rows {
+        let mut formats: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let rows = data_stmt
+                .query_map(params![r.id], |row| {
+                    Ok((row_string(row, 0), row_blob(row, 1)))
+                })
+                .map_err(|err| {
+                    StorageError::Database(format!("read Ditto Data rows failed: {err}"))
+                })?;
+            for row in rows {
+                let (fmt_name, bytes) =
+                    row.map_err(|err| StorageError::Database(err.to_string()))?;
+                if !bytes.is_empty() {
+                    formats.push((fmt_name, bytes));
+                }
+            }
+        }
+
+        let Some(payload) = decode_ditto_payload(&formats, &r.text) else {
+            skipped_unsupported += 1;
+            continue;
+        };
+        drop(formats);
+
         let created_at_ms = normalize_ditto_timestamp_ms(r.date_raw);
         let pasted_at_ms = normalize_ditto_timestamp_ms(r.last_paste_raw);
         let updated_at_ms = created_at_ms.max(pasted_at_ms);
-
-        if r.is_group {
-            let name = r.text.trim();
-            if !name.is_empty() {
-                export.groups.push(DittoGroup {
-                    id: r.id,
-                    name: name.to_owned(),
-                    created_at_ms,
-                });
-            }
-            continue;
-        }
-
-        let formats = format_map.remove(&r.id).unwrap_or_default();
-        let Some(payload) = decode_ditto_payload(&formats, &r.text) else {
-            export.skipped_unsupported += 1;
-            continue;
-        };
-
         let is_favorite = r.sticky_pos > 0.0
             || r.sticky_order > 0.0
             || r.sticky_group_order > 0.0
             || r.dont_auto_delete > 0;
         let parent_group_id = (r.parent_id > 0).then_some(r.parent_id);
 
-        export.clips.push(DittoClip {
+        on_item(DittoStreamItem::Clip(DittoClip {
             id: r.id,
             parent_group_id,
             alias: r.quick_paste.trim().to_owned(),
@@ -211,9 +227,25 @@ pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageEr
             created_at_ms,
             updated_at_ms,
             payload,
-        });
+        }))?;
     }
 
+    Ok(skipped_unsupported)
+}
+
+/// Opens a Ditto SQLite database strictly in read-only mode (never mutating the source file)
+/// and extracts groups, text/rich-text, PNG/CF_DIB images, file drops, sticky/pinned status,
+/// and quick-paste aliases.
+pub fn read_ditto_database(path: &Path) -> Result<DittoDatabaseExport, StorageError> {
+    let mut export = DittoDatabaseExport::default();
+    let skipped = stream_ditto_database(path, |item| {
+        match item {
+            DittoStreamItem::Group(group) => export.groups.push(group),
+            DittoStreamItem::Clip(clip) => export.clips.push(clip),
+        }
+        Ok::<(), StorageError>(())
+    })?;
+    export.skipped_unsupported = skipped;
     Ok(export)
 }
 
@@ -537,4 +569,93 @@ pub fn convert_dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     img.write_to(&mut Cursor::new(&mut png_out), ImageFormat::Png)
         .ok()?;
     Some((png_out, width, height))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn stream_ditto_database_emits_groups_first_then_streams_clips_per_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx_ditto_stream_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir)?;
+        let db_path = dir.join("Ditto.db");
+
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE Main (
+                    lID INTEGER PRIMARY KEY,
+                    lDate INTEGER,
+                    mText TEXT,
+                    bIsGroup INTEGER,
+                    lParentID INTEGER,
+                    QuickPasteText TEXT
+                );
+                CREATE TABLE Data (
+                    lID INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lParentID INTEGER,
+                    strClipBoardFormat TEXT,
+                    ooData BLOB
+                );",
+            )?;
+            // Insert a clip with a smaller lID than a later group to verify groups are still emitted first.
+            conn.execute(
+                "INSERT INTO Main (lID, lDate, mText, bIsGroup, lParentID, QuickPasteText)
+                 VALUES (1, 1730000010, 'fallback text', 0, 50, 'a1')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO Main (lID, lDate, mText, bIsGroup, lParentID, QuickPasteText)
+                 VALUES (2, 1730000020, '', 0, -1, '')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO Data (lParentID, strClipBoardFormat, ooData)
+                 VALUES (2, 'UNSUPPORTED_CUSTOM_FMT', X'01020304')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO Main (lID, lDate, mText, bIsGroup, lParentID, QuickPasteText)
+                 VALUES (50, 1730000000, 'Work Group', 1, -1, '')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO Main (lID, lDate, mText, bIsGroup, lParentID, QuickPasteText)
+                 VALUES (100, 1730000030, 'clip 100', 0, 50, 'a2')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO Data (lParentID, strClipBoardFormat, ooData)
+                 VALUES (100, 'CF_TEXT', ?1)",
+                params![b"streamed payload 100\0".as_slice()],
+            )?;
+        }
+
+        let mut seen_events = Vec::new();
+        let skipped = stream_ditto_database(&db_path, |item| {
+            match item {
+                DittoStreamItem::Group(g) => seen_events.push(format!("G:{}:{}", g.id, g.name)),
+                DittoStreamItem::Clip(c) => seen_events.push(format!("C:{}", c.id)),
+            }
+            Ok::<(), StorageError>(())
+        })?;
+
+        assert_eq!(skipped, 1);
+        assert_eq!(
+            seen_events,
+            vec!["G:50:Work Group", "C:1", "C:100"],
+            "all groups must be emitted before streamed clips in ascending lID order"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
 }

@@ -6,7 +6,24 @@ use clipboardx_model::{ClipKind, ClipSummary, FilterTab, SmartSubtype};
 use clipboardx_storage::SearchCandidate;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+
+/// Maximum UTF-8 byte length permitted for user-supplied `/regex/` search patterns.
+pub const MAX_REGEX_PATTERN_BYTES: usize = 512;
+const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+/// Maximum number of highlight ranges emitted for a single text entry to prevent UI layout stalls.
+pub const MAX_HIGHLIGHT_RANGES: usize = 256;
+
+fn compile_safe_regex(pattern: &str) -> Option<Regex> {
+    if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+        return None;
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(MAX_REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
+}
 
 /// Runtime ranking context for hybrid frecency + foreground-app contextual search fusion.
 #[derive(Debug, Clone, Copy, Default)]
@@ -124,10 +141,7 @@ pub fn filter_and_rank_candidates_with_context(
     parsed: &ParsedQuery,
     ctx: SearchContext<'_>,
 ) -> Vec<ClipSummary> {
-    let regex = parsed
-        .regex_pattern
-        .as_deref()
-        .and_then(|pat| Regex::new(pat).ok());
+    let regex = parsed.regex_pattern.as_deref().and_then(compile_safe_regex);
     if parsed.regex_pattern.is_some() && regex.is_none() {
         return Vec::new();
     }
@@ -443,7 +457,8 @@ fn compute_active_app_boost(
 }
 
 /// Computes strictly ordered, non-overlapping UTF-8 byte ranges in `text` matching `raw_query`
-/// (supports `/regex/` and multi-token case-insensitive free text) for UI highlight spans.
+/// (supports `/regex/` and multi-token case-insensitive free text) for UI highlight spans,
+/// capped at [`MAX_HIGHLIGHT_RANGES`] to avoid layout stalls on massive repetitive inputs.
 pub fn highlight_match_ranges(text: &str, raw_query: &str) -> Vec<Range<usize>> {
     if text.is_empty() || raw_query.trim().is_empty() {
         return Vec::new();
@@ -452,14 +467,17 @@ pub fn highlight_match_ranges(text: &str, raw_query: &str) -> Vec<Range<usize>> 
     let mut raw_ranges = Vec::new();
 
     if let Some(pat) = &parsed.regex_pattern {
-        if let Ok(re) = Regex::new(pat) {
+        if let Some(re) = compile_safe_regex(pat) {
             for mat in re.find_iter(text) {
                 if mat.start() < mat.end() {
                     raw_ranges.push(mat.start()..mat.end());
+                    if raw_ranges.len() >= MAX_HIGHLIGHT_RANGES {
+                        break;
+                    }
                 }
             }
         }
-        return merge_ranges(raw_ranges);
+        return merge_ranges(raw_ranges, MAX_HIGHLIGHT_RANGES);
     }
 
     let tokens: Vec<&str> = parsed
@@ -471,64 +489,109 @@ pub fn highlight_match_ranges(text: &str, raw_query: &str) -> Vec<Range<usize>> 
         return Vec::new();
     }
 
-    let char_offsets: Vec<(usize, char)> = text.char_indices().collect();
-    let lower_chars: Vec<char> = char_offsets
-        .iter()
-        .map(|(_, c)| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
-
     for tok in tokens {
-        let needle: Vec<char> = tok
-            .chars()
-            .map(|c| c.to_lowercase().next().unwrap_or(c))
-            .collect();
-        let n_len = needle.len();
-        if n_len == 0 || n_len > lower_chars.len() {
-            continue;
+        if raw_ranges.len() >= MAX_HIGHLIGHT_RANGES {
+            break;
         }
-        let mut idx = 0;
-        while idx + n_len <= lower_chars.len() {
-            if lower_chars[idx..idx + n_len] == needle[..] {
-                let byte_start = char_offsets[idx].0;
-                let byte_end = if idx + n_len < char_offsets.len() {
-                    char_offsets[idx + n_len].0
-                } else {
-                    text.len()
-                };
-                if byte_start < byte_end {
-                    raw_ranges.push(byte_start..byte_end);
-                }
-                idx += n_len;
-            } else {
-                idx += 1;
-            }
-        }
+        collect_case_insensitive_ranges(text, tok, MAX_HIGHLIGHT_RANGES, &mut raw_ranges);
     }
 
-    merge_ranges(raw_ranges)
+    merge_ranges(raw_ranges, MAX_HIGHLIGHT_RANGES)
 }
 
-fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    if ranges.is_empty() {
-        return ranges;
+fn merge_ranges(mut ranges: Vec<Range<usize>>, max_ranges: usize) -> Vec<Range<usize>> {
+    if ranges.is_empty() || max_ranges == 0 {
+        return Vec::new();
     }
     ranges.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len().min(max_ranges));
     for r in ranges {
         if let Some(last) = merged.last_mut()
             && r.start <= last.end
         {
             last.end = last.end.max(r.end);
         } else {
+            if merged.len() >= max_ranges {
+                break;
+            }
             merged.push(r);
         }
     }
     merged
 }
 
+/// Checks whether `slice` starts with a case-insensitive match for `needle_lower_chars`,
+/// returning the matched UTF-8 byte length on success without allocating any full-text buffers.
+fn match_case_insensitive_prefix(slice: &str, needle_lower_chars: &[char]) -> Option<usize> {
+    let mut matched = 0usize;
+    for (byte_idx, ch) in slice.char_indices() {
+        for lower_ch in ch.to_lowercase() {
+            if matched >= needle_lower_chars.len() || lower_ch != needle_lower_chars[matched] {
+                return None;
+            }
+            matched += 1;
+        }
+        if matched == needle_lower_chars.len() {
+            return Some(byte_idx + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// Streaming single-pass case-insensitive first-match scanner (zero full-text `Vec<char>` allocation).
+fn find_first_case_insensitive_range(haystack: &str, needle: &str) -> Option<Range<usize>> {
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    let first_needle = *needle_chars.first()?;
+
+    for (byte_start, ch) in haystack.char_indices() {
+        if ch.to_lowercase().next() != Some(first_needle) {
+            continue;
+        }
+        if let Some(byte_len) =
+            match_case_insensitive_prefix(&haystack[byte_start..], &needle_chars)
+            && byte_len > 0
+        {
+            return Some(byte_start..byte_start + byte_len);
+        }
+    }
+    None
+}
+
+/// Streaming case-insensitive range collector capped at `max_total` total ranges.
+fn collect_case_insensitive_ranges(
+    haystack: &str,
+    needle: &str,
+    max_total: usize,
+    out: &mut Vec<Range<usize>>,
+) {
+    if out.len() >= max_total {
+        return;
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    let Some(&first_needle) = needle_chars.first() else {
+        return;
+    };
+
+    let mut pos = 0usize;
+    while pos < haystack.len() && out.len() < max_total {
+        let mut iter = haystack[pos..].char_indices();
+        let Some((_, ch)) = iter.next() else {
+            break;
+        };
+        if ch.to_lowercase().next() == Some(first_needle)
+            && let Some(byte_len) = match_case_insensitive_prefix(&haystack[pos..], &needle_chars)
+            && byte_len > 0
+        {
+            out.push(pos..pos + byte_len);
+            pos += byte_len;
+            continue;
+        }
+        pos += ch.len_utf8();
+    }
+}
+
 fn find_case_insensitive_snippet(haystack: &str, needle_lower: &str) -> Option<String> {
-    let ranges = highlight_match_ranges(haystack, needle_lower);
-    let first = ranges.first()?;
+    let first = find_first_case_insensitive_range(haystack, needle_lower)?;
     Some(extract_byte_window_snippet(
         haystack,
         first.start,
@@ -542,12 +605,12 @@ fn extract_byte_window_snippet(text: &str, match_start: usize, match_end: usize)
         .rev()
         .take(24)
         .collect::<Vec<_>>();
-    let prefix_truncated = text[..match_start].chars().count() > 24;
+    let prefix_truncated = text[..match_start].chars().rev().nth(24).is_some();
     let prefix: String = before.into_iter().rev().collect();
 
     let matched = &text[match_start..match_end];
     let after: String = text[match_end..].chars().take(36).collect();
-    let suffix_truncated = text[match_end..].chars().count() > 36;
+    let suffix_truncated = text[match_end..].chars().nth(36).is_some();
 
     let mut out = String::new();
     if prefix_truncated {
@@ -696,5 +759,57 @@ mod tests {
         assert_eq!(&text[ranges[0].clone()], "Rust");
         assert_eq!(&text[ranges[1].clone()], "剪贴");
         assert_eq!(&text[ranges[2].clone()], "RUST");
+    }
+
+    #[test]
+    fn regex_length_and_size_limits_block_dos_patterns() {
+        let long_a = "a".repeat(MAX_REGEX_PATTERN_BYTES + 64);
+        let cand = sample_candidate(1, &long_a, &long_a, "");
+
+        // 1. Pattern exceeding 512 bytes must be rejected even though the text contains >512 'a's.
+        let over_limit_raw = "a".repeat(MAX_REGEX_PATTERN_BYTES + 1);
+        let over_limit_pat = format!("/{over_limit_raw}/");
+        assert!(compile_safe_regex(&over_limit_raw).is_none());
+        assert!(
+            filter_and_rank_candidates(vec![cand.clone()], &parse_query(&over_limit_pat))
+                .is_empty()
+        );
+        assert!(highlight_match_ranges(&long_a, &over_limit_pat).is_empty());
+
+        // 2. Massive repetition exceeding RegexBuilder size_limit(256 KiB) must be rejected safely.
+        assert!(compile_safe_regex("a{100000}").is_none());
+        let huge_repeat_pat = "/a{100000}/";
+        assert!(
+            filter_and_rank_candidates(vec![cand.clone()], &parse_query(huge_repeat_pat))
+                .is_empty()
+        );
+        assert!(highlight_match_ranges(&long_a, huge_repeat_pat).is_empty());
+
+        // 3. Valid bounded regex still matches as expected.
+        let valid = filter_and_rank_candidates(vec![cand], &parse_query("/a{4}/"));
+        assert_eq!(valid.len(), 1);
+    }
+
+    #[test]
+    fn streaming_snippet_and_highlight_cap_bound_repetitive_matches() {
+        let repeated = "ab ".repeat(1_000);
+        let text_ranges = highlight_match_ranges(&repeated, "ab");
+        assert_eq!(text_ranges.len(), MAX_HIGHLIGHT_RANGES);
+        for pair in text_ranges.windows(2) {
+            assert!(pair[0].end <= pair[1].start);
+        }
+        for r in &text_ranges {
+            assert!(repeated.is_char_boundary(r.start));
+            assert!(repeated.is_char_boundary(r.end));
+            assert_eq!(&repeated[r.clone()], "ab");
+        }
+
+        let regex_ranges = highlight_match_ranges(&repeated, "/ab/");
+        assert_eq!(regex_ranges.len(), MAX_HIGHLIGHT_RANGES);
+
+        // Streaming snippet scanner locates Unicode case-insensitive match deep in text.
+        let deep_unicode = format!("{}Привет Мир trailing text", "x".repeat(400));
+        let snippet = find_case_insensitive_snippet(&deep_unicode, "привет");
+        assert!(snippet.as_deref().is_some_and(|s| s.contains("Привет")));
     }
 }

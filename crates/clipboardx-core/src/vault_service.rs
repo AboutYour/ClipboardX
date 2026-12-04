@@ -44,6 +44,10 @@ impl VaultService {
         self.store.shrink_memory();
     }
 
+    pub fn checkpoint_wal_passive(&self) {
+        self.store.checkpoint_wal_passive();
+    }
+
     /// Attempts silent unlock when policy is `TrustedDeviceNoPrompt`.
     /// Returns `Ok(true)` if unlocked or newly initialized silently, `Ok(false)` if a passphrase is required.
     pub fn try_unlock_trusted(&self, policy: VaultUnlockPolicy) -> Result<bool, ClipboardXError> {

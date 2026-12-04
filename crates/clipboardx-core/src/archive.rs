@@ -9,7 +9,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use clipboardx_model::{
-    ArchiveError, ClipItem, ClipboardXError, Group, GroupId, VaultEntry, VaultEntryDraft,
+    AppConfig, ArchiveError, ClipItem, ClipboardXError, Group, GroupId, VaultEntry, VaultEntryDraft,
 };
 use clipboardx_storage::HistoryStore;
 use clipboardx_storage::db::{ImportClipOptions, NewClipRecord};
@@ -20,6 +20,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::pinyin_index::build_pinyin_index;
+use crate::service::{SEARCH_TEXT_INDEX_LIMIT_BYTES, sanitize_preview_text, truncate_utf8_bytes};
 use crate::vault_service::VaultService;
 
 const ARCHIVE_AAD: &[u8] = b"clipboardx.cbx.archive.v1";
@@ -39,6 +40,7 @@ pub struct CbxExportStats {
     pub vault_exported: usize,
     pub blobs_exported: usize,
     pub encrypted: bool,
+    pub config_exported: bool,
 }
 
 /// Summary counts returned after importing a `.cbx` migration package.
@@ -49,6 +51,21 @@ pub struct CbxImportStats {
     pub groups_created: usize,
     pub vault_imported: usize,
     pub encrypted: bool,
+    pub config_imported: bool,
+}
+
+/// Strips machine-specific transient window geometry/coordinates and ignored update version
+/// fields from `AppConfig` before bundling portable preferences into a `.cbx` archive (or after
+/// restoring them on another machine).
+pub fn sanitize_config_for_archive(config: &AppConfig) -> AppConfig {
+    let mut portable = config.clone();
+    portable.remembered_window_origin = None;
+    portable.remembered_window_height = None;
+    portable.remembered_slim_width = None;
+    portable.remembered_dual_width = None;
+    portable.hover_preview_height = None;
+    portable.ignored_update_version = None;
+    portable
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +76,8 @@ struct CbxManifest {
     history_count: usize,
     group_count: usize,
     vault_count: usize,
+    #[serde(default)]
+    includes_config: bool,
     salt_hex: Option<String>,
     nonce_hex: Option<String>,
 }
@@ -69,6 +88,8 @@ struct CbxBundle {
     history_items: Vec<ClipItem>,
     vault_entries: Vec<VaultEntry>,
     blobs_raw: BTreeMap<String, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_config: Option<serde_json::Value>,
 }
 
 /// Offline `.cbx` migration packager supporting plaintext ZIP export or
@@ -81,6 +102,19 @@ impl CbxArchive {
         output_path: &Path,
         history: &HistoryStore,
         vault: Option<&VaultService>,
+        passphrase: Option<&[u8]>,
+    ) -> Result<CbxExportStats, ClipboardXError> {
+        Self::export_to_path_with_config(output_path, history, vault, None, passphrase)
+    }
+
+    /// Exports history, groups, decrypted blobs, optional unlocked vault entries, and optional
+    /// portable non-sensitive [`AppConfig`] preferences (with machine-local window coordinates
+    /// and `ignored_update_version` stripped).
+    pub fn export_to_path_with_config(
+        output_path: &Path,
+        history: &HistoryStore,
+        vault: Option<&VaultService>,
+        config: Option<&AppConfig>,
         passphrase: Option<&[u8]>,
     ) -> Result<CbxExportStats, ClipboardXError> {
         if let Some(parent) = output_path.parent() {
@@ -111,11 +145,23 @@ impl CbxArchive {
             Vec::new()
         };
 
+        let app_config = match config {
+            Some(cfg) => {
+                let portable = sanitize_config_for_archive(cfg);
+                Some(serde_json::to_value(&portable).map_err(|err| {
+                    ArchiveError::InvalidFormat(format!("serialize portable config failed: {err}"))
+                })?)
+            }
+            None => None,
+        };
+        let config_exported = app_config.is_some();
+
         let bundle = CbxBundle {
             groups,
             history_items,
             vault_entries,
             blobs_raw,
+            app_config,
         };
 
         let stats = CbxExportStats {
@@ -124,6 +170,7 @@ impl CbxArchive {
             vault_exported: bundle.vault_entries.len(),
             blobs_exported: bundle.blobs_raw.len(),
             encrypted: passphrase.is_some(),
+            config_exported,
         };
 
         let bundle_json = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|err| {
@@ -168,6 +215,7 @@ impl CbxArchive {
                 history_count: stats.history_exported,
                 group_count: stats.groups_exported,
                 vault_count: stats.vault_exported,
+                includes_config: config_exported,
                 salt_hex: Some(hex::encode(salt)),
                 nonce_hex: Some(hex::encode(nonce_bytes)),
             };
@@ -180,6 +228,7 @@ impl CbxArchive {
                 history_count: stats.history_exported,
                 group_count: stats.groups_exported,
                 vault_count: stats.vault_exported,
+                includes_config: config_exported,
                 salt_hex: None,
                 nonce_hex: None,
             };
@@ -239,6 +288,20 @@ impl CbxArchive {
         vault: Option<&VaultService>,
         passphrase: Option<&[u8]>,
     ) -> Result<CbxImportStats, ClipboardXError> {
+        let (stats, _restored_config) =
+            Self::import_from_path_with_config(input_path, history, vault, passphrase)?;
+        Ok(stats)
+    }
+
+    /// Imports an archive package idempotently into `history` (and optionally an unlocked `vault`),
+    /// also returning any bundled portable [`AppConfig`] preferences parsed with fault tolerance.
+    /// Legacy `.cbx` archives without an embedded `app_config` cleanly return `Ok((stats, None))`.
+    pub fn import_from_path_with_config(
+        input_path: &Path,
+        history: &HistoryStore,
+        vault: Option<&VaultService>,
+        passphrase: Option<&[u8]>,
+    ) -> Result<(CbxImportStats, Option<AppConfig>), ClipboardXError> {
         Self::import_from_path_with_limits(
             input_path,
             history,
@@ -256,7 +319,7 @@ impl CbxArchive {
         passphrase: Option<&[u8]>,
         max_manifest_bytes: u64,
         max_payload_bytes: u64,
-    ) -> Result<CbxImportStats, ClipboardXError> {
+    ) -> Result<(CbxImportStats, Option<AppConfig>), ClipboardXError> {
         let file = File::open(input_path)
             .map_err(|err| ArchiveError::Io(format!("open cbx archive failed: {err}")))?;
         let mut zip = ZipArchive::new(file).map_err(|err| {
@@ -380,14 +443,15 @@ impl CbxArchive {
                 .as_ref()
                 .map(|old| blob_remap.get(old).cloned().unwrap_or_else(|| old.clone()));
 
+            let indexed_text = truncate_utf8_bytes(&item.full_text, SEARCH_TEXT_INDEX_LIMIT_BYTES);
             let rec = NewClipRecord {
                 content_hash: item.summary.content_hash.clone(),
                 kind: item.summary.kind,
                 subtype: item.summary.subtype,
                 detected_lang: item.summary.detected_lang.clone(),
-                preview_text: item.summary.preview_text.clone(),
-                search_text: item.full_text.clone(),
-                pinyin_index: build_pinyin_index(&item.full_text),
+                preview_text: sanitize_preview_text(&item.summary.preview_text),
+                search_text: indexed_text.to_owned(),
+                pinyin_index: build_pinyin_index(indexed_text),
                 payload_inline: item.payload_inline.clone(),
                 blob_ref: mapped_blob,
                 thumb_ref: mapped_thumb,
@@ -444,14 +508,67 @@ impl CbxArchive {
             }
         }
 
-        Ok(CbxImportStats {
-            history_imported,
-            history_skipped_duplicates,
-            groups_created,
-            vault_imported,
-            encrypted: manifest.encrypted,
-        })
+        // 5. Fault-tolerantly parse optional bundled `AppConfig` preferences without failing import.
+        let restored_config = bundle.app_config.and_then(parse_archived_config_tolerant);
+        let config_imported = restored_config.is_some();
+
+        Ok((
+            CbxImportStats {
+                history_imported,
+                history_skipped_duplicates,
+                groups_created,
+                vault_imported,
+                encrypted: manifest.encrypted,
+                config_imported,
+            },
+            restored_config,
+        ))
     }
+}
+
+/// Fault-tolerantly decodes an optional `app_config` JSON payload from a `.cbx` bundle.
+/// If a single field is corrupt or incompatible across versions, falls back to merging all
+/// individually valid fields onto `AppConfig::default()` instead of failing the archive import.
+fn parse_archived_config_tolerant(raw: serde_json::Value) -> Option<AppConfig> {
+    if let Ok(cfg) = serde_json::from_value::<AppConfig>(raw.clone()) {
+        return Some(sanitize_config_for_archive(&cfg));
+    }
+
+    let serde_json::Value::Object(incoming) = raw else {
+        tracing::warn!("ignoring malformed non-object app_config in .cbx archive");
+        return None;
+    };
+
+    let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(AppConfig::default())
+    else {
+        return None;
+    };
+
+    let mut applied_any = false;
+    for (key, value) in incoming {
+        if !merged.contains_key(&key) {
+            continue;
+        }
+        let prev = merged.insert(key.clone(), value);
+        if serde_json::from_value::<AppConfig>(serde_json::Value::Object(merged.clone())).is_ok() {
+            applied_any = true;
+        } else {
+            tracing::warn!(field = %key, "skipping incompatible app_config field in .cbx archive");
+            if let Some(old_val) = prev {
+                merged.insert(key, old_val);
+            } else {
+                merged.remove(&key);
+            }
+        }
+    }
+
+    if !applied_any {
+        return None;
+    }
+
+    serde_json::from_value::<AppConfig>(serde_json::Value::Object(merged))
+        .ok()
+        .map(|cfg| sanitize_config_for_archive(&cfg))
 }
 
 fn unique_archive_temp_path(output_path: &Path) -> PathBuf {
@@ -596,6 +713,7 @@ mod tests {
             history_count: 0,
             group_count: 0,
             vault_count: 0,
+            includes_config: false,
             salt_hex: None,
             nonce_hex: None,
         })?;
@@ -630,6 +748,7 @@ mod tests {
             history_count: 0,
             group_count: 0,
             vault_count: 0,
+            includes_config: false,
             salt_hex: Some(hex::encode([0xAAu8; SALT_LEN])),
             nonce_hex: Some(hex::encode([0xBBu8; NONCE_LEN])),
         })?;
@@ -713,6 +832,135 @@ mod tests {
         // Second import must deduplicate all 2005 entries cleanly.
         let second = CbxArchive::import_from_path(&cbx_path, &dst_history, Some(&dst_vault), None)?;
         assert_eq!(second.vault_imported, 0);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn cbx_archive_roundtrips_portable_config_strips_machine_fields_and_is_fault_tolerant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_archive_dir("portable_config")?;
+        let src_history = open_test_history(&dir.join("src"))?;
+        let dst_history = open_test_history(&dir.join("dst"))?;
+
+        let cfg = AppConfig {
+            locale: clipboardx_model::Locale::EnUs,
+            ui_scale_percent: 125,
+            mask_sensitive_preview: false,
+            remembered_window_origin: Some((1920, 420)),
+            remembered_window_height: Some(680.0),
+            remembered_slim_width: Some(380.0),
+            remembered_dual_width: Some(860.0),
+            hover_preview_height: Some(300.0),
+            ignored_update_version: Some("9.9.9".to_owned()),
+            ..Default::default()
+        };
+
+        // 1. Encrypted archive bundles sanitized portable config and restores it cleanly.
+        let enc_path = dir.join("with_config_enc.cbx");
+        let exp = CbxArchive::export_to_path_with_config(
+            &enc_path,
+            &src_history,
+            None,
+            Some(&cfg),
+            Some(b"cfg-pass-2026"),
+        )?;
+        assert!(exp.config_exported);
+        assert!(exp.encrypted);
+
+        let (imp, restored_opt) = CbxArchive::import_from_path_with_config(
+            &enc_path,
+            &dst_history,
+            None,
+            Some(b"cfg-pass-2026"),
+        )?;
+        assert!(imp.config_imported);
+        let restored = restored_opt.ok_or("expected restored AppConfig")?;
+        assert_eq!(restored.locale, clipboardx_model::Locale::EnUs);
+        assert_eq!(restored.ui_scale_percent, 125);
+        assert!(!restored.mask_sensitive_preview);
+        assert!(restored.remembered_window_origin.is_none());
+        assert!(restored.remembered_window_height.is_none());
+        assert!(restored.remembered_slim_width.is_none());
+        assert!(restored.remembered_dual_width.is_none());
+        assert!(restored.hover_preview_height.is_none());
+        assert!(restored.ignored_update_version.is_none());
+
+        // 2. Legacy archive without `includes_config` or `app_config` stays 100% compatible.
+        let legacy_path = dir.join("legacy.cbx");
+        let legacy_manifest = br#"{"format_version":1,"created_at_ms":1,"encrypted":false,"history_count":0,"group_count":0,"vault_count":0,"salt_hex":null,"nonce_hex":null}"#;
+        let legacy_payload =
+            br#"{"groups":[],"history_items":[],"vault_entries":[],"blobs_raw":{}}"#;
+        write_test_zip(
+            &legacy_path,
+            &[
+                ("manifest.json", legacy_manifest),
+                ("payload.json", legacy_payload),
+            ],
+        )?;
+        let (legacy_stats, legacy_cfg) =
+            CbxArchive::import_from_path_with_config(&legacy_path, &dst_history, None, None)?;
+        assert!(!legacy_stats.config_imported);
+        assert!(legacy_cfg.is_none());
+
+        // 3. Partially corrupt `app_config` degrades gracefully without failing import.
+        let partial_corrupt_path = dir.join("partial_corrupt_cfg.cbx");
+        let partial_payload = serde_json::to_vec(&serde_json::json!({
+            "groups": [],
+            "history_items": [],
+            "vault_entries": [],
+            "blobs_raw": {},
+            "app_config": {
+                "locale": "en-US",
+                "mask_sensitive_preview": false,
+                "ui_scale_percent": "not-a-number",
+                "theme_mode": "unknown_future_variant",
+                "remembered_window_origin": [100, 200],
+                "ignored_update_version": "1.2.3"
+            }
+        }))?;
+        write_test_zip(
+            &partial_corrupt_path,
+            &[
+                ("manifest.json", legacy_manifest),
+                ("payload.json", &partial_payload),
+            ],
+        )?;
+        let (partial_stats, partial_cfg_opt) = CbxArchive::import_from_path_with_config(
+            &partial_corrupt_path,
+            &dst_history,
+            None,
+            None,
+        )?;
+        assert!(partial_stats.config_imported);
+        let partial_cfg = partial_cfg_opt.ok_or("expected partial restored config")?;
+        assert_eq!(partial_cfg.locale, clipboardx_model::Locale::EnUs);
+        assert!(!partial_cfg.mask_sensitive_preview);
+        assert_eq!(partial_cfg.ui_scale_percent, AppConfig::UI_SCALE_DEFAULT);
+        assert!(partial_cfg.remembered_window_origin.is_none());
+        assert!(partial_cfg.ignored_update_version.is_none());
+
+        // 4. Completely malformed non-object `app_config` is ignored without failing import.
+        let non_obj_path = dir.join("non_object_cfg.cbx");
+        let non_obj_payload = serde_json::to_vec(&serde_json::json!({
+            "groups": [],
+            "history_items": [],
+            "vault_entries": [],
+            "blobs_raw": {},
+            "app_config": 12345
+        }))?;
+        write_test_zip(
+            &non_obj_path,
+            &[
+                ("manifest.json", legacy_manifest),
+                ("payload.json", &non_obj_payload),
+            ],
+        )?;
+        let (non_obj_stats, non_obj_cfg) =
+            CbxArchive::import_from_path_with_config(&non_obj_path, &dst_history, None, None)?;
+        assert!(!non_obj_stats.config_imported);
+        assert!(non_obj_cfg.is_none());
 
         let _ = fs::remove_dir_all(dir);
         Ok(())

@@ -4,12 +4,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clipboardx_model::{ClipKind, ClipboardPayload, ClipboardXError, GroupId, SmartSubtype};
 use clipboardx_storage::db::NewClipRecord;
-use clipboardx_storage::{HistoryStore, read_ditto_database, sha256_hex};
+use clipboardx_storage::{DittoStreamItem, HistoryStore, sha256_hex, stream_ditto_database};
 use serde_json::json;
 
 use crate::inspector::inspect_text;
 use crate::pinyin_index::build_pinyin_index;
-use crate::service::format_bytes;
+use crate::service::{
+    SEARCH_TEXT_INDEX_LIMIT_BYTES, format_bytes, sanitize_preview_text, truncate_utf8_bytes,
+};
 
 const INLINE_TEXT_LIMIT_BYTES: usize = 64 * 1024;
 const PREVIEW_TRUNCATE_CHARS: usize = 240;
@@ -24,18 +26,18 @@ pub struct DittoImportStats {
 }
 
 /// Imports groups, history entries, images, favorites, and aliases from a `Ditto.db` file
-/// into ClipboardX's encrypted `HistoryStore` idempotently by SHA-256 content hash.
+/// into ClipboardX's encrypted `HistoryStore` idempotently by SHA-256 content hash, streaming
+/// payloads per clip so large `Ditto.db` files never exhaust memory.
 pub fn import_ditto_database(
     history: &HistoryStore,
     ditto_db_path: &Path,
 ) -> Result<DittoImportStats, ClipboardXError> {
-    let export = read_ditto_database(ditto_db_path)?;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
-    // 1. Reconcile Ditto groups with existing ClipboardX groups by name.
+    // 1. Pre-load existing ClipboardX groups for case-insensitive name reconciliation.
     let existing_groups = history.list_groups()?;
     let mut name_to_group: HashMap<String, GroupId> = existing_groups
         .into_iter()
@@ -44,64 +46,72 @@ pub fn import_ditto_database(
     let mut ditto_group_map: HashMap<i64, GroupId> = HashMap::new();
     let mut groups_created = 0usize;
 
-    for g in &export.groups {
-        let key = g.name.to_lowercase();
-        let gid = if let Some(&existing_id) = name_to_group.get(&key) {
-            existing_id
-        } else {
-            let ts = if g.created_at_ms > 0 {
-                g.created_at_ms
-            } else {
-                now_ms
-            };
-            let new_id = history.create_group(&g.name, ts)?;
-            name_to_group.insert(key, new_id);
-            groups_created += 1;
-            new_id
-        };
-        ditto_group_map.insert(g.id, gid);
-    }
-
-    // 2. Import each clip idempotently with full subtype detection, pinyin index, and thumbnails.
+    // 2. Stream groups first, then each clip payload one at a time directly into `HistoryStore`.
     let mut imported_items = 0usize;
     let mut skipped_duplicates = 0usize;
-    let mut skipped_unsupported = export.skipped_unsupported;
+    let mut skipped_unsupported = 0usize;
 
-    for clip in export.clips {
-        let updated_ms = if clip.updated_at_ms > 0 {
-            clip.updated_at_ms
-        } else {
-            now_ms
-        };
-        let created_ms = if clip.created_at_ms > 0 {
-            clip.created_at_ms
-        } else {
-            updated_ms
-        };
-        let mapped_group = clip
-            .parent_group_id
-            .and_then(|old_gid| ditto_group_map.get(&old_gid).copied());
+    let stream_skipped =
+        stream_ditto_database(ditto_db_path, |item| -> Result<(), ClipboardXError> {
+            match item {
+                DittoStreamItem::Group(g) => {
+                    let key = g.name.to_lowercase();
+                    let gid = if let Some(&existing_id) = name_to_group.get(&key) {
+                        existing_id
+                    } else {
+                        let ts = if g.created_at_ms > 0 {
+                            g.created_at_ms
+                        } else {
+                            now_ms
+                        };
+                        let new_id = history.create_group(&g.name, ts)?;
+                        name_to_group.insert(key, new_id);
+                        groups_created += 1;
+                        new_id
+                    };
+                    ditto_group_map.insert(g.id, gid);
+                }
+                DittoStreamItem::Clip(clip) => {
+                    let updated_ms = if clip.updated_at_ms > 0 {
+                        clip.updated_at_ms
+                    } else {
+                        now_ms
+                    };
+                    let created_ms = if clip.created_at_ms > 0 {
+                        clip.created_at_ms
+                    } else {
+                        updated_ms
+                    };
+                    let mapped_group = clip
+                        .parent_group_id
+                        .and_then(|old_gid| ditto_group_map.get(&old_gid).copied());
 
-        let Some(mut record) = build_ditto_clip_record(history, clip.payload, updated_ms)? else {
-            skipped_unsupported += 1;
-            continue;
-        };
-        record.preview_text = record.preview_text.replace(['\r', '\n'], " ");
+                    let Some(mut record) =
+                        build_ditto_clip_record(history, clip.payload, updated_ms)?
+                    else {
+                        skipped_unsupported += 1;
+                        return Ok(());
+                    };
+                    record.preview_text = sanitize_preview_text(&record.preview_text);
 
-        let inserted = history.import_item_idempotent(
-            &record,
-            clip.is_favorite,
-            mapped_group,
-            &clip.alias,
-            "",
-            created_ms,
-        )?;
-        if inserted {
-            imported_items += 1;
-        } else {
-            skipped_duplicates += 1;
-        }
-    }
+                    let inserted = history.import_item_idempotent(
+                        &record,
+                        clip.is_favorite,
+                        mapped_group,
+                        &clip.alias,
+                        "",
+                        created_ms,
+                    )?;
+                    if inserted {
+                        imported_items += 1;
+                    } else {
+                        skipped_duplicates += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    skipped_unsupported += stream_skipped;
 
     Ok(DittoImportStats {
         imported_items,
@@ -127,7 +137,8 @@ fn build_ditto_clip_record(
             let hash = sha256_hex(plain.as_bytes());
             let inspected = inspect_text(&plain);
             let preview = truncate_preview(&plain);
-            let pinyin_idx = build_pinyin_index(&plain);
+            let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
+            let pinyin_idx = build_pinyin_index(indexed_text);
 
             let (payload_inline, blob_ref) = if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
                 (Some(plain.clone()), None)
@@ -148,7 +159,7 @@ fn build_ditto_clip_record(
                 subtype: inspected.subtype,
                 detected_lang: inspected.detected_lang,
                 preview_text: preview,
-                search_text: plain,
+                search_text: indexed_text.to_owned(),
                 pinyin_index: pinyin_idx,
                 payload_inline,
                 blob_ref,
@@ -172,10 +183,11 @@ fn build_ditto_clip_record(
             .map_err(|err| ClipboardXError::Validation(err.to_string()))?;
 
             let byte_size = serialized.len() as u64;
-            let hash = sha256_hex(plain.as_bytes());
+            let hash = sha256_hex(serialized.as_bytes());
             let inspected = inspect_text(&plain);
             let preview = truncate_preview(&plain);
-            let pinyin_idx = build_pinyin_index(&plain);
+            let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
+            let pinyin_idx = build_pinyin_index(indexed_text);
 
             let (payload_inline, blob_ref) = if serialized.len() <= INLINE_TEXT_LIMIT_BYTES {
                 (Some(serialized), None)
@@ -197,7 +209,7 @@ fn build_ditto_clip_record(
                 subtype: inspected.subtype,
                 detected_lang: inspected.detected_lang,
                 preview_text: preview,
-                search_text: plain,
+                search_text: indexed_text.to_owned(),
                 pinyin_index: pinyin_idx,
                 payload_inline,
                 blob_ref,
@@ -260,7 +272,8 @@ fn build_ditto_clip_record(
             } else {
                 format!("{} 个文件 · {first_name}", paths.len())
             };
-            let pinyin_idx = build_pinyin_index(&joined);
+            let indexed_text = truncate_utf8_bytes(&joined, SEARCH_TEXT_INDEX_LIMIT_BYTES);
+            let pinyin_idx = build_pinyin_index(indexed_text);
             let meta = json!({ "file_count": paths.len(), "paths": paths });
 
             Ok(Some(NewClipRecord {
@@ -269,7 +282,7 @@ fn build_ditto_clip_record(
                 subtype: SmartSubtype::Plain,
                 detected_lang: None,
                 preview_text: preview,
-                search_text: joined,
+                search_text: indexed_text.to_owned(),
                 pinyin_index: pinyin_idx,
                 payload_inline: Some(serialized),
                 blob_ref: None,
@@ -285,11 +298,96 @@ fn build_ditto_clip_record(
 }
 
 fn truncate_preview(s: &str) -> String {
-    let normalized = s.trim();
-    if normalized.chars().count() <= PREVIEW_TRUNCATE_CHARS {
-        return normalized.to_owned();
+    let sanitized = sanitize_preview_text(s);
+    if sanitized.chars().count() <= PREVIEW_TRUNCATE_CHARS {
+        return sanitized;
     }
-    let mut out: String = normalized.chars().take(PREVIEW_TRUNCATE_CHARS).collect();
+    let mut out: String = sanitized.chars().take(PREVIEW_TRUNCATE_CHARS).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use clipboardx_model::{AppConfig, CapturedClipboardEvent, ClipboardPayload};
+    use clipboardx_storage::BlobStore;
+    use rusqlite::{Connection, params};
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::service::ClipboardService;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn temp_ditto_dir(label: &str) -> Result<PathBuf, std::io::Error> {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx_ditto_unit_{label}_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn ditto_richtext_hash_aligns_with_service_ingest_for_dedup() -> TestResult {
+        let dir = temp_ditto_dir("richtext_hash_align")?;
+        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x55; 32]))?;
+        let store = HistoryStore::open(&dir.join("history.db"), key_hex, blobs)?;
+        let svc = ClipboardService::new(store.clone());
+
+        let plain = "RichText Dedup Sample";
+        let html = "<b>RichText Dedup Sample</b>";
+        svc.ingest_event(
+            CapturedClipboardEvent {
+                payload: ClipboardPayload::RichText {
+                    plain: plain.to_owned(),
+                    html: Some(html.to_owned()),
+                    rtf: None,
+                },
+                source_app_name: Some("Browser".to_owned()),
+                source_app_id: None,
+                captured_at_ms: 1_000,
+            },
+            &AppConfig::default(),
+        )?;
+
+        let ditto_path = dir.join("Ditto.db");
+        {
+            let conn = Connection::open(&ditto_path)?;
+            conn.execute_batch(
+                "CREATE TABLE Main (lID INTEGER PRIMARY KEY, lDate INTEGER, mText TEXT, bIsGroup INTEGER, lParentID INTEGER);
+                 CREATE TABLE Data (lID INTEGER PRIMARY KEY AUTOINCREMENT, lParentID INTEGER, strClipBoardFormat TEXT, ooData BLOB);",
+            )?;
+            conn.execute(
+                "INSERT INTO Main (lID, lDate, mText, bIsGroup, lParentID) VALUES (1, 1730000000, ?1, 0, -1)",
+                params![plain],
+            )?;
+            let mut utf16 = Vec::new();
+            for u in plain.encode_utf16() {
+                utf16.extend_from_slice(&u.to_le_bytes());
+            }
+            utf16.extend_from_slice(&0u16.to_le_bytes());
+            conn.execute(
+                "INSERT INTO Data (lParentID, strClipBoardFormat, ooData) VALUES (1, 'CF_UNICODETEXT', ?1)",
+                params![utf16],
+            )?;
+            conn.execute(
+                "INSERT INTO Data (lParentID, strClipBoardFormat, ooData) VALUES (1, 'HTML Format', ?1)",
+                params![html.as_bytes()],
+            )?;
+        }
+
+        let stats = import_ditto_database(&store, &ditto_path)?;
+        assert_eq!(stats.imported_items, 0);
+        assert_eq!(stats.skipped_duplicates, 1);
+        assert_eq!(store.total_count()?, 1);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
 }

@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::db::{escape_like_token, has_non_ascii_cased_char};
 use crate::migrations::migrate_vault_db;
 
 const ENVELOPE_AAD: &[u8] = b"clipboardx.vault.envelope.v1";
@@ -101,6 +102,16 @@ impl VaultStore {
             && let Some(sess) = guard.as_ref()
         {
             let _ = sess.conn.execute_batch("PRAGMA shrink_memory;");
+        }
+    }
+
+    /// Flushes committed WAL frames back to `vault.db` when an unlocked session is active
+    /// without blocking readers. Intended for graceful shutdown / exit persistence.
+    pub fn checkpoint_wal_passive(&self) {
+        if let Ok(guard) = self.session.lock()
+            && let Some(sess) = guard.as_ref()
+        {
+            let _ = sess.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
     }
 
@@ -424,6 +435,9 @@ impl VaultStore {
         sess.unlocked_at = Instant::now();
 
         let trimmed = query.trim();
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         if trimmed.is_empty() {
             let mut stmt = sess
@@ -441,14 +455,44 @@ impl VaultStore {
             for r in rows {
                 out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
             }
-        } else {
-            let pattern = format!("%{trimmed}%");
+        } else if has_non_ascii_cased_char(trimmed) {
+            let needle_lower = trimmed.to_lowercase();
             let mut stmt = sess
                 .conn
                 .prepare(
                     "SELECT id, title, username, password, note, auto_submit, pinyin_index, updated_at
                      FROM vault_entries
-                     WHERE title LIKE ?1 OR username LIKE ?1 OR note LIKE ?1 OR pinyin_index LIKE ?1
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(|err| StorageError::Database(format!("search vault prepare: {err}")))?;
+            let rows = stmt
+                .query_map([], map_vault_row)
+                .map_err(|err| StorageError::Database(format!("search vault query: {err}")))?;
+            for r in rows {
+                let entry = r.map_err(|err| StorageError::Database(err.to_string()))?;
+                if entry.title.to_lowercase().contains(&needle_lower)
+                    || entry.username.to_lowercase().contains(&needle_lower)
+                    || entry.note.to_lowercase().contains(&needle_lower)
+                    || entry.pinyin_index.to_lowercase().contains(&needle_lower)
+                {
+                    out.push(entry);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let escaped = escape_like_token(trimmed);
+            let pattern = format!("%{escaped}%");
+            let mut stmt = sess
+                .conn
+                .prepare(
+                    "SELECT id, title, username, password, note, auto_submit, pinyin_index, updated_at
+                     FROM vault_entries
+                     WHERE title LIKE ?1 ESCAPE '\\'
+                        OR username LIKE ?1 ESCAPE '\\'
+                        OR note LIKE ?1 ESCAPE '\\'
+                        OR pinyin_index LIKE ?1 ESCAPE '\\'
                      ORDER BY updated_at DESC
                      LIMIT ?2",
                 )
@@ -619,9 +663,18 @@ fn write_passphrase_envelope(
         .unwrap_or("vault.key.json");
     let tmp_path = path.with_file_name(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
         file.write_all(&json)?;
         file.sync_all()?;
+        drop(file);
+        enforce_owner_only_permissions(&tmp_path)?;
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -636,6 +689,26 @@ fn write_passphrase_envelope(
             "commit envelope failed: {err}"
         )));
     }
+    enforce_owner_only_permissions(path).map_err(|err| {
+        StorageError::BlobIo(format!("set envelope permissions 0600 failed: {err}"))
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = fs::metadata(path)?;
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_owner_only_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -965,6 +1038,71 @@ mod tests {
         assert_eq!(store.list_entries("", 2000)?.len(), 2000);
         let all = store.export_all_entries()?;
         assert_eq!(all.len(), TOTAL);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn list_entries_escapes_like_wildcards_supports_unicode_case_and_checkpoints_wal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_vault_dir("like_escape_and_perms");
+        let db_path = dir.join("vault.db");
+        let envelope_path = db_path.with_extension("key.json");
+        let store = VaultStore::new(db_path.clone());
+
+        store.init_with_passphrase(b"pass-secure-1", None)?;
+        assert!(envelope_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&envelope_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        for (title, user, note) in [
+            ("100% Discount", "u1", "promo"),
+            ("my_secret_vault", "u2", "underscore"),
+            ("corp\\admin", "u3", "backslash"),
+            ("ordinary entry", "u4", "plain"),
+            ("Привет Пароль", "u5", "cyrillic"),
+        ] {
+            store.create_entry(
+                &VaultEntryDraft {
+                    title: title.to_owned(),
+                    username: user.to_owned(),
+                    password: "pw".to_owned(),
+                    note: note.to_owned(),
+                    auto_submit: false,
+                },
+                "",
+                1_000,
+            )?;
+        }
+
+        let pct = store.list_entries("%", 20)?;
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].title, "100% Discount");
+
+        let us = store.list_entries("_", 20)?;
+        assert_eq!(us.len(), 1);
+        assert_eq!(us[0].title, "my_secret_vault");
+
+        let bs = store.list_entries("\\", 20)?;
+        assert_eq!(bs.len(), 1);
+        assert_eq!(bs[0].title, "corp\\admin");
+
+        let ru = store.list_entries("привет", 20)?;
+        assert_eq!(ru.len(), 1);
+        assert_eq!(ru[0].title, "Привет Пароль");
+
+        store.checkpoint_wal_passive();
+        store.lock();
+
+        // Reopen with passphrase to verify WAL passive checkpoint preserved all 5 entries.
+        store.unlock_with_passphrase(b"pass-secure-1")?;
+        assert_eq!(store.export_all_entries()?.len(), 5);
 
         let _ = fs::remove_dir_all(dir);
         Ok(())

@@ -16,7 +16,8 @@ pub mod vault;
 pub use crypto::{BlobStore, CryptoKeys, sha256_hex};
 pub use db::{HistoryStore, ImportClipOptions, SearchCandidate};
 pub use ditto::{
-    DittoClip, DittoDatabaseExport, DittoGroup, detect_default_ditto_db_path, read_ditto_database,
+    DittoClip, DittoDatabaseExport, DittoGroup, DittoStreamItem, detect_default_ditto_db_path,
+    read_ditto_database, stream_ditto_database,
 };
 pub use keyring::OsSecretStore;
 pub use vault::VaultStore;

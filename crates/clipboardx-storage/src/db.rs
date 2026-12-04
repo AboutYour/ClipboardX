@@ -111,6 +111,14 @@ impl HistoryStore {
         }
     }
 
+    /// Flushes committed WAL frames back to `history.db` without blocking active readers.
+    /// Intended for graceful shutdown / exit persistence.
+    pub fn checkpoint_wal_passive(&self) {
+        if let Ok(conn) = self.lock_conn() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
     /// Reclaims freed SQLite pages, truncates the WAL journal, and shrinks SQLite heap memory.
     pub fn reclaim_disk_space(&self) -> Result<(), StorageError> {
         let conn = self.lock_conn()?;
@@ -119,6 +127,79 @@ impl HistoryStore {
         )
         .map_err(|err| StorageError::Database(format!("reclaim_disk_space failed: {err}")))?;
         Ok(())
+    }
+
+    /// Fast-path deduplication check by `content_hash`: when an existing item matches,
+    /// increments `use_count` (and bumps `updated_at` if `move_to_top` is `true`) in a single
+    /// transaction and returns its updated [`ClipSummary`], allowing callers to skip expensive
+    /// image transcoding or thumbnail generation on duplicate copies.
+    pub fn touch_if_content_hash_exists(
+        &self,
+        content_hash: &str,
+        now_ms: i64,
+        move_to_top: bool,
+    ) -> Result<Option<ClipSummary>, StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|err| {
+            StorageError::Database(format!("touch_if_content_hash_exists tx failed: {err}"))
+        })?;
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM clip_items WHERE content_hash = ?1",
+                params![content_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| {
+                StorageError::Database(format!("touch_if_content_hash_exists lookup: {err}"))
+            })?;
+
+        let Some(id) = existing_id else {
+            return Ok(None);
+        };
+
+        if move_to_top {
+            tx.execute(
+                "UPDATE clip_items
+                 SET updated_at = ?1,
+                     use_count = use_count + 1
+                 WHERE id = ?2",
+                params![now_ms, id],
+            )
+            .map_err(|err| {
+                StorageError::Database(format!("touch_if_content_hash_exists bump: {err}"))
+            })?;
+        } else {
+            tx.execute(
+                "UPDATE clip_items
+                 SET use_count = use_count + 1
+                 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|err| {
+                StorageError::Database(format!("touch_if_content_hash_exists bump: {err}"))
+            })?;
+        }
+
+        let summary = tx
+            .query_row(
+                "SELECT id, content_hash, kind, detected_subtype, detected_lang,
+                        preview_text, alias, ocr_text, thumb_ref, source_app_name,
+                        is_pinned, group_id, use_count, byte_size, meta_json,
+                        created_at, updated_at, pin_order
+                 FROM clip_items
+                 WHERE id = ?1",
+                params![id],
+                map_summary_row,
+            )
+            .map_err(|err| {
+                StorageError::Database(format!("touch_if_content_hash_exists summary: {err}"))
+            })?;
+
+        tx.commit().map_err(|err| {
+            StorageError::Database(format!("touch_if_content_hash_exists commit: {err}"))
+        })?;
+        Ok(Some(summary))
     }
 
     /// Inserts a new item or bumps an existing duplicate (`content_hash`) to the top,
@@ -186,11 +267,75 @@ impl HistoryStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<ClipSummary>, StorageError> {
-        let exclude_favorites =
-            tab == FilterTab::All && group_id.is_none() && query.trim().is_empty();
+        let trimmed = query.trim();
+        let exclude_favorites = tab == FilterTab::All && group_id.is_none() && trimmed.is_empty();
+        if trimmed.is_empty() {
+            return self.query_summary_rows_only(tab, group_id, exclude_favorites, limit);
+        }
         let candidates =
-            self.query_search_candidates(tab, group_id, query, exclude_favorites, limit)?;
+            self.query_search_candidates(tab, group_id, trimmed, exclude_favorites, limit)?;
         Ok(candidates.into_iter().map(|c| c.summary).collect())
+    }
+
+    /// Lightweight summary-only query path for empty searches that omits `search_text`,
+    /// `pinyin_index`, and `paste_apps_json` columns to avoid decrypting/allocating large
+    /// full-text payloads when rendering the main list.
+    pub fn query_summary_rows_only(
+        &self,
+        tab: FilterTab,
+        group_id: Option<GroupId>,
+        exclude_favorites: bool,
+        limit: usize,
+    ) -> Result<Vec<ClipSummary>, StorageError> {
+        if tab == FilterTab::Accounts || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.lock_conn()?;
+        let mut clauses = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        append_base_filter_clauses(
+            tab,
+            group_id,
+            exclude_favorites,
+            &mut clauses,
+            &mut bind_vals,
+        );
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        bind_vals.push(rusqlite::types::Value::Integer(limit as i64));
+        let limit_idx = bind_vals.len();
+
+        let sql = format!(
+            "SELECT c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
+                    c.preview_text, c.alias, c.ocr_text, c.thumb_ref, c.source_app_name,
+                    c.is_pinned, c.group_id, c.use_count, c.byte_size, c.meta_json,
+                    c.created_at, c.updated_at, c.pin_order
+             FROM clip_items c
+             {where_sql}
+             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC
+             LIMIT ?{limit_idx}"
+        );
+
+        let mut stmt = conn.prepare(&sql).map_err(|err| {
+            StorageError::Database(format!("prepare summary_rows_only failed: {err}"))
+        })?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), map_summary_row)
+            .map_err(|err| {
+                StorageError::Database(format!("execute summary_rows_only failed: {err}"))
+            })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+        }
+        Ok(out)
     }
 
     /// Queries full search candidates (including full `search_text` and `pinyin_index`) using
@@ -204,7 +349,7 @@ impl HistoryStore {
         exclude_favorites: bool,
         limit: usize,
     ) -> Result<Vec<SearchCandidate>, StorageError> {
-        if tab == FilterTab::Accounts {
+        if tab == FilterTab::Accounts || limit == 0 {
             return Ok(Vec::new());
         }
 
@@ -232,28 +377,15 @@ impl HistoryStore {
     ) -> Result<Vec<SearchCandidate>, StorageError> {
         let mut clauses = Vec::new();
         let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        append_base_filter_clauses(
+            tab,
+            group_id,
+            exclude_favorites,
+            &mut clauses,
+            &mut bind_vals,
+        );
 
-        match tab {
-            FilterTab::All | FilterTab::Accounts => {}
-            FilterTab::Text => clauses.push("(c.kind = 'text' OR c.kind = 'rich_text')".to_owned()),
-            FilterTab::Image => clauses.push("c.kind = 'image'".to_owned()),
-            FilterTab::Code => {
-                clauses.push("(c.detected_subtype = 'code' OR c.detected_subtype = 'json' OR c.detected_subtype = 'jwt')".to_owned());
-            }
-            FilterTab::Color => clauses.push("c.detected_subtype = 'color'".to_owned()),
-            FilterTab::Files => clauses.push("c.kind = 'files'".to_owned()),
-            FilterTab::Favorites => clauses.push("c.is_pinned = 1".to_owned()),
-        }
-
-        if exclude_favorites {
-            clauses.push("c.is_pinned = 0".to_owned());
-        }
-
-        if let Some(gid) = group_id {
-            bind_vals.push(rusqlite::types::Value::Integer(gid.0));
-            clauses.push(format!("c.group_id = ?{}", bind_vals.len()));
-        }
-
+        let mut unicode_tokens_lower: Vec<String> = Vec::new();
         if !trimmed_query.is_empty() {
             let tokens: Vec<&str> = trimmed_query
                 .split_whitespace()
@@ -261,26 +393,50 @@ impl HistoryStore {
                 .take(8)
                 .collect();
 
-            let mut token_like_clauses = Vec::with_capacity(tokens.len());
-            for tok in &tokens {
-                let escaped = escape_like_token(tok);
-                let like_pattern = format!("%{escaped}%");
-                bind_vals.push(rusqlite::types::Value::Text(like_pattern));
-                let idx = bind_vals.len();
-                token_like_clauses.push(format!(
-                    "(c.search_text LIKE ?{idx} ESCAPE '\\' OR c.alias LIKE ?{idx} ESCAPE '\\' OR c.pinyin_index LIKE ?{idx} ESCAPE '\\' OR c.ocr_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{idx} ESCAPE '\\')"
-                ));
-            }
-            let combined_like = token_like_clauses.join(" AND ");
+            let has_unicode_case_folding = tokens.iter().any(|t| has_non_ascii_cased_char(t));
+            if has_unicode_case_folding {
+                // SQLite `LIKE` is ASCII-only case-insensitive: keep SQL pre-filtering for tokens
+                // without non-ASCII cased letters, and filter non-ASCII cased tokens in Rust using
+                // full Unicode `.to_lowercase()` so queries like `Ä`/`É`/`Привет` never miss rows.
+                let mut ascii_like_clauses = Vec::new();
+                for tok in &tokens {
+                    if has_non_ascii_cased_char(tok) {
+                        unicode_tokens_lower.push(tok.to_lowercase());
+                    } else {
+                        let escaped = escape_like_token(tok);
+                        let like_pattern = format!("%{escaped}%");
+                        bind_vals.push(rusqlite::types::Value::Text(like_pattern));
+                        let idx = bind_vals.len();
+                        ascii_like_clauses.push(format!(
+                            "(c.search_text LIKE ?{idx} ESCAPE '\\' OR c.alias LIKE ?{idx} ESCAPE '\\' OR c.pinyin_index LIKE ?{idx} ESCAPE '\\' OR c.ocr_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{idx} ESCAPE '\\')"
+                        ));
+                    }
+                }
+                if !ascii_like_clauses.is_empty() {
+                    clauses.push(format!("({})", ascii_like_clauses.join(" AND ")));
+                }
+            } else {
+                let mut token_like_clauses = Vec::with_capacity(tokens.len());
+                for tok in &tokens {
+                    let escaped = escape_like_token(tok);
+                    let like_pattern = format!("%{escaped}%");
+                    bind_vals.push(rusqlite::types::Value::Text(like_pattern));
+                    let idx = bind_vals.len();
+                    token_like_clauses.push(format!(
+                        "(c.search_text LIKE ?{idx} ESCAPE '\\' OR c.alias LIKE ?{idx} ESCAPE '\\' OR c.pinyin_index LIKE ?{idx} ESCAPE '\\' OR c.ocr_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{idx} ESCAPE '\\')"
+                    ));
+                }
+                let combined_like = token_like_clauses.join(" AND ");
 
-            if let Some(fts_expr) = build_fts5_match_expr(&tokens) {
-                bind_vals.push(rusqlite::types::Value::Text(fts_expr));
-                let fts_idx = bind_vals.len();
-                clauses.push(format!(
-                    "(c.id IN (SELECT rowid FROM clip_items_fts WHERE clip_items_fts MATCH ?{fts_idx}) OR ({combined_like}))"
-                ));
-            } else if !combined_like.is_empty() {
-                clauses.push(format!("({combined_like})"));
+                if let Some(fts_expr) = build_fts5_match_expr(&tokens) {
+                    bind_vals.push(rusqlite::types::Value::Text(fts_expr));
+                    let fts_idx = bind_vals.len();
+                    clauses.push(format!(
+                        "(c.id IN (SELECT rowid FROM clip_items_fts WHERE clip_items_fts MATCH ?{fts_idx}) OR ({combined_like}))"
+                    ));
+                } else if !combined_like.is_empty() {
+                    clauses.push(format!("({combined_like})"));
+                }
             }
         }
 
@@ -290,8 +446,12 @@ impl HistoryStore {
             format!("WHERE {}", clauses.join(" AND "))
         };
 
-        bind_vals.push(rusqlite::types::Value::Integer(limit as i64));
-        let limit_idx = bind_vals.len();
+        let limit_sql = if unicode_tokens_lower.is_empty() {
+            bind_vals.push(rusqlite::types::Value::Integer(limit as i64));
+            format!("LIMIT ?{}", bind_vals.len())
+        } else {
+            String::new()
+        };
 
         let sql = format!(
             "SELECT c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
@@ -303,7 +463,7 @@ impl HistoryStore {
              FROM clip_items c
              {where_sql}
              ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC
-             LIMIT ?{limit_idx}"
+             {limit_sql}"
         );
 
         let mut stmt = conn
@@ -331,7 +491,15 @@ impl HistoryStore {
 
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            if unicode_tokens_lower.is_empty()
+                || candidate_matches_unicode_tokens(&cand, &unicode_tokens_lower)
+            {
+                out.push(cand);
+                if out.len() >= limit {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -618,25 +786,29 @@ impl HistoryStore {
 
     /// Updates an existing text/rich-text item's content in place, refreshing its subtype,
     /// preview, searchable text, pinyin index, and inline/blob payload. If another record
-    /// already owns the resulting `content_hash`, merges cleanly and returns that record's ID.
+    /// already owns the resulting `content_hash`, merges cleanly inside a single transaction
+    /// and returns that record's ID.
     pub fn update_text_record(
         &self,
         id: ClipItemId,
         rec: &NewClipRecord,
     ) -> Result<ClipItemId, StorageError> {
         let (old_blob, duplicate_id): (Option<String>, Option<i64>) = {
-            let conn = self.lock_conn()?;
-            let old_blob: Option<String> = conn
+            let mut conn = self.lock_conn()?;
+            let tx = conn.transaction().map_err(|err| {
+                StorageError::Database(format!("update_text_record tx failed: {err}"))
+            })?;
+            let existing_meta: Option<(Option<String>, Option<i64>)> = tx
                 .query_row(
-                    "SELECT blob_ref FROM clip_items WHERE id = ?1",
+                    "SELECT blob_ref, pin_order FROM clip_items WHERE id = ?1",
                     params![id.0],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|err| StorageError::Database(format!("load old blob failed: {err}")))?
-                .flatten();
+                .map_err(|err| StorageError::Database(format!("load old blob failed: {err}")))?;
+            let (old_blob, old_pin_order) = existing_meta.unwrap_or((None, None));
 
-            let duplicate_id: Option<i64> = conn
+            let duplicate_id: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM clip_items WHERE content_hash = ?1 AND id != ?2",
                     params![rec.content_hash, id.0],
@@ -646,17 +818,21 @@ impl HistoryStore {
                 .map_err(|err| StorageError::Database(format!("check dup hash failed: {err}")))?;
 
             if let Some(dup_id) = duplicate_id {
-                conn.execute(
+                tx.execute(
                     "UPDATE clip_items SET updated_at = ?1, use_count = use_count + 1 WHERE id = ?2",
                     params![rec.timestamp_ms, dup_id],
                 )
                 .map_err(|err| StorageError::Database(format!("bump dup item failed: {err}")))?;
-                conn.execute("DELETE FROM clip_items WHERE id = ?1", params![id.0])
+                tx.execute("DELETE FROM clip_items WHERE id = ?1", params![id.0])
                     .map_err(|err| {
                         StorageError::Database(format!("remove merged source item failed: {err}"))
                     })?;
+                if old_pin_order.is_some() {
+                    let remaining = load_pinned_ids_tx(&tx)?;
+                    rewrite_pin_orders_tx(&tx, &remaining)?;
+                }
             } else {
-                conn.execute(
+                tx.execute(
                     "UPDATE clip_items
                      SET content_hash = ?1,
                          kind = ?2,
@@ -691,6 +867,9 @@ impl HistoryStore {
                     StorageError::Database(format!("update_text_record failed: {err}"))
                 })?;
             }
+            tx.commit().map_err(|err| {
+                StorageError::Database(format!("update_text_record commit failed: {err}"))
+            })?;
             (old_blob, duplicate_id)
         };
 
@@ -787,34 +966,44 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Clears all non-favorited, non-top-pinned, and ungrouped history items,
-    /// garbage-collects unreferenced blobs, and reclaims freed SQLite disk space.
+    /// Clears all non-favorited, non-top-pinned, and ungrouped history items atomically
+    /// inside a single transaction, garbage-collects unreferenced blobs, and reclaims freed
+    /// SQLite disk space.
     pub fn clear_unpinned(&self) -> Result<usize, StorageError> {
-        let orphaned: Vec<(Option<String>, Option<String>)> = {
-            let conn = self.lock_conn()?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT blob_ref, thumb_ref FROM clip_items
-                     WHERE is_pinned = 0 AND pin_order IS NULL AND group_id IS NULL",
+        let (orphaned, deleted) = {
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction()
+                .map_err(|err| StorageError::Database(format!("clear_unpinned tx: {err}")))?;
+            let orphaned: Vec<(Option<String>, Option<String>)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT blob_ref, thumb_ref FROM clip_items
+                         WHERE is_pinned = 0 AND pin_order IS NULL AND group_id IS NULL",
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("clear_unpinned prepare: {err}"))
+                    })?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|err| {
+                        StorageError::Database(format!("clear_unpinned query: {err}"))
+                    })?;
+                let mut list = Vec::new();
+                for row in rows {
+                    list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                }
+                list
+            };
+            let deleted = tx
+                .execute(
+                    "DELETE FROM clip_items WHERE is_pinned = 0 AND pin_order IS NULL AND group_id IS NULL",
+                    [],
                 )
-                .map_err(|err| StorageError::Database(format!("clear_unpinned prepare: {err}")))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|err| StorageError::Database(format!("clear_unpinned query: {err}")))?;
-            let mut list = Vec::new();
-            for row in rows {
-                list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
-            }
-            list
-        };
-
-        let deleted = {
-            let conn = self.lock_conn()?;
-            conn.execute(
-                "DELETE FROM clip_items WHERE is_pinned = 0 AND pin_order IS NULL AND group_id IS NULL",
-                [],
-            )
-            .map_err(|err| StorageError::Database(format!("clear_unpinned delete: {err}")))?
+                .map_err(|err| StorageError::Database(format!("clear_unpinned delete: {err}")))?;
+            tx.commit()
+                .map_err(|err| StorageError::Database(format!("clear_unpinned commit: {err}")))?;
+            (orphaned, deleted)
         };
 
         for (blob_ref, thumb_ref) in orphaned {
@@ -1280,7 +1469,64 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
     })
 }
 
-fn escape_like_token(raw: &str) -> String {
+fn append_base_filter_clauses(
+    tab: FilterTab,
+    group_id: Option<GroupId>,
+    exclude_favorites: bool,
+    clauses: &mut Vec<String>,
+    bind_vals: &mut Vec<rusqlite::types::Value>,
+) {
+    match tab {
+        FilterTab::All | FilterTab::Accounts => {}
+        FilterTab::Text => clauses.push("(c.kind = 'text' OR c.kind = 'rich_text')".to_owned()),
+        FilterTab::Image => clauses.push("c.kind = 'image'".to_owned()),
+        FilterTab::Code => {
+            clauses.push("(c.detected_subtype = 'code' OR c.detected_subtype = 'json' OR c.detected_subtype = 'jwt')".to_owned());
+        }
+        FilterTab::Color => clauses.push("c.detected_subtype = 'color'".to_owned()),
+        FilterTab::Files => clauses.push("c.kind = 'files'".to_owned()),
+        FilterTab::Favorites => clauses.push("c.is_pinned = 1".to_owned()),
+    }
+
+    if exclude_favorites {
+        clauses.push("c.is_pinned = 0".to_owned());
+    }
+
+    if let Some(gid) = group_id {
+        bind_vals.push(rusqlite::types::Value::Integer(gid.0));
+        clauses.push(format!("c.group_id = ?{}", bind_vals.len()));
+    }
+}
+
+pub(crate) fn has_non_ascii_cased_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| !c.is_ascii() && c.to_lowercase().ne(c.to_uppercase()))
+}
+
+fn candidate_matches_unicode_tokens(cand: &SearchCandidate, tokens_lower: &[String]) -> bool {
+    let search_l = cand.search_text.to_lowercase();
+    let preview_l = cand.summary.preview_text.to_lowercase();
+    let alias_l = cand.summary.alias.to_lowercase();
+    let pinyin_l = cand.pinyin_index.to_lowercase();
+    let ocr_l = cand.summary.ocr_text.to_lowercase();
+    let app_l = cand
+        .summary
+        .source_app_name
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase();
+
+    tokens_lower.iter().all(|tok| {
+        search_l.contains(tok)
+            || preview_l.contains(tok)
+            || alias_l.contains(tok)
+            || pinyin_l.contains(tok)
+            || ocr_l.contains(tok)
+            || app_l.contains(tok)
+    })
+}
+
+pub(crate) fn escape_like_token(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -1385,6 +1631,183 @@ mod tests {
             .map_err(|_| std::io::Error::other("locker thread panicked"))?;
         locker_res.map_err(std::io::Error::other)?;
         assert_eq!(store.total_count()?, 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    fn sample_text_rec(hash: &str, text: &str, ts: i64, blob_ref: Option<String>) -> NewClipRecord {
+        NewClipRecord {
+            content_hash: hash.to_owned(),
+            kind: ClipKind::Text,
+            subtype: SmartSubtype::Plain,
+            detected_lang: None,
+            preview_text: text.to_owned(),
+            search_text: text.to_owned(),
+            pinyin_index: String::new(),
+            payload_inline: blob_ref.is_none().then(|| text.to_owned()),
+            blob_ref,
+            thumb_ref: None,
+            meta_json: "{}".to_owned(),
+            source_app_name: Some("Editor".to_owned()),
+            source_app_id: None,
+            byte_size: text.len() as u64,
+            timestamp_ms: ts,
+        }
+    }
+
+    #[test]
+    fn clear_unpinned_and_update_text_record_run_atomically_and_gc_blobs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_db_dir("tx_atomicity")?;
+        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x21; 32]))?;
+        let store = HistoryStore::open(&dir.join("history.db"), key_hex, blobs)?;
+
+        let b_unpinned = store.blobs().put_bytes(b"unpinned blob payload")?;
+        let b_pinned = store.blobs().put_bytes(b"pinned blob payload")?;
+        let _unpinned_id = store.upsert_item(&sample_text_rec(
+            "h_unp",
+            "unpinned",
+            1_000,
+            Some(b_unpinned.clone()),
+        ))?;
+        let pinned_id = store.upsert_item(&sample_text_rec(
+            "h_pin",
+            "pinned",
+            2_000,
+            Some(b_pinned.clone()),
+        ))?;
+        store.pin_item(pinned_id)?;
+
+        assert_eq!(store.clear_unpinned()?, 1);
+        assert!(store.blobs().get_bytes(&b_unpinned).is_err());
+        assert_eq!(store.blobs().get_bytes(&b_pinned)?, b"pinned blob payload");
+
+        // update_text_record duplicate merge commits UPDATE + DELETE in a single transaction,
+        // compacts remaining pin_order, and GCs the replaced blob.
+        let b_merge = store.blobs().put_bytes(b"merge source blob")?;
+        let id_target =
+            store.upsert_item(&sample_text_rec("h_dup_target", "target", 3_000, None))?;
+        let id_source = store.upsert_item(&sample_text_rec(
+            "h_dup_src",
+            "source",
+            4_000,
+            Some(b_merge.clone()),
+        ))?;
+        store.pin_item(id_source)?;
+        let id_pin_tail = store.upsert_item(&sample_text_rec("h_tail", "tail", 5_000, None))?;
+        store.pin_item(id_pin_tail)?;
+
+        let merged_id = store.update_text_record(
+            id_source,
+            &sample_text_rec("h_dup_target", "target", 9_000, None),
+        )?;
+        assert_eq!(merged_id, id_target);
+        assert!(store.get_item(id_source).is_err());
+        assert!(store.blobs().get_bytes(&b_merge).is_err());
+        let target_item = store.get_item(id_target)?;
+        assert_eq!(target_item.summary.use_count, 2);
+        assert_eq!(target_item.summary.updated_at_ms, 9_000);
+        // Remaining top-pinned items must remain contiguous (1, 2).
+        assert_eq!(store.list_pinned_ids()?, vec![pinned_id, id_pin_tail]);
+        assert_eq!(store.get_item(id_pin_tail)?.summary.pin_order, Some(2));
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn touch_if_content_hash_exists_and_query_summary_rows_only_and_checkpoint_wal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_db_dir("touch_and_summary_fastpath")?;
+        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x31; 32]))?;
+        let store = HistoryStore::open(&dir.join("history.db"), key_hex, blobs)?;
+
+        assert!(
+            store
+                .touch_if_content_hash_exists("missing_hash", 1_000, true)?
+                .is_none()
+        );
+
+        let id1 = store.upsert_item(&sample_text_rec("hash_a", "alpha", 1_000, None))?;
+        let id2 = store.upsert_item(&sample_text_rec("hash_b", "beta", 2_000, None))?;
+
+        // move_to_top = false increments use_count without changing updated_at.
+        let touched_stay = store
+            .touch_if_content_hash_exists("hash_a", 5_000, false)?
+            .ok_or("expected hash_a hit")?;
+        assert_eq!(touched_stay.id, id1);
+        assert_eq!(touched_stay.use_count, 2);
+        assert_eq!(touched_stay.updated_at_ms, 1_000);
+
+        // move_to_top = true bumps updated_at and promotes item above id2.
+        let touched_top = store
+            .touch_if_content_hash_exists("hash_a", 6_000, true)?
+            .ok_or("expected hash_a hit")?;
+        assert_eq!(touched_top.use_count, 3);
+        assert_eq!(touched_top.updated_at_ms, 6_000);
+
+        let rows = store.query_summary_rows_only(FilterTab::All, None, true, 10)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, id1);
+        assert_eq!(rows[1].id, id2);
+
+        // Passive WAL checkpoint flushes cleanly without error and persists across reopen.
+        store.checkpoint_wal_passive();
+        drop(store);
+
+        let blobs2 = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x31; 32]))?;
+        let reopened = HistoryStore::open(&dir.join("history.db"), key_hex, blobs2)?;
+        assert_eq!(reopened.total_count()?, 2);
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_case_folding_search_recalls_cyrillic_greek_and_diacritics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_db_dir("unicode_case_fold")?;
+        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x41; 32]))?;
+        let store = HistoryStore::open(&dir.join("history.db"), key_hex, blobs)?;
+
+        let id_ru = store.upsert_item(&sample_text_rec("h_ru", "Привет Мир", 100, None))?;
+        let id_de = store.upsert_item(&sample_text_rec("h_de", "Äpfel und Öl", 200, None))?;
+        let id_fr = store.upsert_item(&sample_text_rec("h_fr", "Éclair Café", 300, None))?;
+        let id_gr = store.upsert_item(&sample_text_rec("h_gr", "ΩMEGA Signal", 400, None))?;
+        // Insert newer noise entries beyond small query limit to ensure streaming filter doesn't miss older hits.
+        for i in 0..15 {
+            store.upsert_item(&sample_text_rec(
+                &format!("h_noise_{i}"),
+                &format!("unrelated ascii entry {i}"),
+                1_000 + i,
+                None,
+            ))?;
+        }
+
+        // Substring and full-word opposite-case queries across Cyrillic, Umlaut, French accent, Greek.
+        let ru_hits = store.query_search_candidates(FilterTab::All, None, "привет", false, 5)?;
+        assert_eq!(ru_hits.len(), 1);
+        assert_eq!(ru_hits[0].summary.id, id_ru);
+
+        let ru_sub = store.query_search_candidates(FilterTab::All, None, "РИВЕТ", false, 5)?;
+        assert_eq!(ru_sub.len(), 1);
+        assert_eq!(ru_sub[0].summary.id, id_ru);
+
+        let de_hits = store.query_search_candidates(FilterTab::All, None, "äpfel", false, 5)?;
+        assert_eq!(de_hits.len(), 1);
+        assert_eq!(de_hits[0].summary.id, id_de);
+
+        let fr_hits = store.query_search_candidates(FilterTab::All, None, "éclair", false, 5)?;
+        assert_eq!(fr_hits.len(), 1);
+        assert_eq!(fr_hits[0].summary.id, id_fr);
+
+        let gr_hits = store.query_search_candidates(FilterTab::All, None, "ωmega", false, 5)?;
+        assert_eq!(gr_hits.len(), 1);
+        assert_eq!(gr_hits[0].summary.id, id_gr);
 
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
