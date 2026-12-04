@@ -11,6 +11,12 @@ use zip::ZipArchive;
 use crate::http::send_get_with_fallback;
 use crate::manifest::{canonical_asset_signing_bytes, verify_ed25519_hex};
 
+/// Maximum permitted download size for a release archive or raw executable payload (256 MiB).
+pub const MAX_UPDATE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum permitted uncompressed size for an executable extracted from a release ZIP (256 MiB).
+pub const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StagedPayload {
     Executable(PathBuf),
@@ -122,7 +128,7 @@ pub fn download_and_verify_release_with_progress(
     public_key_hex: &str,
     platform_key: &str,
     current_exe: &Path,
-    mut on_progress: impl FnMut(u64, Option<u64>),
+    on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<StagedUpdate, UpdaterError> {
     if !info
         .download_url
@@ -141,8 +147,7 @@ pub fn download_and_verify_release_with_progress(
     let canonical = canonical_asset_signing_bytes(&info.version, platform_key, &info.sha256_hex);
     verify_ed25519_hex(public_key_hex, &canonical, &info.signature_hex)?;
 
-    let part_path = staging_dir.join(format!("release-{}.part", sanitize_tag(&info.version)));
-    let _ = fs::remove_file(&part_path);
+    let part_path = unique_part_path(staging_dir, &info.version);
 
     let mut response = send_get_with_fallback(
         Duration::from_secs(120),
@@ -153,24 +158,13 @@ pub fn download_and_verify_release_with_progress(
 
     let total_bytes = response.body().content_length();
     let mut reader = response.body_mut().as_reader();
-    let mut out = File::create(&part_path).map_err(|err| UpdaterError::Install(err.to_string()))?;
-    let mut buf = [0u8; 16 * 1024];
-    let mut downloaded = 0u64;
-    loop {
-        let read = reader
-            .read(&mut buf)
-            .map_err(|err| UpdaterError::Network(err.to_string()))?;
-        if read == 0 {
-            break;
-        }
-        out.write_all(&buf[..read])
-            .map_err(|err| UpdaterError::Install(err.to_string()))?;
-        downloaded = downloaded.saturating_add(read as u64);
-        on_progress(downloaded, total_bytes);
-    }
-    out.flush()
-        .map_err(|err| UpdaterError::Install(err.to_string()))?;
-    drop(out);
+    stream_download_to_file_with_limit(
+        &mut reader,
+        &part_path,
+        total_bytes,
+        MAX_UPDATE_ARCHIVE_BYTES,
+        on_progress,
+    )?;
 
     verify_staged_file(
         &part_path,
@@ -216,10 +210,7 @@ pub fn verify_staged_file(
         .and_then(|name| name.to_str())
         .ok_or_else(|| UpdaterError::Install("missing current executable name".to_owned()))?;
     fs::create_dir_all(staging_dir).map_err(|err| UpdaterError::Install(err.to_string()))?;
-    let staged_binary = staging_dir.join(format!(
-        "staged-{}-{executable_name}",
-        sanitize_tag(&info.version)
-    ));
+    let staged_binary = unique_staged_binary_path(staging_dir, &info.version, executable_name);
     let _ = fs::remove_file(&staged_binary);
 
     if is_zip_archive(artifact_path)? {
@@ -298,12 +289,8 @@ pub fn can_self_update_directory(exe_path: &Path) -> bool {
 
 /// Probes whether `dir` currently accepts file creation by the running user.
 pub(crate) fn is_directory_writable(dir: &Path) -> bool {
-    static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
-    let seq = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
-    let probe = dir.join(format!(
-        ".clipboardx-update-probe-{}-{seq}",
-        std::process::id()
-    ));
+    let (pid, seq) = next_temp_id();
+    let probe = dir.join(format!(".clipboardx-update-probe-{pid}-{seq}"));
     match File::create_new(&probe) {
         Ok(file) => {
             drop(file);
@@ -312,6 +299,98 @@ pub(crate) fn is_directory_writable(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+fn next_temp_id() -> (u32, u64) {
+    static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    (
+        std::process::id(),
+        NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed),
+    )
+}
+
+fn unique_part_path(staging_dir: &Path, version: &str) -> PathBuf {
+    let (pid, seq) = next_temp_id();
+    staging_dir.join(format!(
+        "release-{}-{pid}-{seq}.part",
+        sanitize_tag(version)
+    ))
+}
+
+fn unique_staged_binary_path(staging_dir: &Path, version: &str, executable_name: &str) -> PathBuf {
+    let (pid, seq) = next_temp_id();
+    staging_dir.join(format!(
+        "staged-{}-{pid}-{seq}-{executable_name}",
+        sanitize_tag(version)
+    ))
+}
+
+fn unique_temp_target_path(target_binary: &Path) -> PathBuf {
+    let name = target_binary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clipboardx-app");
+    let (pid, seq) = next_temp_id();
+    target_binary.with_file_name(format!(".{name}.new-{pid}-{seq}"))
+}
+
+fn stream_download_to_file_with_limit<R: Read>(
+    reader: &mut R,
+    part_path: &Path,
+    declared_content_length: Option<u64>,
+    max_bytes: u64,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, UpdaterError> {
+    if let Some(len) = declared_content_length
+        && len > max_bytes
+    {
+        let _ = fs::remove_file(part_path);
+        return Err(UpdaterError::Network(format!(
+            "release archive size ({len} bytes) exceeds maximum allowed limit ({max_bytes} bytes)"
+        )));
+    }
+
+    let _ = fs::remove_file(part_path);
+    let mut out = File::create(part_path).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    let mut buf = [0u8; 16 * 1024];
+    let mut downloaded = 0u64;
+
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(err) => {
+                drop(out);
+                let _ = fs::remove_file(part_path);
+                return Err(UpdaterError::Network(err.to_string()));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        let next_downloaded = downloaded.saturating_add(read as u64);
+        if next_downloaded > max_bytes {
+            drop(out);
+            let _ = fs::remove_file(part_path);
+            return Err(UpdaterError::Network(format!(
+                "release archive download exceeded maximum allowed limit ({max_bytes} bytes)"
+            )));
+        }
+        if let Err(err) = out.write_all(&buf[..read]) {
+            drop(out);
+            let _ = fs::remove_file(part_path);
+            return Err(UpdaterError::Install(err.to_string()));
+        }
+        downloaded = next_downloaded;
+        on_progress(downloaded, declared_content_length);
+    }
+
+    if let Err(err) = out.flush() {
+        drop(out);
+        let _ = fs::remove_file(part_path);
+        return Err(UpdaterError::Install(err.to_string()));
+    }
+    drop(out);
+    Ok(downloaded)
 }
 
 pub(crate) fn backup_path_for(target: &Path) -> PathBuf {
@@ -323,11 +402,7 @@ pub(crate) fn backup_path_for(target: &Path) -> PathBuf {
 }
 
 fn copy_then_atomic_rename(staged_binary: &Path, target_binary: &Path) -> std::io::Result<()> {
-    let name = target_binary
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("clipboardx-app");
-    let temp_target = target_binary.with_file_name(format!(".{name}.new-{}", std::process::id()));
+    let temp_target = unique_temp_target_path(target_binary);
     let _ = fs::remove_file(&temp_target);
 
     let copy_res = (|| -> std::io::Result<()> {
@@ -397,6 +472,20 @@ fn extract_binary_from_zip(
     executable_name: &str,
     dest_path: &Path,
 ) -> Result<(), UpdaterError> {
+    extract_binary_from_zip_with_limit(
+        zip_path,
+        executable_name,
+        dest_path,
+        MAX_EXTRACTED_BINARY_BYTES,
+    )
+}
+
+fn extract_binary_from_zip_with_limit(
+    zip_path: &Path,
+    executable_name: &str,
+    dest_path: &Path,
+    max_bytes: u64,
+) -> Result<(), UpdaterError> {
     let file = File::open(zip_path).map_err(|err| UpdaterError::Install(err.to_string()))?;
     let mut archive =
         ZipArchive::new(file).map_err(|err| UpdaterError::Install(err.to_string()))?;
@@ -435,14 +524,28 @@ fn extract_binary_from_zip(
     }
 
     if let Some(idx) = selected_idx.or(fallback_idx) {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|err| UpdaterError::Install(err.to_string()))?;
+        let mut limited = entry.take(max_bytes.saturating_add(1));
         let mut out =
             File::create(dest_path).map_err(|err| UpdaterError::Install(err.to_string()))?;
-        std::io::copy(&mut entry, &mut out)
-            .map_err(|err| UpdaterError::Install(err.to_string()))?;
-        return Ok(());
+        let copy_res =
+            std::io::copy(&mut limited, &mut out).and_then(|copied| out.flush().map(|()| copied));
+        drop(out);
+        return match copy_res {
+            Ok(copied) if copied > max_bytes => {
+                let _ = fs::remove_file(dest_path);
+                Err(UpdaterError::Install(format!(
+                    "extracted executable exceeds maximum allowed limit ({max_bytes} bytes)"
+                )))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(dest_path);
+                Err(UpdaterError::Install(err.to_string()))
+            }
+        };
     }
 
     Err(UpdaterError::Install(format!(
@@ -636,5 +739,114 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn make_installer_test_dir(tag: &str) -> PathBuf {
+        let (pid, seq) = next_temp_id();
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx-updater-{tag}-{pid}-{seq}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn download_stream_rejects_oversized_content_length_and_streaming_overflow() {
+        let root = make_installer_test_dir("download-limit");
+        let part_path = unique_part_path(&root, "0.8.0");
+
+        // 1. Declared Content-Length exceeding limit is rejected before writing any file.
+        let mut cursor = std::io::Cursor::new([b'A'; 16]);
+        let res =
+            stream_download_to_file_with_limit(&mut cursor, &part_path, Some(65), 64, |_, _| {});
+        assert!(matches!(res, Err(UpdaterError::Network(_))));
+        assert!(!part_path.exists());
+
+        // 2. Streaming payload exceeding limit without Content-Length aborts and cleans up temp file.
+        let mut overflowing = std::io::Cursor::new([b'B'; 128]);
+        let res =
+            stream_download_to_file_with_limit(&mut overflowing, &part_path, None, 64, |_, _| {});
+        assert!(matches!(res, Err(UpdaterError::Network(_))));
+        assert!(!part_path.exists());
+
+        // 3. Spoofed small Content-Length still aborts when actual stream exceeds limit.
+        let mut spoofed = std::io::Cursor::new([b'C'; 96]);
+        let res =
+            stream_download_to_file_with_limit(&mut spoofed, &part_path, Some(32), 64, |_, _| {});
+        assert!(matches!(res, Err(UpdaterError::Network(_))));
+        assert!(!part_path.exists());
+
+        // 4. Exact-limit payload succeeds and reports progress.
+        let mut exact = std::io::Cursor::new([b'D'; 64]);
+        let mut reported = 0u64;
+        let res =
+            stream_download_to_file_with_limit(&mut exact, &part_path, Some(64), 64, |done, _| {
+                reported = done;
+            });
+        assert_eq!(res.ok(), Some(64));
+        assert_eq!(reported, 64);
+        assert_eq!(fs::read(&part_path).ok().map(|v| v.len()), Some(64));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_extraction_rejects_oversized_entry_and_removes_partial_output() {
+        let root = make_installer_test_dir("zip-limit");
+        let zip_path = root.join("oversized.zip");
+        {
+            let file = File::create(&zip_path).ok();
+            assert!(file.is_some());
+            if let Some(f) = file {
+                let mut zw = zip::ZipWriter::new(f);
+                let _ = zw.start_file("clipboardx-app.exe", SimpleFileOptions::default());
+                let _ = zw.write_all(&[b'Z'; 65]);
+                let _ = zw.finish();
+            }
+        }
+
+        let dest = root.join("extracted-clipboardx-app.exe");
+        let rejected =
+            extract_binary_from_zip_with_limit(&zip_path, "clipboardx-app.exe", &dest, 64);
+        assert!(matches!(rejected, Err(UpdaterError::Install(_))));
+        assert!(!dest.exists());
+
+        // Allowing exactly 65 bytes succeeds cleanly.
+        let allowed =
+            extract_binary_from_zip_with_limit(&zip_path, "clipboardx-app.exe", &dest, 65);
+        assert!(allowed.is_ok());
+        assert_eq!(fs::read(&dest).ok().map(|v| v.len()), Some(65));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unique_temp_paths_include_pid_and_monotonic_sequence() {
+        let root = Path::new("staging");
+        let pid_marker = format!("-{}-", std::process::id());
+
+        let part_a = unique_part_path(root, "0.8.0");
+        let part_b = unique_part_path(root, "0.8.0");
+        assert_ne!(part_a, part_b);
+        assert!(part_a.to_string_lossy().contains(&pid_marker));
+        assert!(part_b.to_string_lossy().contains(&pid_marker));
+
+        let staged_a = unique_staged_binary_path(root, "0.8.0", "ClipboardX.msi");
+        let staged_b = unique_staged_binary_path(root, "0.8.0", "ClipboardX.msi");
+        assert_ne!(staged_a, staged_b);
+        assert_eq!(staged_a.extension().and_then(|e| e.to_str()), Some("msi"));
+        assert!(staged_a.to_string_lossy().contains(&pid_marker));
+
+        let target = root.join("clipboardx-app.exe");
+        let tmp_a = unique_temp_target_path(&target);
+        let tmp_b = unique_temp_target_path(&target);
+        assert_ne!(tmp_a, tmp_b);
+        assert!(tmp_a.to_string_lossy().contains(&pid_marker));
+        assert!(tmp_b.to_string_lossy().contains(&pid_marker));
     }
 }

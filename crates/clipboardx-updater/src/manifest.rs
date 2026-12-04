@@ -121,24 +121,96 @@ pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdentifier {
+    /// Pure ASCII numeric identifier with leading zeros stripped (`"0"` normalized to `""`).
+    Numeric(String),
+    AlphaNumeric(String),
+}
+
+impl PreIdentifier {
+    fn parse(segment: &str) -> Option<Self> {
+        if !is_valid_semver_ident(segment) {
+            return None;
+        }
+        if segment.bytes().all(|b| b.is_ascii_digit()) {
+            Some(Self::Numeric(segment.trim_start_matches('0').to_owned()))
+        } else {
+            Some(Self::AlphaNumeric(segment.to_owned()))
+        }
+    }
+}
+
+impl Ord for PreIdentifier {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdentifier {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_valid_semver_ident(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_core_component(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedSemver {
     major: u64,
     minor: u64,
     patch: u64,
-    pre: Option<String>,
+    pre: Option<Vec<PreIdentifier>>,
 }
 
 impl ParsedSemver {
     fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-        let (core, pre) = match trimmed.split_once('-') {
-            Some((c, p)) => (c, Some(p.to_owned())),
-            None => (trimmed, None),
+        let trimmed = raw.trim();
+        let without_v = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+
+        let without_build = match without_v.split_once('+') {
+            Some((before, build)) => {
+                if build.split('.').any(|seg| !is_valid_semver_ident(seg)) {
+                    return None;
+                }
+                before
+            }
+            None => without_v,
+        };
+
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) => {
+                let mut idents = Vec::new();
+                for seg in p.split('.') {
+                    idents.push(PreIdentifier::parse(seg)?);
+                }
+                (c, Some(idents))
+            }
+            None => (without_build, None),
         };
         let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next()?.parse::<u64>().ok()?;
-        let patch = parts.next()?.parse::<u64>().ok()?;
+        let major = parse_core_component(parts.next()?)?;
+        let minor = parse_core_component(parts.next()?)?;
+        let patch = parse_core_component(parts.next()?)?;
         if parts.next().is_some() {
             return None;
         }
@@ -185,6 +257,62 @@ mod tests {
         assert!(!is_newer_semver("0.2.0", "0.1.9"));
         assert!(!is_newer_semver("0.2.0", "0.2.0"));
         assert!(!is_newer_semver("invalid", "0.2.0"));
+    }
+
+    #[test]
+    fn semver_prerelease_follows_semver_2_0_0_precedence() {
+        // Numeric segments must compare numerically rather than lexicographically.
+        assert!(is_newer_semver("0.2.0-beta.2", "0.2.0-beta.10"));
+        assert!(!is_newer_semver("0.2.0-beta.10", "0.2.0-beta.2"));
+
+        // Numeric segment always has lower precedence than alphanumeric segment.
+        assert!(is_newer_semver("1.0.0-alpha.1", "1.0.0-alpha.beta"));
+        assert!(!is_newer_semver("1.0.0-alpha.beta", "1.0.0-alpha.1"));
+
+        // Stable release has higher precedence than pre-release of the same core version.
+        assert!(is_newer_semver("1.0.0-rc.1", "1.0.0"));
+        assert!(!is_newer_semver("1.0.0", "1.0.0-rc.1"));
+
+        // Canonical SemVer 2.0.0 section 11 precedence chain.
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                is_newer_semver(pair[0], pair[1]),
+                "expected {} < {}",
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                !is_newer_semver(pair[1], pair[0]),
+                "expected {} not < {}",
+                pair[1],
+                pair[0]
+            );
+        }
+
+        // Very large numeric pre-release identifiers compare without integer overflow.
+        assert!(is_newer_semver(
+            "1.0.0-beta.9999999999999999999999999999999999999999",
+            "1.0.0-beta.10000000000000000000000000000000000000000"
+        ));
+
+        // Build metadata does not affect precedence and malformed pre-releases are rejected.
+        assert!(!is_newer_semver("1.0.0+build.1", "1.0.0+build.2"));
+        assert!(is_newer_semver(
+            "0.2.0-beta.2+sha.111",
+            "0.2.0-beta.10+sha.222"
+        ));
+        assert!(!is_newer_semver("1.0.0-", "1.0.0"));
+        assert!(!is_newer_semver("1.0.0-alpha..1", "1.0.0"));
     }
 
     #[test]
