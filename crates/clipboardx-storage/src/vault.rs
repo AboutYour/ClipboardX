@@ -1,5 +1,7 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +22,9 @@ const ENVELOPE_AAD: &[u8] = b"clipboardx.vault.envelope.v1";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const DEK_LEN: usize = 32;
+const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+
+static ENVELOPE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PassphraseEnvelope {
@@ -458,6 +463,34 @@ impl VaultStore {
         Ok(out)
     }
 
+    /// Exports every entry inside the unlocked vault without any row limit.
+    pub fn export_all_entries(&self) -> Result<Vec<VaultEntry>, StorageError> {
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
+        let sess = guard.as_mut().ok_or(StorageError::VaultLocked)?;
+        sess.unlocked_at = Instant::now();
+
+        let mut stmt = sess
+            .conn
+            .prepare(
+                "SELECT id, title, username, password, note, auto_submit, pinyin_index, updated_at
+                 FROM vault_entries
+                 ORDER BY updated_at DESC, id ASC",
+            )
+            .map_err(|err| StorageError::Database(format!("export_all_entries prepare: {err}")))?;
+        let rows = stmt
+            .query_map([], map_vault_row)
+            .map_err(|err| StorageError::Database(format!("export_all_entries query: {err}")))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
+        }
+        Ok(out)
+    }
+
     /// Fetches a single unlocked vault entry by ID.
     pub fn get_entry(&self, id: VaultEntryId) -> Result<VaultEntry, StorageError> {
         let mut guard = self
@@ -490,9 +523,13 @@ impl VaultStore {
 
         let conn = Connection::open(&self.db_path)
             .map_err(|err| StorageError::Database(format!("open vault.db failed: {err}")))?;
+        conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
+            .map_err(|err| {
+                StorageError::Database(format!("set vault.db busy_timeout failed: {err}"))
+            })?;
         let dek_hex = Zeroizing::new(hex::encode(*dek));
         let pragma_sql = Zeroizing::new(format!(
-            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{}'\"; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -512; PRAGMA temp_store = FILE;",
+            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{}'\"; PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -512; PRAGMA temp_store = FILE;",
             *dek_hex
         ));
         conn.execute_batch(&pragma_sql).map_err(|err| {
@@ -575,11 +612,30 @@ fn write_passphrase_envelope(
     let json = serde_json::to_vec_pretty(&envelope)
         .map_err(|err| StorageError::BlobIo(format!("serialize envelope failed: {err}")))?;
 
-    let tmp_path = path.with_extension("tmp");
-    fs::write(&tmp_path, json)
-        .map_err(|err| StorageError::BlobIo(format!("write temp envelope failed: {err}")))?;
-    fs::rename(&tmp_path, path)
-        .map_err(|err| StorageError::BlobIo(format!("commit envelope failed: {err}")))?;
+    let seq = ENVELOPE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault.key.json");
+    let tmp_path = path.with_file_name(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageError::BlobIo(format!(
+            "write temp envelope failed: {err}"
+        )));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageError::BlobIo(format!(
+            "commit envelope failed: {err}"
+        )));
+    }
     Ok(())
 }
 
@@ -804,5 +860,113 @@ mod tests {
         assert!(store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vault_db_sets_busy_timeout_and_waits_out_transient_write_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_vault_dir("busy_timeout");
+        let db_path = dir.join("vault.db");
+        let store = VaultStore::new(db_path.clone());
+        let secrets = MemorySecretStore::default();
+        store.init_or_unlock_trusted(&secrets)?;
+
+        {
+            let guard = store
+                .session
+                .lock()
+                .map_err(|_| std::io::Error::other("vault mutex poisoned"))?;
+            let sess = guard
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("vault should be unlocked"))?;
+            let timeout_ms: i64 = sess
+                .conn
+                .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?;
+            assert_eq!(timeout_ms, 5_000);
+        }
+
+        let raw_dek = secrets
+            .load_vault_trusted_dek()?
+            .ok_or_else(|| std::io::Error::other("missing trusted DEK"))?;
+        let dek_hex = hex::encode(&*raw_dek);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let lock_path = db_path.clone();
+        let locker = std::thread::spawn(move || -> Result<(), String> {
+            let conn = Connection::open(&lock_path).map_err(|e| e.to_string())?;
+            conn.execute_batch(&format!(
+                "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{dek_hex}'\";"
+            ))
+            .map_err(|e| e.to_string())?;
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| e.to_string())?;
+            tx.send(()).map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(150));
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        });
+
+        rx.recv()?;
+        let draft = VaultEntryDraft {
+            title: "BusyTimeoutEntry".to_owned(),
+            username: "tester".to_owned(),
+            password: "secret".to_owned(),
+            note: "lock test".to_owned(),
+            auto_submit: false,
+        };
+        store.create_entry(&draft, "busytimeout", 2_000)?;
+
+        let locker_res = locker
+            .join()
+            .map_err(|_| std::io::Error::other("locker thread panicked"))?;
+        locker_res.map_err(std::io::Error::other)?;
+        assert_eq!(store.export_all_entries()?.len(), 1);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn export_all_entries_returns_all_records_beyond_2000_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_vault_dir("export_all_over_2000");
+        let store = VaultStore::new(dir.join("vault.db"));
+        let secrets = MemorySecretStore::default();
+        store.init_or_unlock_trusted(&secrets)?;
+
+        const TOTAL: usize = 2_005;
+        {
+            let mut guard = store
+                .session
+                .lock()
+                .map_err(|_| std::io::Error::other("vault mutex poisoned"))?;
+            let sess = guard
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other("vault should be unlocked"))?;
+            let tx = sess.conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO vault_entries (title, username, password, note, auto_submit, pinyin_index, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                )?;
+                for i in 0..TOTAL {
+                    stmt.execute(params![
+                        format!("Entry-{i:04}"),
+                        format!("user-{i:04}"),
+                        format!("pass-{i:04}"),
+                        "bulk",
+                        "entry",
+                        i as i64,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        assert_eq!(store.list_entries("", 2000)?.len(), 2000);
+        let all = store.export_all_entries()?;
+        assert_eq!(all.len(), TOTAL);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
 }

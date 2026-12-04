@@ -126,6 +126,10 @@ impl VaultService {
         Ok(self.store.list_entries(query, limit)?)
     }
 
+    pub fn export_all_entries(&self) -> Result<Vec<VaultEntry>, ClipboardXError> {
+        Ok(self.store.export_all_entries()?)
+    }
+
     pub fn get_entry(&self, id: VaultEntryId) -> Result<VaultEntry, ClipboardXError> {
         Ok(self.store.get_entry(id)?)
     }

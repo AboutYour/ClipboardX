@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clipboardx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, Group, GroupId, PinMoveDirection,
@@ -12,6 +13,7 @@ use crate::crypto::BlobStore;
 use crate::migrations::migrate_history_db;
 
 const MAX_TRACKED_PASTE_APPS: usize = 32;
+const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Input record produced by `clipboardx-core` before persistence.
 #[derive(Debug, Clone)]
@@ -73,9 +75,13 @@ impl HistoryStore {
 
         let conn = Connection::open(db_path)
             .map_err(|err| StorageError::Database(format!("open sqlite failed: {err}")))?;
+        conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
+            .map_err(|err| {
+                StorageError::Database(format!("set history.db busy_timeout failed: {err}"))
+            })?;
 
         let pragma_sql = format!(
-            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{db_key_hex}'\"; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA temp_store = FILE;"
+            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{db_key_hex}'\"; PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA temp_store = FILE;"
         );
         conn.execute_batch(&pragma_sql).map_err(|err| {
             StorageError::Crypto(format!("unlock encrypted history.db failed: {err}"))
@@ -1303,5 +1309,84 @@ fn build_fts5_match_expr(tokens: &[&str]) -> Option<String> {
         None
     } else {
         Some(fts_terms.join(" AND "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use zeroize::Zeroizing;
+
+    fn temp_db_dir(label: &str) -> Result<PathBuf, std::io::Error> {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx_db_{label}_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn history_db_sets_busy_timeout_and_waits_out_transient_write_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_db_dir("busy_timeout")?;
+        let db_path = dir.join("history.db");
+        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x11; 32]))?;
+        let store = HistoryStore::open(&db_path, key_hex, blobs)?;
+
+        {
+            let conn = store.lock_conn()?;
+            let timeout_ms: i64 = conn.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?;
+            assert_eq!(timeout_ms, 5_000);
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let lock_path = db_path.clone();
+        let locker = std::thread::spawn(move || -> Result<(), String> {
+            let conn = Connection::open(&lock_path).map_err(|e| e.to_string())?;
+            conn.execute_batch(&format!(
+                "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{key_hex}'\";"
+            ))
+            .map_err(|e| e.to_string())?;
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| e.to_string())?;
+            tx.send(()).map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(150));
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        });
+
+        rx.recv()?;
+        let rec = NewClipRecord {
+            content_hash: "a".repeat(64),
+            kind: ClipKind::Text,
+            subtype: SmartSubtype::Plain,
+            detected_lang: None,
+            preview_text: "hello busy timeout".to_owned(),
+            search_text: "hello busy timeout".to_owned(),
+            pinyin_index: "hello".to_owned(),
+            payload_inline: Some("hello busy timeout".to_owned()),
+            blob_ref: None,
+            thumb_ref: None,
+            meta_json: "{}".to_owned(),
+            source_app_name: Some("TestApp".to_owned()),
+            source_app_id: None,
+            byte_size: 18,
+            timestamp_ms: 1_000,
+        };
+        store.upsert_item(&rec)?;
+
+        let locker_res = locker
+            .join()
+            .map_err(|_| std::io::Error::other("locker thread panicked"))?;
+        locker_res.map_err(std::io::Error::other)?;
+        assert_eq!(store.total_count()?, 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 }

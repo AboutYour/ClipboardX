@@ -1,6 +1,7 @@
-use std::fs;
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -20,6 +21,8 @@ const THUMB_MAX_EDGE: u32 = 320;
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MIN_SAVINGS_BYTES: usize = 16;
 const IMAGE_SLIM_MIN_BYTES: usize = 256 * 1024;
+
+static BLOB_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Derived subkeys expanded from the 32-byte master key via HKDF-SHA256.
 pub struct CryptoKeys {
@@ -131,12 +134,35 @@ impl BlobStore {
         file_buf.extend_from_slice(&nonce_bytes);
         file_buf.extend_from_slice(&ciphertext);
 
-        // Write atomically via temp file in the same directory to prevent torn blobs.
-        let tmp_path = path.with_extension("tmp");
-        fs::write(&tmp_path, &file_buf)
-            .map_err(|err| StorageError::BlobIo(format!("write temp blob failed: {err}")))?;
-        fs::rename(&tmp_path, &path)
-            .map_err(|err| StorageError::BlobIo(format!("rename blob failed: {err}")))?;
+        // Write atomically via a unique temp file in the same directory to prevent torn blobs
+        // and cross-thread sharing violations when two callers store the same content hash.
+        let seq = BLOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!("{hash}.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(&file_buf)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StorageError::BlobIo(format!(
+                "write temp blob failed: {err}"
+            )));
+        }
+
+        if path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+            return Ok(hash);
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            if path.exists() {
+                return Ok(hash);
+            }
+            return Err(StorageError::BlobIo(format!("rename blob failed: {err}")));
+        }
 
         Ok(hash)
     }
@@ -338,5 +364,65 @@ mod tests {
         assert!(store.get_bytes(&hash).is_err());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_put_same_payload_is_idempotent_without_sharing_violation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Barrier};
+
+        let dir = temp_dir("concurrent_put");
+        let master = [0x55u8; 32];
+        let keys = CryptoKeys::derive_from_master(&master)?;
+        let store = Arc::new(BlobStore::new(dir.clone(), keys.blob_key)?);
+
+        const THREADS: usize = 16;
+        for round in 0..12usize {
+            let payload: Arc<Vec<u8>> = Arc::new(if round % 2 == 0 {
+                format!("short-concurrent-payload-round-{round}").into_bytes()
+            } else {
+                format!("compressible-concurrent-payload-round-{round}-")
+                    .repeat(64)
+                    .into_bytes()
+            });
+            let expected_hash = sha256_hex(&payload);
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let mut handles = Vec::with_capacity(THREADS);
+
+            for _ in 0..THREADS {
+                let s = Arc::clone(&store);
+                let p = Arc::clone(&payload);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(
+                    move || -> Result<String, StorageError> {
+                        b.wait();
+                        s.put_bytes(&p)
+                    },
+                ));
+            }
+
+            for handle in handles {
+                let actual_hash = handle
+                    .join()
+                    .map_err(|_| std::io::Error::other("worker thread panicked"))??;
+                assert_eq!(actual_hash, expected_hash);
+            }
+
+            let loaded = store.get_bytes(&expected_hash)?;
+            assert_eq!(loaded, *payload);
+
+            let shard_dir = dir.join(&expected_hash[..2]);
+            for entry in fs::read_dir(&shard_dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.ends_with(".tmp"),
+                    "unexpected leftover temp file in blob shard: {name}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
 }

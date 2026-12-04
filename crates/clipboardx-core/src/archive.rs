@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -25,6 +26,10 @@ const ARCHIVE_AAD: &[u8] = b"clipboardx.cbx.archive.v1";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+static ARCHIVE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Summary counts returned after exporting a `.cbx` migration package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +106,7 @@ impl CbxArchive {
         }
 
         let vault_entries = if let Some(v) = vault {
-            v.list_entries("", 2000).unwrap_or_default()
+            v.export_all_entries().unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -181,8 +186,8 @@ impl CbxArchive {
             (m, None)
         };
 
-        let tmp_path = output_path.with_extension("cbx.tmp");
-        {
+        let tmp_path = unique_archive_temp_path(output_path);
+        let write_res = (|| -> Result<(), ArchiveError> {
             let file = File::create(&tmp_path)
                 .map_err(|err| ArchiveError::Io(format!("create cbx archive failed: {err}")))?;
             let mut zip = ZipWriter::new(file);
@@ -207,12 +212,22 @@ impl CbxArchive {
                     .map_err(|err| ArchiveError::Io(format!("zip payload write: {err}")))?;
             }
 
-            zip.finish()
+            let file = zip
+                .finish()
                 .map_err(|err| ArchiveError::Io(format!("zip finalize failed: {err}")))?;
+            file.sync_all()
+                .map_err(|err| ArchiveError::Io(format!("sync cbx archive failed: {err}")))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
         }
 
-        fs::rename(&tmp_path, output_path)
-            .map_err(|err| ArchiveError::Io(format!("commit cbx file failed: {err}")))?;
+        if let Err(err) = fs::rename(&tmp_path, output_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ArchiveError::Io(format!("commit cbx file failed: {err}")).into());
+        }
 
         Ok(stats)
     }
@@ -224,6 +239,24 @@ impl CbxArchive {
         vault: Option<&VaultService>,
         passphrase: Option<&[u8]>,
     ) -> Result<CbxImportStats, ClipboardXError> {
+        Self::import_from_path_with_limits(
+            input_path,
+            history,
+            vault,
+            passphrase,
+            MAX_MANIFEST_BYTES,
+            MAX_PAYLOAD_BYTES,
+        )
+    }
+
+    fn import_from_path_with_limits(
+        input_path: &Path,
+        history: &HistoryStore,
+        vault: Option<&VaultService>,
+        passphrase: Option<&[u8]>,
+        max_manifest_bytes: u64,
+        max_payload_bytes: u64,
+    ) -> Result<CbxImportStats, ClipboardXError> {
         let file = File::open(input_path)
             .map_err(|err| ArchiveError::Io(format!("open cbx archive failed: {err}")))?;
         let mut zip = ZipArchive::new(file).map_err(|err| {
@@ -234,9 +267,13 @@ impl CbxArchive {
             let mut mf = zip.by_name("manifest.json").map_err(|err| {
                 ArchiveError::InvalidFormat(format!("missing manifest.json: {err}"))
             })?;
-            let mut raw = Vec::new();
-            mf.read_to_end(&mut raw)
-                .map_err(|err| ArchiveError::Io(format!("read manifest failed: {err}")))?;
+            if mf.size() > max_manifest_bytes {
+                return Err(ArchiveError::InvalidFormat(format!(
+                    "manifest.json exceeds maximum allowed size of {max_manifest_bytes} bytes"
+                ))
+                .into());
+            }
+            let raw = read_zip_entry_bounded(&mut mf, "manifest.json", max_manifest_bytes)?;
             serde_json::from_slice(&raw)
                 .map_err(|err| ArchiveError::InvalidFormat(format!("corrupt manifest: {err}")))?
         };
@@ -262,14 +299,18 @@ impl CbxArchive {
             let mut nonce_arr = [0u8; NONCE_LEN];
             nonce_arr.copy_from_slice(&nonce_raw);
 
-            let mut cipher_bytes = Vec::new();
-            {
+            let cipher_bytes = {
                 let mut pf = zip.by_name("payload.enc").map_err(|err| {
                     ArchiveError::InvalidFormat(format!("missing payload.enc: {err}"))
                 })?;
-                pf.read_to_end(&mut cipher_bytes)
-                    .map_err(|err| ArchiveError::Io(format!("read payload.enc: {err}")))?;
-            }
+                if pf.size() > max_payload_bytes {
+                    return Err(ArchiveError::InvalidFormat(format!(
+                        "payload.enc exceeds maximum allowed size of {max_payload_bytes} bytes"
+                    ))
+                    .into());
+                }
+                read_zip_entry_bounded(&mut pf, "payload.enc", max_payload_bytes)?
+            };
 
             let key = derive_archive_key(pass, &salt)?;
             let cipher = XChaCha20Poly1305::new((&*key).into());
@@ -288,9 +329,13 @@ impl CbxArchive {
             let mut pf = zip.by_name("payload.json").map_err(|err| {
                 ArchiveError::InvalidFormat(format!("missing payload.json: {err}"))
             })?;
-            let mut raw = Vec::new();
-            pf.read_to_end(&mut raw)
-                .map_err(|err| ArchiveError::Io(format!("read payload.json: {err}")))?;
+            if pf.size() > max_payload_bytes {
+                return Err(ArchiveError::InvalidFormat(format!(
+                    "payload.json exceeds maximum allowed size of {max_payload_bytes} bytes"
+                ))
+                .into());
+            }
+            let raw = read_zip_entry_bounded(&mut pf, "payload.json", max_payload_bytes)?;
             Zeroizing::new(raw)
         };
 
@@ -375,13 +420,15 @@ impl CbxArchive {
         let mut vault_imported = 0usize;
         if let Some(v) = vault
             && !bundle.vault_entries.is_empty()
-            && let Ok(existing_vault) = v.list_entries("", 5000)
+            && let Ok(existing_vault) = v.export_all_entries()
         {
+            let mut seen: HashSet<(String, String)> = existing_vault
+                .iter()
+                .map(|e| (e.title.clone(), e.username.clone()))
+                .collect();
             for entry in &bundle.vault_entries {
-                let exists = existing_vault
-                    .iter()
-                    .any(|e| e.title == entry.title && e.username == entry.username);
-                if !exists {
+                let key = (entry.title.clone(), entry.username.clone());
+                if !seen.contains(&key) {
                     let draft = VaultEntryDraft {
                         title: entry.title.clone(),
                         username: entry.username.clone(),
@@ -390,6 +437,7 @@ impl CbxArchive {
                         auto_submit: entry.auto_submit,
                     };
                     if v.create_entry(&draft).is_ok() {
+                        seen.insert(key);
                         vault_imported += 1;
                     }
                 }
@@ -406,6 +454,34 @@ impl CbxArchive {
     }
 }
 
+fn unique_archive_temp_path(output_path: &Path) -> PathBuf {
+    let seq = ARCHIVE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = output_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("archive.cbx");
+    output_path.with_file_name(format!(".{base}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn read_zip_entry_bounded<R: Read>(
+    entry: &mut R,
+    entry_name: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ArchiveError> {
+    let mut raw = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    entry
+        .take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|err| ArchiveError::Io(format!("read {entry_name} failed: {err}")))?;
+    if raw.len() as u64 > max_bytes {
+        return Err(ArchiveError::InvalidFormat(format!(
+            "{entry_name} exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    Ok(raw)
+}
+
 fn derive_archive_key(
     passphrase: &[u8],
     salt: &[u8],
@@ -418,4 +494,227 @@ fn derive_archive_key(
         .hash_password_into(passphrase, salt, &mut *key)
         .map_err(|err| ArchiveError::InvalidFormat(format!("argon2id KDF failed: {err}")))?;
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    use clipboardx_model::{SecretStore, StorageError};
+    use clipboardx_storage::{BlobStore, VaultStore};
+
+    struct TestSecretStore;
+
+    impl SecretStore for TestSecretStore {
+        fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+            Ok(Zeroizing::new(vec![0x11; 32]))
+        }
+
+        fn save_vault_trusted_dek(&self, _: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+            Ok(None)
+        }
+
+        fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    fn temp_archive_dir(label: &str) -> Result<PathBuf, std::io::Error> {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx_archive_unit_{label}_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn open_test_history(dir: &Path) -> Result<HistoryStore, Box<dyn std::error::Error>> {
+        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x22; 32]))?;
+        Ok(HistoryStore::open(&dir.join("history.db"), key_hex, blobs)?)
+    }
+
+    fn write_test_zip(
+        path: &Path,
+        entries: &[(&str, &[u8])],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let file = File::create(path)?;
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, content) in entries {
+            zip.start_file(*name, opts)?;
+            zip.write_all(content)?;
+        }
+        zip.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn read_zip_entry_bounded_rejects_oversized_stream_and_allows_exact_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let exact = vec![b'x'; 4096];
+        let mut exact_cursor = Cursor::new(exact.clone());
+        let ok = read_zip_entry_bounded(&mut exact_cursor, "payload.json", 4096)?;
+        assert_eq!(ok, exact);
+
+        // An infinite stream must terminate immediately at max_bytes + 1 without OOM.
+        let mut infinite = std::io::repeat(b'A');
+        let err = read_zip_entry_bounded(&mut infinite, "payload.json", 4096);
+        assert!(matches!(err, Err(ArchiveError::InvalidFormat(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn import_rejects_oversized_manifest_and_payload_zip_bombs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_archive_dir("zip_bomb")?;
+        let history = open_test_history(&dir.join("db"))?;
+
+        // 1. Oversized manifest.json (> 1 MiB uncompressed, highly compressed in ZIP).
+        let huge_manifest_path = dir.join("manifest_bomb.cbx");
+        let huge_manifest = vec![b' '; (MAX_MANIFEST_BYTES as usize) + 64];
+        write_test_zip(&huge_manifest_path, &[("manifest.json", &huge_manifest)])?;
+        let manifest_err = CbxArchive::import_from_path(&huge_manifest_path, &history, None, None);
+        assert!(matches!(
+            manifest_err,
+            Err(ClipboardXError::Archive(ArchiveError::InvalidFormat(ref msg)))
+                if msg.contains("exceeds maximum allowed size")
+        ));
+
+        // 2. Oversized plaintext payload.json rejected via configurable payload limit.
+        let plain_manifest = serde_json::to_vec(&CbxManifest {
+            format_version: 1,
+            created_at_ms: 0,
+            encrypted: false,
+            history_count: 0,
+            group_count: 0,
+            vault_count: 0,
+            salt_hex: None,
+            nonce_hex: None,
+        })?;
+        let huge_plain = vec![b' '; 64 * 1024];
+        let plain_bomb_path = dir.join("plain_payload_bomb.cbx");
+        write_test_zip(
+            &plain_bomb_path,
+            &[
+                ("manifest.json", &plain_manifest),
+                ("payload.json", &huge_plain),
+            ],
+        )?;
+        let plain_err = CbxArchive::import_from_path_with_limits(
+            &plain_bomb_path,
+            &history,
+            None,
+            None,
+            MAX_MANIFEST_BYTES,
+            1024,
+        );
+        assert!(matches!(
+            plain_err,
+            Err(ClipboardXError::Archive(ArchiveError::InvalidFormat(ref msg)))
+                if msg.contains("exceeds maximum allowed size")
+        ));
+
+        // 3. Oversized encrypted payload.enc rejected before AEAD decryption.
+        let enc_manifest = serde_json::to_vec(&CbxManifest {
+            format_version: 1,
+            created_at_ms: 0,
+            encrypted: true,
+            history_count: 0,
+            group_count: 0,
+            vault_count: 0,
+            salt_hex: Some(hex::encode([0xAAu8; SALT_LEN])),
+            nonce_hex: Some(hex::encode([0xBBu8; NONCE_LEN])),
+        })?;
+        let enc_bomb_path = dir.join("enc_payload_bomb.cbx");
+        write_test_zip(
+            &enc_bomb_path,
+            &[
+                ("manifest.json", &enc_manifest),
+                ("payload.enc", &huge_plain),
+            ],
+        )?;
+        let enc_err = CbxArchive::import_from_path_with_limits(
+            &enc_bomb_path,
+            &history,
+            None,
+            Some(b"test-pass"),
+            MAX_MANIFEST_BYTES,
+            1024,
+        );
+        assert!(matches!(
+            enc_err,
+            Err(ClipboardXError::Archive(ArchiveError::InvalidFormat(ref msg)))
+                if msg.contains("exceeds maximum allowed size")
+        ));
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn export_uses_unique_temp_and_exports_over_2000_vault_entries_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_archive_dir("vault_over_2000")?;
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        let cbx_path = dir.join("all_vault.cbx");
+
+        let src_history = open_test_history(&src_dir)?;
+        let src_vault = VaultService::new(
+            VaultStore::new(src_dir.join("vault.db")),
+            Arc::new(TestSecretStore),
+        );
+        src_vault.init_with_passphrase(b"pass-2026", false)?;
+
+        const TOTAL_VAULT: usize = 2_005;
+        for i in 0..TOTAL_VAULT {
+            src_vault.create_entry(&VaultEntryDraft {
+                title: format!("Site-{i:04}"),
+                username: format!("user-{i:04}@example.com"),
+                password: format!("pw-{i:04}"),
+                note: String::new(),
+                auto_submit: false,
+            })?;
+        }
+
+        let export_stats =
+            CbxArchive::export_to_path(&cbx_path, &src_history, Some(&src_vault), None)?;
+        assert_eq!(export_stats.vault_exported, TOTAL_VAULT);
+
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".tmp"),
+                "unexpected leftover temp archive file: {name}"
+            );
+        }
+
+        let dst_history = open_test_history(&dst_dir)?;
+        let dst_vault = VaultService::new(
+            VaultStore::new(dst_dir.join("vault.db")),
+            Arc::new(TestSecretStore),
+        );
+        dst_vault.init_with_passphrase(b"pass-2026", false)?;
+
+        let import_stats =
+            CbxArchive::import_from_path(&cbx_path, &dst_history, Some(&dst_vault), None)?;
+        assert_eq!(import_stats.vault_imported, TOTAL_VAULT);
+        assert_eq!(dst_vault.export_all_entries()?.len(), TOTAL_VAULT);
+
+        // Second import must deduplicate all 2005 entries cleanly.
+        let second = CbxArchive::import_from_path(&cbx_path, &dst_history, Some(&dst_vault), None)?;
+        assert_eq!(second.vault_imported, 0);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
 }
